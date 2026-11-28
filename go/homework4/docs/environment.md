@@ -48,6 +48,7 @@ jwt_secret: "dev-secret-change-me-at-least-32-bytes"
 
 - 优先级：环境变量 > 配置文件（Viper `AutomaticEnv` + `SetEnvKeyReplacer(".", "_")`）
 - 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT` 覆盖 yaml，不把密钥写进文件
+- 启动校验：`JWT_SECRET` 至少 32 字节；`CONFIG_ENV=prod` 时拒绝开发默认值，避免默认密钥上线
 - `.env` 可选：本地临时覆盖时 `set -a; source .env; set +a`；不加载也能跑，yaml 已有默认值
 
 ## 4. Go 模块与依赖

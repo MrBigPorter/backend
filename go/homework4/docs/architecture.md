@@ -45,10 +45,12 @@ homework4/
 │   ├── config.dev.yaml      # 开发默认配置
 │   └── config.prod.yaml     # 生产骨架（密钥留空，走环境变量）
 ├── models/models.go         # User、Post
+├── middleware/              # bodylimit.go、auth.go（登录迭代新增；auth 暂未挂载）
 ├── service/                 # auth.go、post.go（业务逻辑）
 ├── handlers/                # auth.go、post.go（HTTP 层）
 ├── pkg/response/            # 统一返回
-└── docs/                    # 六份设计文档 + environment.md
+├── pkg/token/               # JWT 签发与解析（登录迭代新增）
+└── docs/                    # 设计文档与运行/错误手册
 ```
 
 职责：根目录只放启动入口和部署文件；每个 Go 包只负责一层；`main` 只做装配，路由集中在 `router/`；`pkg/` 不反向依赖上层；`docs/` 只放文档。
@@ -151,7 +153,7 @@ compose up
 |---|---|---|
 | `DATABASE_URL` | PG 连接串 | Secret |
 | `REDIS_ADDR` | `redis:6379` | Secret / ConfigMap |
-| `JWT_SECRET` | 签名密钥，≥32 字节，定期轮换 | Secret |
+| `JWT_SECRET` | 签名密钥，≥32 字节；prod 拒绝开发默认值，轮换会使全部 token 失效 | Secret |
 | `PORT` | 8080 | ConfigMap |
 | `CONFIG_ENV` | dev / prod | 环境变量 |
 
@@ -203,7 +205,7 @@ compose up
 ## 四、请求处理链路
 
 ```
-RequestID → Logger → Recovery → CORS → RateLimit → [Auth] → Timeout
+RequestID → Logger → Recovery → BodyLimit → CORS → RateLimit → [Auth] → Timeout
           → Handler → Service → GORM → PostgreSQL
 ```
 
@@ -212,9 +214,10 @@ RequestID → Logger → Recovery → CORS → RateLimit → [Auth] → Timeout
 | RequestID | 1 | 生成 `X-Request-ID`，写入 ctx 和日志 |
 | Logger | 1/2 | 记录方法、路径、状态、耗时；迭代 2 起异步投递 |
 | Recovery | 0 | panic 转 500，避免进程退出 |
+| BodyLimit | 0（本次） | 全局请求体上限 1MB，超限按 400 处理 |
 | CORS | 6 | 跨域 |
 | RateLimit | 3 | 令牌桶，超限 429 |
-| Auth | 0 | 解析 Bearer JWT，注入 user_id/role，失败 401 |
+| Auth | 0（本次） | 解析 Bearer JWT，校验 `ver`，注入 user_id/username；失效 401，数据库故障 503。**本次实现，暂未挂载** |
 | Timeout | 2 | 每请求 3s，超时 504，并把 ctx 传给 GORM |
 
 ## 五、目录结构（最终态）
@@ -244,29 +247,26 @@ homework4/
 
 ## 六、错误处理
 
-统一返回：
+响应结构与 code 总表见 **[errors.md](errors.md)**，此处不重复维护。
 
-```json
-{"code":0,"message":"ok","data":{...}}
-{"code":40300,"message":"只有作者可以修改","request_id":"..."}
-```
+- 请求绑定失败：handler 直接 `response.BadRequest`
+- service 哨兵错误：`ErrInvalidInput`、`ErrUsernameTaken`、`ErrEmailTaken`、`ErrInvalidCredentials` 集中在 `service/errors.go`，handler 用 `errors.Is` 映射
+- 401 分两种文案：登录凭据错误「用户名或密码错误」；token 失效「登录已失效，请重新登录」
+- 鉴权时数据库故障返回 503 / `50301`，不能当成 401
+- 未知错误只记日志，响应固定「服务器内部错误」，不泄露 SQL 或内部细节
 
-| code | HTTP | 含义 |
-|---|---|---|
-| 40000 | 400 | 参数错误 |
-| 40001 | 400 | 业务校验失败 |
-| 40100 | 401 | 未认证 / token 无效 |
-| 40300 | 403 | 无权限 |
-| 40400 | 404 | 资源不存在 |
-| 40900 | 409 | 唯一约束冲突 |
-| 42900 | 429 | 限流 |
-| 50000 | 500 | 内部错误 |
-| 50301 | 503 | 依赖不可用 |
-| 50400 | 504 | 请求超时 |
+迭代 2 起可改为 service 返回 `*apperr.Error`，handler 统一转换；迭代 0 的哨兵错误已足够。
 
-迭代 0 用哨兵错误（`ErrInvalidInput`、`ErrUsernameTaken` 等）+ `errors.Is` 映射；迭代 2 起改为 service 返回 `*apperr.Error`，handler 统一转成响应；未知错误记日志并返回 500，不泄露内部细节。
+## 七、认证与 token 契约
 
-## 七、并发设计
+- 算法 HS256，`iss=blog`，有效期 24 小时；claims：`user_id`、`username`、`ver`、`iat`、`exp`
+- 签发与解析集中在 `pkg/token`；解析强制 HMAC 算法、issuer、`exp`、`iat`，并拒绝 `user_id=0`
+- 单端登录：登录成功使 `users.token_version + 1`，token 带 `ver`；中间件比对库中当前值，旧 token 立即失效
+- 数据库只存版本号，不存 token；无登出接口，退出登录靠再次登录或等待过期
+- 中间件本次实现但**暂未挂载**，文章接口接入时再挂到受保护路由组
+- `role` 不在本轮 claims 中，迭代 4 加入；解析侧需兼容没有 `role` 的旧 token
+
+## 八、并发设计
 
 | 场景 | 实现 | 覆盖知识点 |
 |---|---|---|
@@ -278,3 +278,25 @@ homework4/
 | LRU（可选） | map + container/list + RWMutex | 算法 #18 |
 
 原则：并发代码必须有 `-race` 测试；关闭路径必须能排出所有 worker。
+
+## 九、已知安全风险
+
+| 风险 | 影响 | 处理 |
+|---|---|---|
+| 无登出 / token 吊销 | token 被偷后在下次登录或过期前一直可用 | 已知限制；迭代 3 评估黑名单 |
+| 无限流 / 验证码 | 可暴力破解密码，bcrypt 持续消耗 CPU | 迭代 3 限流 |
+| 明文 HTTP | 密码与 token 可被窃听 | 生产必须由反向代理终止 TLS |
+| 注册 409 可枚举账号 | 与登录的枚举防护不对称 | 已知残余风险，迭代 3 配合限流缓解 |
+| token 无设备绑定 | 同一 token 可在多设备使用 | 单端登录只能限制“最新一次”，不区分设备 |
+| 并发登录先返回者可能立即失效 | 客户端刚拿到 token 就 401 | 单端策略固有行为，文档写明 |
+| 密码策略仅长度 | 弱密码、泄露库密码可通过 | 迭代 4 及后续评估 |
+| 每请求查一次 `token_version` | 增加数据库读压力 | 主键单列查询；迭代 3 可用 Redis 缓存 |
+| 密钥轮换使全部 token 失效 | 所有用户需重新登录 | 当前无 kid/多密钥，作业阶段接受 |
+
+## 十、迭代 4 关联项（勿遗漏）
+
+> 以下不属于登录迭代 0 的实现范围，但改动用户体系时必须一并处理。
+
+1. token claims 增加 `role`；中间件对没有 `role` 的旧 token 按 `user` 处理，保证向后兼容
+2. 修改密码成功后必须执行 `token_version + 1`，让旧 token 立即失效
+3. 登录/注册响应、`docs/api.md` 的 JWT 载荷说明、`docs/errors.md` 的权限错误同步更新

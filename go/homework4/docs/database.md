@@ -11,8 +11,9 @@
 │ username  UQ  │        │ title / content   │
 │ password bcrypt│       │ user_id    FK idx │
 │ email     UQ* │        │ status / view_count│
-│ nickname      │        │ deleted_at        │
-│ role          │        └────────┬─────────┘
+│ token_version │        │ deleted_at        │
+│ nickname      │        └────────┬─────────┘
+│ role          │                 │ 1:N
 └──────┬────────┘                 │ 1:N
        │ 1:N                      │
        ▼                          ▼
@@ -38,6 +39,7 @@
 | username | varchar(50) | NOT NULL, UNIQUE |
 | password | varchar(60) | NOT NULL（bcrypt） |
 | email | varchar(255) | NOT NULL |
+| token_version | bigint | NOT NULL DEFAULT 0（单端登录版本） |
 | nickname | varchar(50) | 可空 |
 | avatar_url | text | 可空 |
 | role | varchar(20) | NOT NULL DEFAULT 'user' |
@@ -45,6 +47,8 @@
 | created_at / updated_at | timestamptz | NOT NULL |
 
 索引：`users_email_lower_uidx UNIQUE (lower(email))`。
+
+`token_version` 是单端登录的版本号：每次**成功**登录原子 +1 并写入 JWT 的 `ver` claim；鉴权时与库中当前值比对，旧 token 立即失效。数据库不存 token 本身。失败登录不改变该值；迭代 4 改密码成功后也必须 +1。
 
 ### posts
 
@@ -99,6 +103,7 @@ CREATE INDEX idx_post_tags_tag_id ON post_tags (tag_id);
 | 迭代 | 变更 | 迁移文件 |
 |---|---|---|
 | 0 | AutoMigrate 建 users、posts | 无（技术债） |
+| 0（登录） | users 加 `token_version`；迭代 1 并入基线 | 无（AutoMigrate） |
 | 1 | 基线化；新建 comments + 外键 + 索引 | `000001_baseline`、`000002_comments` |
 | 2 | posts 加 status / view_count / deleted_at；建索引；老数据回填 published | `000003_post_lifecycle` |
 | 3 | pg_trgm 扩展 + 标题 GIN 索引 | `000004_search_index` |
@@ -143,6 +148,7 @@ DROP INDEX IF EXISTS idx_users_email;
 5. 大表 UPDATE 分批；大表建索引用 `CREATE INDEX CONCURRENTLY`（注意不能在事务内）
 6. 失败进入 dirty 状态：定位失败语句，`migrate force <version>` 恢复后再修
 7. 生产回滚优先"向前修复"（新写一个迁移），而不是 down
+8. 改动已有表（如给 `users` 加列）前先备份，并验证备份可读；具体命令与恢复演练见 [runbook.md](runbook.md) 3.1
 
 ## 五、迁移演练清单
 

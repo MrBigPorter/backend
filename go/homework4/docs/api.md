@@ -4,7 +4,9 @@
 
 ## 一、通用约定
 
-**认证**：需要登录的接口带请求头 `Authorization: Bearer <token>`。JWT 24 小时有效，载荷含 `user_id`、`username`、`role`。
+**认证**：需要登录的接口带请求头 `Authorization: Bearer <token>`。JWT 24 小时有效，claims 含 `user_id`、`username`、`ver`（token 版本）；`role` 在迭代 4 加入。每次成功登录会使该用户之前签发的 token 失效。
+
+**请求体**：上限 1MB，超过返回 400。
 
 **成功返回**：
 
@@ -15,20 +17,10 @@
 **失败返回**：
 
 ```json
-{"code":40300,"message":"只有作者可以修改","request_id":"..."}
+{"code":40100,"message":"用户名或密码错误"}
 ```
 
-| code | HTTP | 含义 |
-|---|---|---|
-| 40000 | 400 | 参数错误 |
-| 40100 | 401 | 未认证 / token 无效 |
-| 40300 | 403 | 无权限 |
-| 40400 | 404 | 资源不存在 |
-| 40900 | 409 | 唯一约束冲突 |
-| 42900 | 429 | 限流 |
-| 50000 | 500 | 内部错误 |
-| 50301 | 503 | 依赖不可用 |
-| 50400 | 504 | 请求超时 |
+错误码含义、401 的两种文案、503 与 401 的区别见 **[errors.md](errors.md)**，本文不重复。`request_id` 是迭代 1 的目标字段，当前尚未输出。
 
 ## 二、接口清单
 
@@ -83,15 +75,36 @@ Content-Type: application/json
 
 ```http
 POST /api/v1/login
+Content-Type: application/json
 
-{"username":"porter","password":"123456"}
+{"account":"porter","password":"123456"}
 ```
+
+`account` 可以是 username 或 email，service 统一 trim + 转小写后查询；password 原样，不 trim。
+
+| 字段 | 规则 |
+|---|---|
+| account | 必填，trim + 转小写后匹配 username 或 email |
+| password | 必填，≤72 字节（bcrypt 上限；超长拒绝，不截断） |
+
+成功返回 200，响应头带 `Cache-Control: no-store`：
 
 ```json
-{"code":0,"message":"ok","data":{"token":"eyJ..."}}
+{"code":0,"message":"ok","data":{
+  "token":"eyJ...",
+  "user":{"id":1,"username":"porter","email":"porter@example.com","created_at":"2026-11-28T10:00:00Z"}
+}}
 ```
 
-- 401 用户名或密码错误（不区分具体原因）
+错误：
+
+- 400 缺字段 / 非法 JSON / password 超过 72 字节 / body 超过 1MB（`code=40000`）
+- 401 账号不存在或密码错误，统一「用户名或密码错误」，不区分原因（`code=40100`）
+- 500 数据库或 token 签发失败（`code=50000`）
+
+**单端登录**：同一账号再次登录成功后，之前签发的 token 立即失效（受保护接口返回 401「登录已失效，请重新登录」）。登录失败不会影响现有 token。
+
+完整错误码见 [errors.md](errors.md)。
 
 ### 创建文章（迭代 0）
 
@@ -129,7 +142,13 @@ curl -s -X POST $BASE/register -H 'Content-Type: application/json' \
   -d '{"username":"porter","password":"123456","email":"porter@example.com"}'
 
 TOKEN=$(curl -s -X POST $BASE/login -H 'Content-Type: application/json' \
-  -d '{"username":"porter","password":"123456"}' | jq -r '.data.token')
+  -d '{"account":"porter","password":"123456"}' | jq -r '.data.token')
+
+# 邮箱登录、错误密码
+curl -s -X POST $BASE/login -H 'Content-Type: application/json' \
+  -d '{"account":"PORTER@example.com ","password":"123456"}' | jq '.code'
+curl -s -X POST $BASE/login -H 'Content-Type: application/json' \
+  -d '{"account":"porter","password":"wrong"}' | jq '.code,.message'
 
 curl -s $BASE/posts
 curl -s -X POST $BASE/posts -H "Authorization: Bearer $TOKEN" \

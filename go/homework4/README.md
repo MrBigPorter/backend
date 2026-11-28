@@ -12,6 +12,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 | [docs/environment.md](docs/environment.md) | Viper 配置、环境变量与工具清单 |
 | [docs/runbook.md](docs/runbook.md) | 开发 / 测试 / 生产环境的启动、验证与排错命令 |
 | [docs/api.md](docs/api.md) | 接口清单、请求/响应、冒烟脚本 |
+| [docs/errors.md](docs/errors.md) | 全局错误码、401 两种语义、登录/鉴权错误矩阵 |
 | [docs/testing.md](docs/testing.md) | 测试分层与每轮测试用例 |
 | [docs/test-report.md](docs/test-report.md) | 迭代 0 注册接口测试报告（用例、实际响应、结果） |
 | [docs/roadmap.md](docs/roadmap.md) | 迭代路线与交付节点 |
@@ -37,11 +38,12 @@ openspec show user-auth                      # 查看注册规格
 openspec list                                # 进行中的变更
 ```
 
-当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。下一个变更为 `add-user-login`。
+当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 的规格与文档已完成（proposal/design/spec/tasks + `docs/errors.md`），代码待按 `openspec/changes/add-user-login/tasks.md` 分阶段实现。
 
 ## 实施状态
 
 - 已完成：八份设计文档 + 测试报告、OpenSpec 注册规格；迭代 0 的 `go.mod` 依赖、`models` 模型、`pkg/response` 统一响应、Viper `config` 配置、`db` 连接与 AutoMigrate；**注册功能端到端**——`service` 业务与 10 个测试、`handlers` + DTO、`router` 路由装配、`main` 启动装配；冒烟 9 条用例与数据库校验通过，详见 [docs/test-report.md](docs/test-report.md)
+- **登录（文档阶段）**：OpenSpec 变更 `add-user-login`（登录、单端 token、鉴权中间件、错误矩阵）与 `docs/errors.md` 已完成；生产代码按 tasks 分阶段实现，助手负责文档与测试
 - 进行中：登录与 JWT 签发、文章 CRUD（见下方清单）
 - 运行说明见 [docs/runbook.md](docs/runbook.md)；测试结果见 [docs/test-report.md](docs/test-report.md)；每轮更新本文件
 
