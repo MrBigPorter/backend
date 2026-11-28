@@ -10,6 +10,7 @@ import (
 
 	"blog/models"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -187,5 +188,67 @@ func TestRegisterConcurrent(t *testing.T) {
 
 	if success != 1 || taken != 1 {
 		t.Fatalf("success=%d taken=%d, 期望各 1", success, taken)
+	}
+}
+
+// 查库失败（不是"记录不存在"）时必须返回错误，不能当成"可以注册"。
+func TestRegisterQueryError(t *testing.T) {
+	svc := newTestAuthService(t)
+
+	// 关掉底层连接池，模拟数据库不可用。
+	sqlDB, err := svc.db.DB()
+	if err != nil {
+		t.Fatalf("获取底层 sql.DB 失败: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("关闭测试连接失败: %v", err)
+	}
+
+	user, err := svc.Register("tester", "tester@example.com", "123456")
+
+	if err == nil {
+		t.Fatal("数据库不可用却返回成功")
+	}
+	if errors.Is(err, ErrUsernameTaken) || errors.Is(err, ErrEmailTaken) {
+		t.Fatalf("查询错误被误判成重复注册: %v", err)
+	}
+	if user != nil {
+		t.Fatalf("出错时不应返回用户，实际: %+v", user)
+	}
+}
+
+// 唯一约束映射：约束名 → 业务错误；未知冲突原样返回。
+func TestMapUniqueViolation(t *testing.T) {
+	conflict := func(constraint string) error {
+		return &pgconn.PgError{Code: "23505", ConstraintName: constraint}
+	}
+
+	tests := []struct {
+		name string
+		err  error
+		want error // nil 表示不映射，应原样返回
+	}{
+		{"用户名约束", conflict("idx_users_username"), ErrUsernameTaken},
+		{"邮箱约束", conflict("idx_users_email"), ErrEmailTaken},
+		{"未知约束", conflict("idx_posts_slug"), nil},
+		{"非 23505", &pgconn.PgError{Code: "23503", ConstraintName: "idx_users_email"}, nil},
+		{"普通错误", errors.New("connection refused"), nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := mapUniqueViolation(tt.err)
+
+			if tt.want != nil {
+				if !errors.Is(got, tt.want) {
+					t.Fatalf("got = %v, 期望 %v", got, tt.want)
+				}
+				return
+			}
+			// 不映射时必须是同一个 error，不能被吞掉或替换。
+			if got != tt.err {
+				t.Fatalf("got = %v, 期望原样返回 %v", got, tt.err)
+			}
+		})
 	}
 }

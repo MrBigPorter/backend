@@ -49,20 +49,26 @@ func (s *AuthService) Register(username, email, password string) (*models.User, 
 		user = models.User{Username: username, Email: email, Password: string(hash)}
 		if err := s.db.Create(&user).Error; err != nil {
 			//并发注册时，会拿到唯一约束错误
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-				if strings.Contains(pgErr.ConstraintName, "username") {
-					return nil, ErrUsernameTaken
-				}
-				if strings.Contains(pgErr.ConstraintName, "email") {
-					return nil, ErrEmailTaken
-				}
-			}
-
-			return nil, err
+			return nil, mapUniqueViolation(err)
 		}
 	default:
 		return nil, err
 	}
 	return &user, nil
+}
+
+// mapUniqueViolation 把 PostgreSQL 的唯一约束冲突（23505）翻译成业务错误。
+// 约束名里带 username/email 就映射成对应哨兵错误；
+// 其他约束或不是 23505 的错误原样返回，交给上层记日志返回 500。
+func mapUniqueViolation(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		if strings.Contains(pgErr.ConstraintName, "username") {
+			return ErrUsernameTaken
+		}
+		if strings.Contains(pgErr.ConstraintName, "email") {
+			return ErrEmailTaken
+		}
+	}
+	return err
 }

@@ -35,7 +35,8 @@ HTTP 层    handlers/   参数绑定、校验、调 service、组装响应
 ```
 homework4/
 ├── go.mod / go.sum          # 模块与依赖
-├── main.go                  # 启动、连库、AutoMigrate、注册路由
+├── main.go                  # 装配依赖、启动
+├── router/router.go         # gin.Engine、中间件、路由注册
 ├── docker-compose.yml       # db 服务（迭代 3 加 redis）
 ├── .env.example             # 环境变量模板
 ├── .gitignore               # .env、*.log
@@ -50,7 +51,7 @@ homework4/
 └── docs/                    # 六份设计文档 + environment.md
 ```
 
-职责：根目录只放启动入口和部署文件；每个 Go 包只负责一层；`pkg/` 不反向依赖上层；`docs/` 只放文档。
+职责：根目录只放启动入口和部署文件；每个 Go 包只负责一层；`main` 只做装配，路由集中在 `router/`；`pkg/` 不反向依赖上层；`docs/` 只放文档。
 
 后续迭代增加：
 - 迭代 1：`middleware/`、`migrations/`、`Dockerfile`、`Makefile`
@@ -220,7 +221,8 @@ RequestID → Logger → Recovery → CORS → RateLimit → [Auth] → Timeout
 
 ```
 homework4/
-├── main.go                      # 组装依赖、路由、优雅关闭
+├── main.go                      # 装配依赖、启动、优雅关闭
+├── router/router.go             # gin.Engine、中间件、路由注册
 ├── config/{config.go,config.dev.yaml,config.prod.yaml}
 ├── models/models.go             # User / Post / Comment / Tag
 ├── middleware/

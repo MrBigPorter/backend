@@ -13,9 +13,10 @@
 ## 二、测试环境
 
 - 独立库 `blog_test`，通过 `TEST_DATABASE_URL` 指定
-- `testutil.SetupDB(t)`：建连、执行迁移、注册清理
+- `go test ./...` 会并行跑各包，因此每个测试包用独立 schema：service 用 `public`，handler 用 `handlers_test`，互不干扰
 - 每个测试前 TRUNCATE 相关表，`t.Cleanup` 清理
 - 默认命令：`go test ./... -race`
+- 每轮实际执行结果（用例、请求、响应、结论）记录在 `docs/test-report.md`
 - service 覆盖率目标 ≥ 70%
 - Redis 不可用时必须走"降级直查 DB"分支，并有测试覆盖
 
