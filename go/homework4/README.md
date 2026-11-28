@@ -25,6 +25,8 @@ go run .                          # 起应用（或 air 热重载）
 
 测试、生产模拟与排错见 [docs/runbook.md](docs/runbook.md)。
 
+热重载（可选）：`go install github.com/air-verse/air@latest` 安装一次，之后在项目根目录运行 `~/go/bin/air` 代替 `go run .`；详见 runbook 1.3。
+
 ## 功能规格（OpenSpec）
 
 功能级需求与验收场景用 [OpenSpec](https://github.com/Fission-AI/OpenSpec) 管理，放在 `openspec/`；总体设计仍在 `docs/`。

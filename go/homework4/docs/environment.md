@@ -61,7 +61,7 @@ jwt_secret: "dev-secret-change-me-at-least-32-bytes"
 
 | 迭代 | 工具 | 用途 |
 |---|---|---|
-| 0 | curl、jq、Postman（可选）、Viper | 冒烟测试、配置加载 |
+| 0 | curl、jq、Postman（可选）、Viper、air（热重载） | 冒烟测试、配置加载、改代码自动重启 |
 | 1 | golang-migrate CLI、golangci-lint、make | 迁移、静态检查、命令入口 |
 | 3 | redis-cli（容器内） | 查缓存 key |
 | 6 | swag CLI | 生成 Swagger |
