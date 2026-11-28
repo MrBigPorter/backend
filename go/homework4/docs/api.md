@@ -61,9 +61,23 @@ Content-Type: application/json
 {"username":"porter","password":"123456","email":"porter@example.com"}
 ```
 
-- 201 成功
-- 409 用户名或邮箱已存在
-- 400 缺字段 / 密码长度不足
+字段规则：
+
+| 字段 | 规则 |
+|---|---|
+| username | trim + 转小写后 3–50 个字符，仅允许 `a-z0-9_` |
+| email | trim + 转小写，合法邮箱格式，≤254 字节 |
+| password | 6–72 字节（bcrypt 上限），不 trim、不改写 |
+
+成功返回 201：
+
+```json
+{"code":0,"message":"ok","data":{"id":1,"username":"porter","email":"porter@example.com","created_at":"2026-11-28T10:00:00Z"}}
+```
+
+- 400 缺字段 / 长度或字符不合法 / 邮箱格式错误 / body 不是合法 JSON（`code=40000`）
+- 409 用户名或邮箱已被注册，统一提示「用户名或邮箱已被注册」，不区分具体字段（`code=40900`）
+- 500 数据库错误（`code=50000`）
 
 ### 登录
 

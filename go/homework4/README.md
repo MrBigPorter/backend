@@ -14,6 +14,18 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 | [docs/testing.md](docs/testing.md) | 测试分层与每轮测试用例 |
 | [docs/roadmap.md](docs/roadmap.md) | 迭代路线与交付节点 |
 
+## 功能规格（OpenSpec）
+
+功能级需求与验收场景用 [OpenSpec](https://github.com/Fission-AI/OpenSpec) 管理，放在 `openspec/`；总体设计仍在 `docs/`。
+
+```bash
+openspec list                              # 进行中的变更
+openspec show add-user-registration        # 查看注册规格
+openspec validate add-user-registration    # 校验规格
+```
+
+当前变更：`add-user-registration`（注册，迭代 0）。实现完成后用 `openspec archive` 归档到 `openspec/specs/`。
+
 ## 实施状态
 
 - 已完成：七份设计文档；迭代 0 的 `go.mod` 依赖、`models` 模型、`pkg/response` 统一响应、Viper `config` 配置、`db` 连接与 AutoMigrate（`build`/`vet` 通过）
