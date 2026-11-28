@@ -66,7 +66,7 @@ Content-Type: application/json
 | 字段 | 规则 |
 |---|---|
 | username | trim + 转小写后 3–50 个字符，仅允许 `a-z0-9_` |
-| email | trim + 转小写，合法邮箱格式，≤254 字节 |
+| email | trim + 转小写，合法邮箱格式（含 `@` 与带 `.` 的域名），≤254 字节 |
 | password | 6–72 字节（bcrypt 上限），不 trim、不改写 |
 
 成功返回 201：

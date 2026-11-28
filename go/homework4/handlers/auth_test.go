@@ -5,6 +5,7 @@
 package handlers_test
 
 import (
+	"blog/db"
 	"blog/handlers"
 	"blog/models"
 	"blog/router"
@@ -18,7 +19,6 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -47,7 +47,7 @@ func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 	const schema = "handlers_test"
 
 	// 先用默认 schema 建出独立 schema，再带着 search_path 重新连。
-	admin, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	admin, err := db.New(dsn)
 	if err != nil {
 		t.Fatalf("连接测试数据库失败: %v", err)
 	}
@@ -66,7 +66,7 @@ func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
 
-	conn, err := gorm.Open(postgres.Open(u.String()), &gorm.Config{})
+	conn, err := db.New(u.String())
 	if err != nil {
 		t.Fatalf("连接测试数据库失败: %v", err)
 	}

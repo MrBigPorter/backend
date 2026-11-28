@@ -264,7 +264,7 @@ homework4/
 | 50301 | 503 | 依赖不可用 |
 | 50400 | 504 | 请求超时 |
 
-service 返回 `*apperr.Error`；handler 统一转成响应；未知错误记日志并返回 500，不泄露内部细节。
+迭代 0 用哨兵错误（`ErrInvalidInput`、`ErrUsernameTaken` 等）+ `errors.Is` 映射；迭代 2 起改为 service 返回 `*apperr.Error`，handler 统一转成响应；未知错误记日志并返回 500，不泄露内部细节。
 
 ## 七、并发设计
 

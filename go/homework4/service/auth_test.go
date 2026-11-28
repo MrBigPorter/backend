@@ -8,12 +8,11 @@ import (
 	"sync"
 	"testing"
 
+	"blog/db"
 	"blog/models"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
 )
 
 // newTestAuthService 连接 blog_test、迁移、清空数据，返回可用的 AuthService。
@@ -26,7 +25,7 @@ func newTestAuthService(t *testing.T) *AuthService {
 		t.Skip("未设置 TEST_DATABASE_URL，跳过数据库测试")
 	}
 
-	conn, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	conn, err := db.New(dsn)
 	if err != nil {
 		t.Fatalf("连接测试库失败: %v", err)
 	}
@@ -147,6 +146,15 @@ func TestRegisterInvalidInput(t *testing.T) {
 			if !errors.Is(err, ErrInvalidInput) {
 				t.Fatalf("err = %v, 期望 ErrInvalidInput", err)
 			}
+
+			// spec：校验失败不得写入数据库
+			var count int64
+			if err := svc.db.Model(&models.User{}).Count(&count).Error; err != nil {
+				t.Fatalf("统计用户数失败: %v", err)
+			}
+			if count != 0 {
+				t.Fatalf("校验失败却写入了 %d 条记录", count)
+			}
 		})
 	}
 }
@@ -188,6 +196,15 @@ func TestRegisterConcurrent(t *testing.T) {
 
 	if success != 1 || taken != 1 {
 		t.Fatalf("success=%d taken=%d, 期望各 1", success, taken)
+	}
+
+	// spec：并发注册同一 username，数据库中只有一条记录
+	var count int64
+	if err := svc.db.Model(&models.User{}).Where("username = ?", "porter").Count(&count).Error; err != nil {
+		t.Fatalf("统计用户数失败: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("库中 porter 记录数 = %d, 期望 1", count)
 	}
 }
 

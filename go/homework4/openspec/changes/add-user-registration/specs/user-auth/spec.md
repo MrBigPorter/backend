@@ -22,7 +22,7 @@
 
 ### Requirement: 注册输入校验
 
-注册请求 MUST 校验 username、email、password 三个字段。username 归一化后 MUST 为 3–50 个字符（按 rune 计）且仅含 `a-z0-9_`；email MUST 为合法邮箱格式且不超过 254 字节；password MUST 为 6–72 字节。任一校验失败 MUST 返回 400 与 `code=40000`，且不写入数据库。
+注册请求 MUST 校验 username、email、password 三个字段。username 归一化后 MUST 为 3–50 个字符（按 rune 计）且仅含 `a-z0-9_`；email MUST 为合法邮箱格式（含 `@` 与带 `.` 的域名）且不超过 254 字节；password MUST 为 6–72 字节。任一校验失败 MUST 返回 400 与 `code=40000`，且不写入数据库。
 
 #### Scenario: 字段缺失
 
