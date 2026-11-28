@@ -27,22 +27,31 @@
 | 数据卷 | pg_data:/var/lib/postgresql（18+ 新布局，数据在子目录 `18/docker`） |
 | 健康检查 | pg_isready -U blog -d blog（5s 间隔） |
 
-## 3. 应用环境变量
+## 3. 应用配置（Viper，迭代 0 起）
 
-| 变量 | 开发值 | 说明 |
-|---|---|---|
-| DATABASE_URL | host=localhost port=5433 user=blog password=blog dbname=blog sslmode=disable | 容器内改为 host=db port=5432 |
-| JWT_SECRET | 随便一个长字符串 | 生产必须 ≥32 字节并走 Secret |
-| PORT | 8080 | 监听端口 |
+配置文件在 `config/`，`CONFIG_ENV` 选择环境（默认 dev）：
 
-- `.env` 不提交；`.env.example` 提交
-- `go run` 不会自动读 `.env`：用 `set -a; source .env; set +a`，或装 direnv
-- 迭代 1 换 Viper 后由配置文件 + 环境变量覆盖
+| 文件 | 用途 |
+|---|---|
+| config.dev.yaml | 开发默认值，克隆即可跑 |
+| config.prod.yaml | 生产骨架，密钥留空，由环境变量注入 |
+
+`config.dev.yaml` 的核心项：
+
+```yaml
+port: 8080
+database_url: "host=localhost port=5433 user=blog password=blog dbname=blog sslmode=disable"
+jwt_secret: "dev-secret-change-me-at-least-32-bytes"
+```
+
+- 优先级：环境变量 > 配置文件（Viper `AutomaticEnv` + `SetEnvKeyReplacer(".", "_")`）
+- 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT` 覆盖 yaml，不把密钥写进文件
+- `.env` 可选：本地临时覆盖时 `set -a; source .env; set +a`；不加载也能跑，yaml 已有默认值
 
 ## 4. Go 模块与依赖
 
 - `go mod init blog`
-- 依赖：gin、gorm.io/gorm、gorm.io/driver/postgres、golang-jwt/jwt/v5、golang.org/x/crypto（bcrypt）
+- 依赖：gin、gorm.io/gorm、gorm.io/driver/postgres、golang-jwt/jwt/v5、golang.org/x/crypto（bcrypt）、spf13/viper
 - 国内网络可设 `GOPROXY=https://goproxy.cn,direct`
 - 验证：`go mod tidy && go build ./...`
 
@@ -50,16 +59,16 @@
 
 | 迭代 | 工具 | 用途 |
 |---|---|---|
-| 0 | curl、jq、Postman（可选） | 冒烟测试 |
-| 1 | golang-migrate CLI、golangci-lint、make、Viper | 迁移、静态检查、命令入口、配置 |
+| 0 | curl、jq、Postman（可选）、Viper | 冒烟测试、配置加载 |
+| 1 | golang-migrate CLI、golangci-lint、make | 迁移、静态检查、命令入口 |
 | 3 | redis-cli（容器内） | 查缓存 key |
 | 6 | swag CLI | 生成 Swagger |
 
 ## 6. 环境文件与忽略
 
-- `.env`（本地，不提交）
-- `.env.example`（提交，模板）
-- `.gitignore`：`.env`、`*.log`
+- `.env`（已提交；课程项目，无真实密钥）
+- `.env.example`（同内容模板）
+- `.gitignore`：`*.log`、`.DS_Store`
 - 不使用 SQLite，不产生 blog.db
 
 ## 7. 验证清单
@@ -70,7 +79,7 @@ docker compose version                    # v5.x
 colima status                             # running
 docker compose up -d --wait db            # 拉起并等 healthy
 psql "host=localhost port=5433 user=blog password=blog dbname=blog sslmode=disable" -c 'select 1'
-set -a; source .env; set +a
+set -a; source .env; set +a            # 可选：用 .env 覆盖 yaml 默认值
 go build ./...
 go run .                                  # 代码阶段再执行
 curl -s localhost:8080/healthz
@@ -82,7 +91,8 @@ curl -s localhost:8080/healthz
 |---|---|---|
 | 5432 被本机 PG 占用 | 端口冲突/连错库 | 统一用 5433 |
 | colima 未启动 | cannot connect to docker daemon | `colima start` |
-| `.env` 没被加载 | 连库用默认值或报错 | `source .env` 或用 direnv |
+| `.env` 没被加载 | 连库用默认值或报错 | `source .env` 或用 direnv（yaml 有默认值时可不加载） |
+| 改了 yaml 不生效 | 仍是旧值 | 环境变量优先级更高，先 `printenv DATABASE_URL` 检查 |
 | 首次拉镜像慢 | up 卡住 | 等 pull，或先 `docker pull postgres:18-alpine` |
 | 删卷丢数据 | 数据消失 | 备份 pg_data，别随意 `down -v` |
 | sslmode=disable 用于生产 | 安全风险 | 仅本地开发 |

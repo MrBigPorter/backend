@@ -9,7 +9,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 | [docs/requirements.md](docs/requirements.md) | 作业要求映射、功能与非功能需求 |
 | [docs/architecture.md](docs/architecture.md) | 技术选型、分层、部署与请求链路、并发设计 |
 | [docs/database.md](docs/database.md) | ER 图、表结构、Schema 演进、迁移规范 |
-| [docs/environment.md](docs/environment.md) | 本机、容器、环境变量与工具清单 |
+| [docs/environment.md](docs/environment.md) | Viper 配置、环境变量与工具清单 |
 | [docs/api.md](docs/api.md) | 接口清单、请求/响应、冒烟脚本 |
 | [docs/testing.md](docs/testing.md) | 测试分层与每轮测试用例 |
 | [docs/roadmap.md](docs/roadmap.md) | 迭代路线与交付节点 |
@@ -24,7 +24,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 
 ```
 docs/           设计文档
-config/         读取环境变量
+config/         Viper 配置（config.dev.yaml）
 models/         GORM 模型（User、Post）
 service/        业务逻辑（auth、post）
 handlers/       HTTP 层（参数绑定、返回）
@@ -37,11 +37,11 @@ README.md       本文件
 
 1. [x] `models/models.go`：`User`（username/email 唯一、password 存 bcrypt）、`Post`（user_id 外键索引）
 2. [x] `pkg/response`：统一响应结构 + 成功/错误封装
-3. [ ] `config/config.go`：读取环境变量，提供本地默认值
+3. [ ] `config/`：Viper 读取 `config.dev.yaml`，环境变量可覆盖
 4. [ ] `main.go` 里调用 `db.AutoMigrate(&models.User{}, &models.Post{})`
 5. [ ] `service/auth.go`：注册、登录、JWT 签发
 6. [ ] `service/post.go`：创建/列表/详情/更新/删除，更新删除校验作者
 7. [ ] `handlers/`：参数绑定 + 调 service + `pkg/response` 返回
 8. [ ] 在 `main.go` 注册 `/api/v1` 路由，按 `docs/api.md` 跑通冒烟脚本
 
-迭代 1 会把 AutoMigrate 换成版本化迁移，并补评论、测试、Viper、健康检查等。
+迭代 1 会把 AutoMigrate 换成版本化迁移，并补评论、测试、健康检查等。

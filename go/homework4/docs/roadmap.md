@@ -6,8 +6,8 @@
 
 | 迭代 | 主题 | 新需求 | 技术/架构升级 | 迁移演练 | 可交付 |
 |---|---|---|---|---|---|
-| 0 | MVP | 注册/登录、文章 CRUD | 项目骨架、handler/service、统一返回、Compose 起 PG、AutoMigrate | 无（故意留技术债） | 可演示 |
-| 1 | 评论 + 生产基线 | 评论 | golang-migrate、Viper、优雅关闭、Request-ID、healthz、Makefile、首批测试 | 基线迁移、建表+外键+索引、down | **作业交付点** |
+| 0 | MVP | 注册/登录、文章 CRUD | 项目骨架、Viper 配置、handler/service、统一返回、Compose 起 PG、AutoMigrate | 无（故意留技术债） | 可演示 |
+| 1 | 评论 + 生产基线 | 评论 | golang-migrate、优雅关闭、Request-ID、healthz、Makefile、首批测试 | 基线迁移、建表+外键+索引、down | **作业交付点** |
 | 2 | 文章生命周期 | 草稿/发布、软删除、浏览量 | 状态机、GORM 软删除、atomic 计数+Ticker、异步日志、超时中间件 | 加列+默认值+回填、数据迁移、索引 | 可交付 |
 | 3 | 规模与查询 | 分页、标题搜索、热门文章 | 分页、Preload 防 N+1、EXPLAIN、Redis 缓存、限流 | 索引、pg_trgm、并发建索引的坑 | 可交付 |
 | 4 | 用户体系 | 昵称/头像、角色、改密码 | RBAC、JWT claims 兼容旧 token | 加列回填、大小写不敏感唯一索引 | 可交付 |

@@ -9,7 +9,7 @@
 | 数据库 | PostgreSQL 18（Docker，宿主机 5433） | 真实项目常用；本机 5432 已被占用 |
 | 认证 | JWT（golang-jwt/jwt/v5） | 作业要求；v5 为维护中的版本 |
 | 密码 | bcrypt | 作业要求；自带盐 |
-| 配置 | 环境变量 → Viper（迭代 1） | 先简单后规范 |
+| 配置 | Viper（config.dev.yaml / config.prod.yaml + 环境变量覆盖） | 一步到位：多环境只换文件，密钥仍走环境变量 |
 | 迁移 | AutoMigrate（迭代 0）→ golang-migrate（迭代 1） | 先跑通，再补版本化 |
 | 缓存 | Redis（迭代 3） | 详情热点缓存、限流 |
 | 日志 | log/slog（迭代 1 结构化，迭代 2 异步） | 标准库，零依赖 |
@@ -39,7 +39,10 @@ homework4/
 ├── docker-compose.yml       # db 服务（迭代 3 加 redis）
 ├── .env.example             # 环境变量模板
 ├── .gitignore               # .env、*.log
-├── config/config.go         # 读取环境变量
+├── config/
+│   ├── config.go            # Viper 加载、默认值、环境变量覆盖
+│   ├── config.dev.yaml      # 开发默认配置
+│   └── config.prod.yaml     # 生产骨架（密钥留空，走环境变量）
 ├── models/models.go         # User、Post
 ├── service/                 # auth.go、post.go（业务逻辑）
 ├── handlers/                # auth.go、post.go（HTTP 层）
