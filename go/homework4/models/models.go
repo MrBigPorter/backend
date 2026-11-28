@@ -4,12 +4,13 @@ import "time"
 
 // User表结构体
 type User struct {
-	ID        uint   `gorm:"primaryKey"`
-	Username  string `gorm:"size:50;uniqueIndex;not null"`
-	Email     string `gorm:"size:255;uniqueIndex;not null"`
-	Password  string `gorm:"size:60;not null"`
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID           uint   `gorm:"primaryKey"`
+	Username     string `gorm:"size:50;uniqueIndex;not null"`
+	Email        string `gorm:"size:255;uniqueIndex;not null"`
+	Password     string `gorm:"size:60;not null"`
+	TokenVersion uint   `gorm:"not null;default:0"`
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 // Post 表结构体

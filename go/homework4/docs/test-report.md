@@ -1,10 +1,10 @@
-# 注册接口测试报告
+# 迭代 0 测试报告
 
-- 测试日期：2026-11-28
-- 测试对象：`POST /api/v1/register`
+- 测试日期：2026-11-28（注册）、2026-11-29（请求体上限、JWT）
+- 测试对象：`POST /api/v1/register`、全局 1MB 请求体限制（BodyLimit）、JWT 签发与解析（`pkg/token`）
 - 环境：macOS (arm64) / Go 1.27.4 / PostgreSQL 18.7（Docker，宿主端口 5433）/ Gin 1.12.0 / GORM 1.31.2
 - 服务地址：`http://localhost:8080`
-- 测试方式：curl 冒烟（手工，模拟 Postman 请求）+ Go 自动化测试（`go test -race`）
+- 测试方式：curl 冒烟（手工，模拟 Postman 请求）+ Go 自动化测试（`go test`）
 
 ## 一、接口冒烟测试
 
@@ -89,7 +89,132 @@ TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable
 | `TestRegisterHandlerBadRequest` | 非法 JSON/缺字段/短密码/非法用户名/邮箱格式错误（5 个子用例）→ 400/40000 | PASS |
 | `TestRegisterHandlerInternalError` | 关闭连接池 → 500/50000，响应不含内部细节 | PASS |
 
-## 四、未覆盖说明
+## 四、请求体上限（BodyLimit，2026-11-29）
+
+### 4.1 自动化测试
+
+执行：
+
+```bash
+go test -count=1 ./middleware -run TestBodyLimit -v
+```
+
+结果：
+
+```
+=== RUN   TestBodyLimit
+=== RUN   TestBodyLimit/正常大小
+=== RUN   TestBodyLimit/超过1MB
+=== RUN   TestBodyLimit/超限后恢复
+--- PASS: TestBodyLimit (0.00s)
+    --- PASS: TestBodyLimit/正常大小 (0.00s)
+    --- PASS: TestBodyLimit/超过1MB (0.00s)
+    --- PASS: TestBodyLimit/超限后恢复 (0.00s)
+PASS
+ok  	blog/middleware	0.330s
+```
+
+| 子用例 | 请求体 | 期望 | 实际 | 结果 |
+|---|---|---|---|---|
+| 正常大小 | `{"name":"porter"}` | 200 | 200 | 通过 |
+| 超过1MB | `{"pad":"<2MB 的 a>"}` | 400 | 400 | 通过 |
+| 超限后恢复 | `{"name":"porter"}` | 200 | 200 | 通过 |
+
+测试使用独立的 Gin engine 和 `/test` 路由，handler 内调用 `ShouldBindJSON` 触发读取；不依赖数据库，也不需要 `TEST_DATABASE_URL`。最后一个子用例证明超限请求后服务仍能处理正常请求。
+
+### 4.2 手工冒烟
+
+生成约 2MB 的 JSON 并发送：
+
+```bash
+python3 -c 'import json; print(json.dumps({"username":"biguser","password":"123456","email":"big@example.com","pad":"a"*2000000}))' > /tmp/big.json
+
+curl -si -X POST http://localhost:8080/api/v1/register \
+  -H 'Content-Type: application/json' \
+  --data-binary @/tmp/big.json
+```
+
+实际响应头（节选）：
+
+```http
+Content-Length: 42
+Connection: close
+```
+
+实际响应体：
+
+```json
+{"code":40000,"message":"参数不合法"}
+```
+
+随后发送正常注册请求，返回 `code=0` 和 `id=8`，服务未退出、仍可正常处理请求。
+
+- `400 / 40000`：超过 1MB，绑定失败被映射为参数不合法
+- `Connection: close`：`MaxBytesReader` 超限后通知服务器关闭连接，属预期行为
+- `Content-Length: 42`：正好是上述错误 JSON 的字节数
+
+### 4.3 结论
+
+全局 BodyLimit 已通过 `router.New` 挂载，正常请求不受影响；超过 1MB 的请求返回 4xx，且不会拖垮后续请求。
+
+## 五、JWT 签发与解析（pkg/token，2026-11-29）
+
+### 5.1 自动化测试
+
+执行：
+
+```bash
+go test -count=1 ./pkg/token -v
+```
+
+结果：
+
+```
+=== RUN   TestSignParseRoundTrip
+--- PASS: TestSignParseRoundTrip (0.00s)
+=== RUN   TestParseRejectsInvalid
+=== RUN   TestParseRejectsInvalid/错误密钥
+=== RUN   TestParseRejectsInvalid/篡改_token
+=== RUN   TestParseRejectsInvalid/已过期
+=== RUN   TestParseRejectsInvalid/issuer_不符
+=== RUN   TestParseRejectsInvalid/缺少_exp
+=== RUN   TestParseRejectsInvalid/缺少_iat
+=== RUN   TestParseRejectsInvalid/user_id_为_0
+=== RUN   TestParseRejectsInvalid/alg_none
+=== RUN   TestParseRejectsInvalid/非法格式
+--- PASS: TestParseRejectsInvalid (0.00s)
+    --- PASS: TestParseRejectsInvalid/错误密钥 (0.00s)
+    --- PASS: TestParseRejectsInvalid/篡改_token (0.00s)
+    --- PASS: TestParseRejectsInvalid/已过期 (0.00s)
+    --- PASS: TestParseRejectsInvalid/issuer_不符 (0.00s)
+    --- PASS: TestParseRejectsInvalid/缺少_exp (0.00s)
+    --- PASS: TestParseRejectsInvalid/缺少_iat (0.00s)
+    --- PASS: TestParseRejectsInvalid/user_id_为_0 (0.00s)
+    --- PASS: TestParseRejectsInvalid/alg_none (0.00s)
+    --- PASS: TestParseRejectsInvalid/非法格式 (0.00s)
+PASS
+ok  	blog/pkg/token	0.351s
+```
+
+| 用例 | 覆盖点 | 结果 |
+|---|---|---|
+| `TestSignParseRoundTrip` | 签发后解析，`user_id`/`username`/`ver`/`iss` 一致，`exp` 约 24 小时后 | PASS |
+| 错误密钥 | 换一把密钥验签失败 | PASS |
+| 篡改 token | 尾部追加字符，签名校验失败 | PASS |
+| 已过期 | `exp` 在过去，解析失败 | PASS |
+| issuer 不符 | `iss=other`，被 `WithIssuer("blog")` 拒绝 | PASS |
+| 缺少 exp | 无过期时间，被 `WithExpirationRequired()` 拒绝 | PASS |
+| 缺少 iat | 无签发时间，自定义检查拒绝 | PASS |
+| user_id 为 0 | 自定义检查拒绝 | PASS |
+| alg none | 无签名 token，被 `WithValidMethods` 拒绝 | PASS |
+| 非法格式 | `not-a-token`，解析失败 | PASS |
+
+### 5.2 结论
+
+`pkg/token` 的签发/解析契约符合设计：只接受 HS256、`issuer=blog`、带 `exp`/`iat` 且 `user_id != 0` 的 token；过期、篡改、换密钥、`alg=none` 均无法通过。测试只依赖字符串密钥，不连接数据库，也不需要 `TEST_DATABASE_URL`。
+
+## 六、未覆盖说明
 
 - 500 分支没有放进 curl 冒烟：需要停掉数据库才能触发，属于破坏性操作；由 `TestRegisterHandlerInternalError` 自动化覆盖。
-- 注册限流、请求体大小限制不在迭代 0 范围（见 `openspec/changes/add-user-registration/proposal.md` 的 Non-Goals）。
+- 注册限流不在迭代 0 范围（见 `openspec/changes/add-user-registration/proposal.md` 的 Non-Goals）；请求体上限已在登录迭代落地，见第四节。
+- 登录 service / handler / 中间件测试尚未开始，对应登录迭代的第 4–6 阶段，完成后追加到本报告。

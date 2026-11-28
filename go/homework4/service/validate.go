@@ -1,17 +1,10 @@
 package service
 
 import (
-	"errors"
 	"fmt"
 	"net/mail"
 	"regexp"
 	"strings"
-)
-
-var (
-	ErrInvalidInput  = errors.New("invalid input")
-	ErrUsernameTaken = errors.New("username taken")
-	ErrEmailTaken    = errors.New("email taken")
 )
 
 var usernamePattern = regexp.MustCompile(`^[a-z0-9_]{3,50}$`)

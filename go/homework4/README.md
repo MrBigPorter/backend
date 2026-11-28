@@ -14,7 +14,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 | [docs/api.md](docs/api.md) | 接口清单、请求/响应、冒烟脚本 |
 | [docs/errors.md](docs/errors.md) | 全局错误码、401 两种语义、登录/鉴权错误矩阵 |
 | [docs/testing.md](docs/testing.md) | 测试分层与每轮测试用例 |
-| [docs/test-report.md](docs/test-report.md) | 迭代 0 注册接口测试报告（用例、实际响应、结果） |
+| [docs/test-report.md](docs/test-report.md) | 迭代 0 注册、请求体上限与 JWT 测试报告（用例、实际响应、结果） |
 | [docs/roadmap.md](docs/roadmap.md) | 迭代路线与交付节点 |
 
 ## 快速开始
@@ -38,28 +38,42 @@ openspec show user-auth                      # 查看注册规格
 openspec list                                # 进行中的变更
 ```
 
-当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 的规格与文档已完成（proposal/design/spec/tasks + `docs/errors.md`），代码待按 `openspec/changes/add-user-login/tasks.md` 分阶段实现。
+当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 的规格与文档已完成；代码已完成第 2–3 阶段（请求体上限、错误哨兵、`token_version`、`pkg/token`），第 4 阶段 `service.Login` 进行中。
 
 ## 实施状态
 
 - 已完成：八份设计文档 + 测试报告、OpenSpec 注册规格；迭代 0 的 `go.mod` 依赖、`models` 模型、`pkg/response` 统一响应、Viper `config` 配置、`db` 连接与 AutoMigrate；**注册功能端到端**——`service` 业务与 10 个测试、`handlers` + DTO、`router` 路由装配、`main` 启动装配；冒烟 9 条用例与数据库校验通过，详见 [docs/test-report.md](docs/test-report.md)
-- **登录（文档阶段）**：OpenSpec 变更 `add-user-login`（登录、单端 token、鉴权中间件、错误矩阵）与 `docs/errors.md` 已完成；生产代码按 tasks 分阶段实现，助手负责文档与测试
-- 进行中：登录与 JWT 签发、文章 CRUD（见下方清单）
+- 已完成（2026-11-29，登录第 2–3 阶段）：全局 1MB `BodyLimit` 中间件 + 自动化测试、`service/errors.go` 四个哨兵、`users.token_version`、`pkg/token` 签发/解析 + 10 个测试；详见 [docs/test-report.md](docs/test-report.md)
+- **登录（文档阶段）**：OpenSpec 变更 `add-user-login`（登录、单端 token、鉴权中间件、错误矩阵）与 `docs/errors.md` 已完成；生产代码按 tasks 分阶段实现，测试由你编写、助手 review
+- 进行中：`service.Login`（第 4 阶段）、后续 HTTP 登录与鉴权中间件、文章 CRUD（见下方清单）
 - 运行说明见 [docs/runbook.md](docs/runbook.md)；测试结果见 [docs/test-report.md](docs/test-report.md)；每轮更新本文件
 
-## 目录
+## 目录结构
 
+```text
+homework4/
+├── main.go                  # 装配依赖、启动 HTTP 服务
+├── config/                  # Viper 配置：config.go + dev/prod yaml
+├── db/                      # PostgreSQL 连接、AutoMigrate
+├── models/                  # GORM 模型（User、Post）
+├── service/                 # 业务逻辑：auth、validate、errors
+├── handlers/                # HTTP 层：请求绑定、DTO、错误映射
+├── middleware/              # Gin 中间件：bodylimit（鉴权后续加入）
+├── router/                  # gin.Engine、全局中间件、路由注册
+├── pkg/
+│   ├── response/            # 统一响应结构（code/message/data）
+│   └── token/               # JWT 签发与解析（登录迭代）
+├── docs/                    # 设计、运行手册、错误码、测试报告
+├── openspec/
+│   ├── specs/               # 已归档的能力规格（user-auth）
+│   └── changes/             # 进行中的变更（add-user-login）
+├── docker-compose.yml       # PostgreSQL（后续加 Redis）
+├── .env.example             # 环境变量模板
+├── go.mod / go.sum          # 模块与依赖
+└── README.md                # 本文件
 ```
-docs/           设计文档（含 test-report.md）
-config/         Viper 配置（config.dev.yaml）
-models/         GORM 模型（User、Post）
-service/        业务逻辑（auth、post）
-handlers/       HTTP 层（参数绑定、DTO、返回）
-router/         gin.Engine、中间件、路由注册
-pkg/response/   统一返回结构
-docker-compose.yml / .env.example / .gitignore
-README.md       本文件
-```
+
+分层方向：`handlers → service → models/GORM`，`main` 只负责装配；`pkg/` 放不依赖上层的公共代码。`blog`、`tmp/`、`coverage.out` 是本地构建/测试产物，不提交。
 
 ## 迭代 0 实现清单（进行中）
 

@@ -3,6 +3,8 @@
 package router
 
 import (
+	"blog/middleware"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -24,6 +26,8 @@ func New(h Handlers) *gin.Engine {
 	r := gin.New()
 	// Logger 记录请求；Recovery 把 panic 转成 500，避免整个进程退出。
 	r.Use(gin.Logger(), gin.Recovery())
+	// 全局限制请求体为 1MB（1 << 20 字节），登录/注册共用。
+	r.Use(middleware.BodyLimit(1 << 20))
 
 	// 所有业务接口统一挂在 /api/v1 下，handler 内只写相对路径。
 	v1 := r.Group("/api/v1")

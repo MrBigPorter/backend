@@ -13,23 +13,27 @@
 
 ## 2. 请求体上限（先做，便于理解中间件）
 
-- [ ] 2.1 【用户】实现 `middleware/bodylimit.go`：`http.MaxBytesReader`，上限 1MB；验证方式：单元测试对超限 body 返回 4xx
-- [ ] 2.2 【用户】在 `router.New` 全局挂载 `BodyLimit`；验证方式：对 `/api/v1/register` 发 2MB JSON，返回 4xx 且进程不退出
-- [ ] 2.3 【助手】补 bodylimit 测试；验证方式：超限请求与随后正常注册都符合预期
+> 完成：2026-11-29（2.1–2.3 全部通过）
+
+- [x] 2.1 【用户】实现 `middleware/bodylimit.go`：`http.MaxBytesReader`，上限 1MB；验证方式：单元测试对超限 body 返回 4xx
+- [x] 2.2 【用户】在 `router.New` 全局挂载 `BodyLimit`；验证方式：对 `/api/v1/register` 发 2MB JSON，返回 4xx 且进程不退出
+- [x] 2.3 【助手】补 bodylimit 测试；验证方式：超限请求与随后正常注册都符合预期
 
 ## 3. 基础件
 
-- [ ] 3.1 【用户】`go get github.com/golang-jwt/jwt/v5`；验证方式：`go build ./...` 通过，`go.mod` 出现直接依赖
-- [ ] 3.2 【用户】新建 `service/errors.go`，迁入三个注册哨兵并新增 `ErrInvalidCredentials`，`validate.go` 删除 `errors` 导入；验证方式：`go build ./...` 与现有注册测试全绿
-- [ ] 3.3 【用户】`models.User` 增加 `TokenVersion uint`（`not null;default:0`）；验证方式：启动后 psql 可见新列，存量用户值为 0
-- [ ] 3.4 【用户】实现 `pkg/token`：`Claims`、`Sign`、`Parse`、`TokenTTL`，解析带 `WithValidMethods`/`WithIssuer`/`WithExpirationRequired`/`WithIssuedAt`，并拒绝 `UserID == 0` 或 `IssuedAt == nil`；验证方式：签发/解析往返成功
-- [ ] 3.5 【助手】补 `pkg/token` 单测：往返、过期、错密钥、篡改、`alg=none`、缺 `exp`、缺 `iat`、错 issuer、`user_id=0`；验证方式：`go test ./pkg/token` 全绿
+> 完成：2026-11-29（3.1–3.5 全部通过）
+
+- [x] 3.1 【用户】`go get github.com/golang-jwt/jwt/v5`；验证方式：`go build ./...` 通过，`go.mod` 出现直接依赖
+- [x] 3.2 【用户】新建 `service/errors.go`，迁入三个注册哨兵并新增 `ErrInvalidCredentials`，`validate.go` 删除 `errors` 导入；验证方式：`go build ./...` 与现有注册测试全绿
+- [x] 3.3 【用户】`models.User` 增加 `TokenVersion uint`（`not null;default:0`）；验证方式：启动后 psql 可见新列，存量用户值为 0
+- [x] 3.4 【用户】实现 `pkg/token`：`Claims`、`Sign`、`Parse`、`TokenTTL`，解析带 `WithValidMethods`/`WithIssuer`/`WithExpirationRequired`/`WithIssuedAt`，并拒绝 `UserID == 0` 或 `IssuedAt == nil`；验证方式：签发/解析往返成功
+- [x] 3.5 【助手】补 `pkg/token` 单测：往返、过期、错密钥、篡改、`alg=none`、缺 `exp`、缺 `iat`、错 issuer、`user_id=0`；验证方式：`go test ./pkg/token` 全绿
 
 ## 4. service 登录
 
 - [ ] 4.1 【用户】实现 `Login`：归一化 → 72 字节检查 → 单条 OR 查询 → 未找到时 dummy bcrypt → 密码比较 → 原子自增版本 → 签发；验证方式：`go build ./...` 通过
 - [ ] 4.2 【用户】版本更新使用 `UPDATE ... RETURNING`，`RowsAffected == 0` 时不签发；验证方式：单测断言每次成功登录版本 +1，失败登录版本不变
-- [ ] 4.3 【助手】补 service 测试：username/email 成功、大小写与空格归一化、错密码、用户不存在、账号枚举三种路径同一错误、>72 字节拒绝、72 字节成功、版本 1→2、数据库断开；验证方式：`go test -race ./service` 全绿
+- [ ] 4.3 【用户】写 service 测试，助手提供用例清单与 review：username/email 成功、大小写与空格归一化、错密码、用户不存在、账号枚举三种路径同一错误、>72 字节拒绝、72 字节成功、版本 1→2、数据库断开；验证方式：`go test -race ./service` 全绿
 - [ ] 4.4 【助手】核对 service 覆盖率；验证方式：带 `TEST_DATABASE_URL` 跑覆盖率，`./service` ≥ 70%
 
 ## 5. HTTP 登录接口
