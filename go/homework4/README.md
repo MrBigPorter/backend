@@ -16,7 +16,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 
 ## 实施状态
 
-- 已完成：七份设计文档；迭代 0 的 `go.mod` 依赖、`models` 模型（`build`/`vet` 通过）
+- 已完成：七份设计文档；迭代 0 的 `go.mod` 依赖、`models` 模型、`pkg/response` 统一响应（`build`/`vet` 通过）
 - 进行中：迭代 0 其余代码。实现顺序见 [docs/roadmap.md](docs/roadmap.md)
 - 运行说明、测试结果等迭代 0 完成后补充到本文件
 
@@ -36,10 +36,12 @@ README.md       本文件
 ## 迭代 0 实现清单（进行中）
 
 1. [x] `models/models.go`：`User`（username/email 唯一、password 存 bcrypt）、`Post`（user_id 外键索引）
-2. [ ] `main.go` 里调用 `db.AutoMigrate(&models.User{}, &models.Post{})`
-3. [ ] `service/auth.go`：注册、登录、JWT 签发
-4. [ ] `service/post.go`：创建/列表/详情/更新/删除，更新删除校验作者
-5. [ ] `handlers/`：参数绑定 + 调 service + `pkg/response` 返回
-6. [ ] 在 `main.go` 注册 `/api/v1` 路由，按 `docs/api.md` 跑通冒烟脚本
+2. [x] `pkg/response`：统一响应结构 + 成功/错误封装
+3. [ ] `config/config.go`：读取环境变量，提供本地默认值
+4. [ ] `main.go` 里调用 `db.AutoMigrate(&models.User{}, &models.Post{})`
+5. [ ] `service/auth.go`：注册、登录、JWT 签发
+6. [ ] `service/post.go`：创建/列表/详情/更新/删除，更新删除校验作者
+7. [ ] `handlers/`：参数绑定 + 调 service + `pkg/response` 返回
+8. [ ] 在 `main.go` 注册 `/api/v1` 路由，按 `docs/api.md` 跑通冒烟脚本
 
 迭代 1 会把 AutoMigrate 换成版本化迁移，并补评论、测试、Viper、健康检查等。

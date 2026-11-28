@@ -1,0 +1,63 @@
+// Package response 统一所有接口的 JSON 返回格式：
+// {"code":0,"message":"ok","data":...} 或 {"code":40000,"message":"...","request_id":"..."}
+package response
+
+import (
+	"github.com/gin-gonic/gin"
+)
+
+// response 是统一响应体，handler 不直接构造，统一走本包的函数。
+type response struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+}
+
+// write 是包内唯一的 JSON 输出入口，负责状态码、业务码和响应体的拼装。
+func write(c *gin.Context, httpStatus int, code int, msg string, data any) {
+	c.JSON(httpStatus, response{
+		Code:    code,
+		Message: msg,
+		Data:    data,
+	})
+}
+
+// BadRequest 返回 400，用于参数缺失、格式错误、JSON 解析失败。
+func BadRequest(c *gin.Context, msg string) {
+	write(c, 400, 40000, msg, nil)
+}
+
+// Unauthorized 返回 401，用于未登录、token 无效或密码错误。
+func Unauthorized(c *gin.Context, msg string) {
+	write(c, 401, 40100, msg, nil)
+}
+
+// Forbidden 返回 403，用于已登录但无权限，例如非作者修改文章。
+func Forbidden(c *gin.Context, msg string) {
+	write(c, 403, 40300, msg, nil)
+}
+
+// NotFound 返回 404，用于文章、用户等资源不存在。
+func NotFound(c *gin.Context, msg string) {
+	write(c, 404, 40400, msg, nil)
+}
+
+// Conflict 返回 409，用于用户名、邮箱等唯一约束冲突。
+func Conflict(c *gin.Context, msg string) {
+	write(c, 409, 40900, msg, nil)
+}
+
+// Internal 返回 500，用于数据库错误等未知错误；内部细节只记日志，不返回给客户端。
+func Internal(c *gin.Context, msg string) {
+	write(c, 500, 50000, msg, nil)
+}
+
+// Ok 返回 200，用于查询、更新、删除等成功操作。
+func Ok(c *gin.Context, data any) {
+	write(c, 200, 0, "ok", data)
+}
+
+// Created 返回 201，用于注册、创建资源等成功操作。
+func Created(c *gin.Context, data any) {
+	write(c, 201, 0, "ok", data)
+}
