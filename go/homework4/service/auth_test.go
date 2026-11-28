@@ -1,0 +1,191 @@
+package service
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+
+	"blog/models"
+
+	"golang.org/x/crypto/bcrypt"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+)
+
+// newTestAuthService 连接 blog_test、迁移、清空数据，返回可用的 AuthService。
+// 没有设置 TEST_DATABASE_URL 时跳过测试。
+func newTestAuthService(t *testing.T) *AuthService {
+	t.Helper()
+
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("未设置 TEST_DATABASE_URL，跳过数据库测试")
+	}
+
+	conn, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("连接测试库失败: %v", err)
+	}
+	if err := conn.AutoMigrate(&models.User{}); err != nil {
+		t.Fatalf("迁移失败: %v", err)
+	}
+	// posts 表有外键指向 users，用 CASCADE 一起清
+	if err := conn.Exec("TRUNCATE TABLE users RESTART IDENTITY CASCADE").Error; err != nil {
+		t.Fatalf("清理测试数据失败: %v", err)
+	}
+	t.Cleanup(func() {
+		conn.Exec("TRUNCATE TABLE users RESTART IDENTITY CASCADE")
+	})
+
+	return NewAuthService(conn, "test-secret")
+}
+
+func TestRegisterSuccess(t *testing.T) {
+	svc := newTestAuthService(t)
+
+	// 输入故意带空格和大写，验证归一化
+	user, err := svc.Register(" Porter ", " Porter@Example.com ", "123456")
+	if err != nil {
+		t.Fatalf("注册失败: %v", err)
+	}
+
+	if user.ID == 0 {
+		t.Fatal("用户 ID 没有被数据库回填")
+	}
+	if user.Username != "porter" || user.Email != "porter@example.com" {
+		t.Fatalf("归一化不对: username=%q email=%q", user.Username, user.Email)
+	}
+	if user.Password == "123456" {
+		t.Fatal("密码是明文入库")
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte("123456")); err != nil {
+		t.Fatalf("库里的密码不是 123456 的 bcrypt 哈希: %v", err)
+	}
+}
+
+// 用户名重复：先占住 porter，再用同样用户名、不同邮箱注册
+func TestRegisterDuplicateUsername(t *testing.T) {
+	svc := newTestAuthService(t)
+
+	if _, err := svc.Register("porter", "a@example.com", "123456"); err != nil {
+		t.Fatalf("第一次注册失败: %v", err)
+	}
+
+	_, err := svc.Register("porter", "b@example.com", "123456")
+	if !errors.Is(err, ErrUsernameTaken) {
+		t.Fatalf("err = %v, 期望 ErrUsernameTaken", err)
+	}
+}
+
+// 邮箱重复：用户名不同，但邮箱已被占用
+func TestRegisterDuplicateEmail(t *testing.T) {
+	svc := newTestAuthService(t)
+
+	if _, err := svc.Register("porter", "a@example.com", "123456"); err != nil {
+		t.Fatalf("第一次注册失败: %v", err)
+	}
+
+	_, err := svc.Register("porter2", "a@example.com", "123456")
+	if !errors.Is(err, ErrEmailTaken) {
+		t.Fatalf("err = %v, 期望 ErrEmailTaken", err)
+	}
+}
+
+// 大小写变体：归一化后应视为同一个用户名
+func TestRegisterCaseInsensitive(t *testing.T) {
+	svc := newTestAuthService(t)
+
+	if _, err := svc.Register("Porter", "a@example.com", "123456"); err != nil {
+		t.Fatalf("第一次注册失败: %v", err)
+	}
+
+	_, err := svc.Register("porter", "b@example.com", "123456")
+	if !errors.Is(err, ErrUsernameTaken) {
+		t.Fatalf("err = %v, 期望 ErrUsernameTaken", err)
+	}
+}
+
+// 首尾空格：trim 后与已注册的 porter 冲突
+func TestRegisterTrimmedVariant(t *testing.T) {
+	svc := newTestAuthService(t)
+
+	if _, err := svc.Register("porter", "a@example.com", "123456"); err != nil {
+		t.Fatalf("第一次注册失败: %v", err)
+	}
+
+	_, err := svc.Register(" porter ", "b@example.com", "123456")
+	if !errors.Is(err, ErrUsernameTaken) {
+		t.Fatalf("err = %v, 期望 ErrUsernameTaken", err)
+	}
+}
+
+// 非法输入：不应写库，统一返回 ErrInvalidInput
+func TestRegisterInvalidInput(t *testing.T) {
+	svc := newTestAuthService(t)
+
+	tests := []struct {
+		name     string
+		username string
+		email    string
+		password string
+	}{
+		{name: "用户名太短", username: "ab", email: "porter@example.com", password: "123456"},
+		{name: "用户名含中文", username: "用户abc", email: "porter@example.com", password: "123456"},
+		{name: "邮箱没有@", username: "porter", email: "porter.example.com", password: "123456"},
+		{name: "邮箱域名没有点", username: "porter", email: "porter@example", password: "123456"},
+		{name: "密码太短", username: "porter", email: "porter@example.com", password: "12345"},
+		{name: "密码太长", username: "porter", email: "porter@example.com", password: strings.Repeat("a", 73)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := svc.Register(tt.username, tt.email, tt.password)
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("err = %v, 期望 ErrInvalidInput", err)
+			}
+		})
+	}
+}
+
+// 并发同名：两个请求同时插入，唯一索引保证只有一个成功
+func TestRegisterConcurrent(t *testing.T) {
+	svc := newTestAuthService(t)
+
+	start := make(chan struct{}) // 让两个 goroutine 尽量同时开始
+	errs := make(chan error, 2)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			// 邮箱不同，确保冲突只可能来自 username
+			_, err := svc.Register("porter", fmt.Sprintf("porter%d@example.com", i), "123456")
+			errs <- err
+		}(i)
+	}
+
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	var success, taken int
+	for err := range errs {
+		switch {
+		case err == nil:
+			success++
+		case errors.Is(err, ErrUsernameTaken):
+			taken++
+		default:
+			t.Fatalf("意外错误: %v", err)
+		}
+	}
+
+	if success != 1 || taken != 1 {
+		t.Fatalf("success=%d taken=%d, 期望各 1", success, taken)
+	}
+}

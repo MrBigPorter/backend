@@ -28,7 +28,7 @@ openspec validate add-user-registration    # 校验规格
 
 ## 实施状态
 
-- 已完成：七份设计文档；迭代 0 的 `go.mod` 依赖、`models` 模型、`pkg/response` 统一响应、Viper `config` 配置、`db` 连接与 AutoMigrate（`build`/`vet` 通过）
+- 已完成：七份设计文档、OpenSpec 注册规格；迭代 0 的 `go.mod` 依赖、`models` 模型、`pkg/response` 统一响应、Viper `config` 配置、`db` 连接与 AutoMigrate、`service` 注册逻辑与测试（`build`/`vet`/`test` 通过）
 - 进行中：迭代 0 其余代码。实现顺序见 [docs/roadmap.md](docs/roadmap.md)
 - 运行说明、测试结果等迭代 0 完成后补充到本文件
 
