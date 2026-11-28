@@ -1,5 +1,7 @@
 # 环境配置（迭代 0）
 
+本文讲配置项与工具清单；启动、测试、模拟生产的具体命令见 [runbook.md](runbook.md)。
+
 ## 1. 本机基础环境（一次性）
 
 | 项 | 现状 | 要做 |
@@ -68,7 +70,7 @@ jwt_secret: "dev-secret-change-me-at-least-32-bytes"
 
 - `.env`（已提交；课程项目，无真实密钥）
 - `.env.example`（同内容模板）
-- `.gitignore`：`*.log`、`.DS_Store`
+- `.gitignore`：`*.log`、`.DS_Store`、`tmp/`（air 产物）、`/blog`（构建产物）、`*.test`
 - 不使用 SQLite，不产生 blog.db
 
 ## 7. 验证清单
@@ -82,7 +84,7 @@ psql "host=localhost port=5433 user=blog password=blog dbname=blog sslmode=disab
 set -a; source .env; set +a            # 可选：用 .env 覆盖 yaml 默认值
 go build ./...
 go run .                                  # 代码阶段再执行
-curl -s localhost:8080/healthz
+curl -s localhost:8080/healthz            # 迭代 1 后可用；当前返回 404
 ```
 
 ## 8. 常见坑

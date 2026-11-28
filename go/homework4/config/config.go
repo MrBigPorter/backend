@@ -27,7 +27,8 @@ func Load() (*Config, error) {
 	v.SetConfigType("yaml")
 	v.AddConfigPath("config") // 相对工作目录
 
-	// 2. 默认值（yaml 缺失也兜底）
+	// 2. 默认值：yaml 里缺这个键、且没有环境变量时才用；
+	//    注意配置文件本身缺失会在第 4 步直接报错，不会靠默认值继续跑
 	v.SetDefault("port", 8080)
 	v.SetDefault("database_url", "host=localhost port=5433 user=blog password=blog dbname=blog sslmode=disable")
 	v.SetDefault("jwt_secret", "dev-secret-change-me-at-least-32-bytes")
