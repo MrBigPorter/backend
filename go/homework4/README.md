@@ -16,7 +16,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 
 ## 实施状态
 
-- 已完成：七份设计文档；迭代 0 的 `go.mod` 依赖、`models` 模型、`pkg/response` 统一响应、Viper `config` 配置（`build`/`vet` 通过）
+- 已完成：七份设计文档；迭代 0 的 `go.mod` 依赖、`models` 模型、`pkg/response` 统一响应、Viper `config` 配置、`db` 连接与 AutoMigrate（`build`/`vet` 通过）
 - 进行中：迭代 0 其余代码。实现顺序见 [docs/roadmap.md](docs/roadmap.md)
 - 运行说明、测试结果等迭代 0 完成后补充到本文件
 
@@ -38,7 +38,7 @@ README.md       本文件
 1. [x] `models/models.go`：`User`（username/email 唯一、password 存 bcrypt）、`Post`（user_id 外键索引）
 2. [x] `pkg/response`：统一响应结构 + 成功/错误封装
 3. [x] `config/`：Viper 读取 `config.dev.yaml`，环境变量可覆盖
-4. [ ] `main.go` 里调用 `db.AutoMigrate(&models.User{}, &models.Post{})`
+4. [x] `main.go` 里调用 `db.AutoMigrate(&models.User{}, &models.Post{})`
 5. [ ] `service/auth.go`：注册、登录、JWT 签发
 6. [ ] `service/post.go`：创建/列表/详情/更新/删除，更新删除校验作者
 7. [ ] `handlers/`：参数绑定 + 调 service + `pkg/response` 返回
