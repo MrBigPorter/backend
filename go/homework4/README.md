@@ -20,12 +20,12 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 功能级需求与验收场景用 [OpenSpec](https://github.com/Fission-AI/OpenSpec) 管理，放在 `openspec/`；总体设计仍在 `docs/`。
 
 ```bash
-openspec list                              # 进行中的变更
-openspec show add-user-registration        # 查看注册规格
-openspec validate add-user-registration    # 校验规格
+openspec list --specs                        # 已归档的能力规格
+openspec show user-auth                      # 查看注册规格
+openspec list                                # 进行中的变更
 ```
 
-当前变更：`add-user-registration`（注册，迭代 0）。实现完成后用 `openspec archive` 归档到 `openspec/specs/`。
+当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。下一个变更为 `add-user-login`。
 
 ## 实施状态
 
