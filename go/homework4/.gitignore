@@ -5,3 +5,4 @@
 tmp/
 /blog
 *.test
+coverage.out

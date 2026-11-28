@@ -196,6 +196,20 @@ docker exec -it blog-db psql -U blog -d blog_test
 \dt handlers_test.*   # handler 测试的表
 ```
 
+### 2.7 覆盖率
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race -coverprofile=coverage.out ./service
+
+go tool cover -func=coverage.out    # 每个函数的覆盖率
+go tool cover -html=coverage.out    # 浏览器查看红绿标记
+```
+
+- 不带 `TEST_DATABASE_URL` 时数据库用例会 skip，覆盖率会虚低
+- service 目标 ≥ 70%（见 [testing.md](testing.md)）
+- `coverage.out` 是临时产物，不提交
+
 ## 三、生产环境
 
 ### 3.1 现状：本机模拟生产（可运行）

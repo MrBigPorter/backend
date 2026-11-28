@@ -4,7 +4,7 @@
 
 | 层 | 工具 | 测什么 | 何时写 |
 |---|---|---|---|
-| 单元 | testify + 表驱动 | service 业务规则 | 写 service 时 |
+| 单元 | 标准库 testing + 表驱动 | service 业务规则 | 写 service 时 |
 | 集成 | httptest + 测试库 | 路由、中间件、状态码 | 每个接口 |
 | 迁移 | golang-migrate + information_schema | up/down/回填/索引 | 每个迁移文件 |
 | 并发 | `go test -race` + 多 goroutine | 计数器、日志队列、缓存 | 并发代码 |
@@ -80,4 +80,80 @@
 
 ## 四、命名规范
 
-`TestRegister_DuplicateUsername`、`TestUpdatePost_NonAuthor_403`：场景 + 期望。
+`TestRegisterDuplicateUsername`、`TestUpdatePostNonAuthor403`：行为 + 场景 + 期望，Go 习惯不加下划线，和现有测试保持一致。
+
+## 五、自动化测试怎么写
+
+注册功能的测试就是模板，新增接口照着骨架改。完整代码见 [service/auth_test.go](../service/auth_test.go) 与 [handlers/auth_test.go](../handlers/auth_test.go)。
+
+### 5.1 表驱动 + 子测试
+
+同一函数的多组输入写成切片，每个元素一个 `t.Run`：失败只报具体子用例，新增用例只加一行。
+
+```go
+cases := []struct {
+	name     string
+	username string
+	wantErr  error
+}{
+	{"用户名太短", "ab", ErrInvalidInput},
+	{"用户名含中文", "用户", ErrInvalidInput},
+}
+for _, tc := range cases {
+	t.Run(tc.name, func(t *testing.T) {
+		_, err := svc.Register(tc.username, "a@b.com", "123456")
+		if !errors.Is(err, tc.wantErr) {
+			t.Fatalf("err = %v, want %v", err, tc.wantErr)
+		}
+	})
+}
+```
+
+### 5.2 helper 负责“准备 + 清理”
+
+每个测试文件顶部放一个 `newXxx(t)`，做四件事：
+
+1. `t.Helper()`：失败行号指向调用处，而不是 helper 内部
+2. 读 `TEST_DATABASE_URL`，为空就 `t.Skip`，保证没配环境也能 `go test`
+3. 建连接、`AutoMigrate`、`TRUNCATE`，让用例从空表开始
+4. `t.Cleanup` 收尾，用例中途失败也能清
+
+参考 `newTestAuthService`（[service/auth_test.go:20](../service/auth_test.go#L20)）和 `newTestEngine`（[handlers/auth_test.go:39](../handlers/auth_test.go#L39)）。
+
+### 5.3 service 层：用真实数据库，不 mock
+
+- 直接 `db.New(TEST_DATABASE_URL)`，不 mock GORM：注册依赖唯一索引，mock 掉就测不到并发冲突
+- 断言用 `errors.Is`，不比字符串
+- 并发用例：两个 goroutine 同时注册同名，`WaitGroup` 等齐后断言恰好 1 个成功、1 个 `ErrUsernameTaken`，再查 `COUNT(*)=1`；必须带 `-race`
+- 模拟数据库故障：从 `svc.db.DB()` 拿到 `*sql.DB` 后 `Close()`，断言返回错误而不是“可注册”
+
+### 5.4 handler 层：httptest 走完整链路
+
+- 文件用 `package handlers_test`：测试要 import `router`，而 `router` import `handlers`，用内部测试包会循环依赖
+- helper 按 main 的顺序组装 `db → service → handler → router.New`，测到的是真实路由与中间件
+- 发请求不用起服务器：
+
+```go
+req := httptest.NewRequest(http.MethodPost, "/api/v1/register", strings.NewReader(body))
+req.Header.Set("Content-Type", "application/json")
+w := httptest.NewRecorder()
+engine.ServeHTTP(w, req)
+```
+
+- 断言两层：HTTP 状态码 + 响应 JSON 的 `code`
+- 再断言“不该出现的东西”：成功响应没有 `password`；500 不泄露内部错误
+
+### 5.5 断言与失败
+
+- 准备工作失败（连不上库、迁移失败）用 `t.Fatalf`，后面没意义
+- 业务断言用 `t.Errorf`，让同组其他检查继续跑
+- 不引入断言库，标准库 `testing` 够用
+- 每个用例自己准备数据，不依赖执行顺序
+
+### 5.6 新增一个测试的步骤
+
+1. 选层：纯规则 → service；状态码/参数绑定/响应结构 → handler
+2. 复制最近的同类测试，按第四节改名
+3. 用 helper 拿依赖，表驱动列输入
+4. `-run` 单跑看红绿，全量 `-race` 回归（命令见 [runbook.md](runbook.md) 2.4）
+5. 覆盖率目标 ≥ 70%，生成命令见 runbook 2.7
