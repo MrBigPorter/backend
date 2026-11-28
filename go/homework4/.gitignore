@@ -1,2 +1,7 @@
 *.log
 .DS_Store
+
+# air 热重载产物、go build 生成的二进制
+tmp/
+/blog
+*.test

@@ -16,7 +16,7 @@ func New(databaseURL string) (*gorm.DB, error) {
 		log.New(os.Stdout, "", log.LstdFlags),
 		gormlogger.Config{
 			SlowThreshold:             200 * time.Millisecond, // 超过 200ms 记慢查询
-			LogLevel:                  gormlogger.Warn,        // 只记慢查询和错误
+			LogLevel:                  gormlogger.Info,        // 记住所有 SQL（参数仍为 ?），本地开发用；生产调回 Warn
 			IgnoreRecordNotFoundError: true,                   // 查重时 First 找不到属正常流程，不报红
 			ParameterizedQueries:      true,
 		},
