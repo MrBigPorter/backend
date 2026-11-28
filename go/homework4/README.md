@@ -1,6 +1,6 @@
 # Blog 后端 — 设计文档
 
-Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**设计文档**，代码尚未开始。
+Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 0 开发中**（模型层已完成）。
 
 ## 文档
 
@@ -16,9 +16,9 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**设
 
 ## 实施状态
 
-- 已完成：需求、架构、数据库、接口、测试、迭代路线六份文档 + 环境配置
-- 未开始：代码。实现顺序见 [docs/roadmap.md](docs/roadmap.md)，从迭代 0 开始
-- 运行说明、依赖安装、测试结果等代码完成后补充到本文件
+- 已完成：七份设计文档；迭代 0 的 `go.mod` 依赖、`models` 模型（`build`/`vet` 通过）
+- 进行中：迭代 0 其余代码。实现顺序见 [docs/roadmap.md](docs/roadmap.md)
+- 运行说明、测试结果等迭代 0 完成后补充到本文件
 
 ## 目录
 
@@ -33,13 +33,13 @@ docker-compose.yml / .env.example / .gitignore
 README.md       本文件
 ```
 
-## 迭代 0 实现清单（待开始）
+## 迭代 0 实现清单（进行中）
 
-1. `models/models.go`：`User`（username/email 唯一、password 存 bcrypt）、`Post`（user_id 外键索引）
-2. `main.go` 里调用 `db.AutoMigrate(&models.User{}, &models.Post{})`
-3. `service/auth.go`：注册、登录、JWT 签发
-4. `service/post.go`：创建/列表/详情/更新/删除，更新删除校验作者
-5. `handlers/`：参数绑定 + 调 service + `pkg/response` 返回
-6. 在 `main.go` 注册 `/api/v1` 路由，按 `docs/api.md` 跑通冒烟脚本
+1. [x] `models/models.go`：`User`（username/email 唯一、password 存 bcrypt）、`Post`（user_id 外键索引）
+2. [ ] `main.go` 里调用 `db.AutoMigrate(&models.User{}, &models.Post{})`
+3. [ ] `service/auth.go`：注册、登录、JWT 签发
+4. [ ] `service/post.go`：创建/列表/详情/更新/删除，更新删除校验作者
+5. [ ] `handlers/`：参数绑定 + 调 service + `pkg/response` 返回
+6. [ ] 在 `main.go` 注册 `/api/v1` 路由，按 `docs/api.md` 跑通冒烟脚本
 
 迭代 1 会把 AutoMigrate 换成版本化迁移，并补评论、测试、Viper、健康检查等。
