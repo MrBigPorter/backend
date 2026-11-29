@@ -269,3 +269,249 @@ func TestMapUniqueViolation(t *testing.T) {
 		})
 	}
 }
+
+func TestLoginSuccess(t *testing.T) {
+	//连接数据库
+	svc := newTestAuthService(t)
+
+	//注册一个用户
+	if _, err := svc.Register("porter", "porter@example.com", "qweer124"); err != nil {
+		t.Fatalf("注册失败: %v", err)
+	}
+
+	//登陆
+	result, err := svc.Login("porter", "qweer124")
+	if err != nil {
+		t.Fatalf("登陆失败: %v", err)
+	}
+
+	if result.Token == "" {
+		t.Fatalf("token为空")
+	}
+
+	if result.User.ID == 0 {
+		t.Fatal("用户ID未返回")
+	}
+
+	if result.User.Username != "porter" {
+		t.Fatalf("username: %q, 期望 porter", result.User.Username)
+	}
+
+	if result.User.TokenVersion != 1 {
+		t.Fatalf("token_version = %d, 期望 1", result.User.TokenVersion)
+	}
+
+	if result.ExpiresAt.IsZero() {
+		t.Fatalf("expiresAt 为零值")
+	}
+
+}
+
+func TestLoginFail(t *testing.T) {
+	// 连接数据库
+	svc := newTestAuthService(t)
+	//注册账户
+	if _, err := svc.Register("porter", "porter@example.com", "1234qwe"); err != nil {
+		t.Fatalf("注册失败： %v", err)
+	}
+
+	//测试用户名，邮箱，用户密码
+	cases := []struct {
+		name     string
+		account  string
+		password string
+	}{
+		{"用户名存在密码错误", "porter", "wrong"},
+		{"邮箱存在密码错误", "porter@example.com", "wrong"},
+		{"用户名不存在密码正确", "porterwrong", "wro1234qweng"},
+		{"邮箱不存在密码正确", "nobody@example.com", "wro1234qweng"},
+	}
+
+	//循环遍历断言
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := svc.Login(tc.account, tc.password)
+			//如果没有报错就说明代码有问题
+			if !errors.Is(err, ErrInvalidCredentials) {
+				t.Fatalf("err = %v, 期望 ErrInvalidCredentials", err)
+			}
+			if result != nil {
+				t.Fatalf("失败时不应该返回结果: %+v", result)
+			}
+		})
+	}
+
+}
+
+func TestLoginVersionIncrement(t *testing.T) {
+	//连接数据库
+	svc := newTestAuthService(t)
+	//1. 注册成功         → 准备用户，版本 0
+	_, err := svc.Register("porter", "porter@sssss.com", "1234qwe")
+	//注册成功，如果有err就说明失败了
+	if err != nil {
+		t.Fatalf("注册失败: %v", err)
+	}
+
+	//查库 -> 断言版本为0
+	var user models.User
+	if err := svc.db.First(&user, "username = ?", "porter").Error; err != nil {
+		t.Fatalf("查询用户失败: %v", err)
+	}
+	//注册成功后，版本号应该为0，如果不为0，就说明有问题
+	if user.TokenVersion != 0 {
+		t.Fatalf("注册后 version = %d, 期望 0", user.TokenVersion)
+	}
+
+	//登陆失败后，版本号应该为0，如果不为0，可能是更新版本号有问题
+	_, err = svc.Login("porter", "wrong")
+	if !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("err = %v 期望ErrInvalidCredentials", err)
+	}
+
+	//失败后查找版本号,仍然为0
+	err = svc.db.First(&user, "username = ?", "porter").Error
+	if err != nil {
+		t.Fatalf("查询用户失败: %v", err)
+	}
+	if user.TokenVersion != 0 {
+		t.Fatalf("失败后 version = %d, 期望 0", user.TokenVersion)
+	}
+
+	//第一次登录成功后，version 应该为 1
+	_, err = svc.Login("porter", "1234qwe")
+	if err != nil {
+		t.Fatalf("第一次登录失败: %v, 期望登录成功", err)
+	}
+
+	// 查库版本号应该为1
+	err = svc.db.First(&user, "username = ?", "porter").Error
+	if err != nil {
+		t.Fatalf("查询用户失败: %v", err)
+	}
+	if user.TokenVersion != 1 {
+		t.Fatalf("第一次成功后 version = %d, 期望 1", user.TokenVersion)
+	}
+
+	// 再登录一次，版本应继续加到 2
+	_, err = svc.Login("porter", "1234qwe")
+	if err != nil {
+		t.Fatalf("第二次登录失败: %v, 期望登录成功", err)
+	}
+
+	err = svc.db.First(&user, "username = ?", "porter").Error
+	if err != nil {
+		t.Fatalf("查询用户失败: %v", err)
+	}
+	if user.TokenVersion != 2 {
+		t.Fatalf("第二次成功后 version = %d, 期望 2", user.TokenVersion)
+	}
+
+}
+
+// 测试用户，邮箱大小写，密码正确的
+func TestLoginSuccessVariants(t *testing.T) {
+	//连接数据库
+	svc := newTestAuthService(t)
+	//注册新账户
+	if _, err := svc.Register("porter", "porter@example.com", "123qwe"); err != nil {
+		t.Fatalf("注册失败： %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		account string
+	}{
+		{"username", "porter"},
+		{"email", "porter@example.com"},
+		{"带空格和大写", " Porter"},
+		{"邮箱带空格和大写", " PORTER@EXAMPLE.COM "},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			//测试登陆成功，如果有失败就是有问题
+			result, err := svc.Login(tc.account, "123qwe")
+			if err != nil {
+				t.Fatalf("登陆失败： %v", err)
+			}
+			//登陆成功,token应该有才对，没有就是错
+			if result.Token == "" {
+				t.Fatalf("token为空")
+			}
+		})
+	}
+
+}
+
+// 用户名，邮箱，密码为空的场景
+func TestLoginInvalidInput(t *testing.T) {
+	//连接数据库
+	svc := newTestAuthService(t)
+
+	cases := []struct {
+		name     string
+		account  string
+		password string
+	}{
+		{"账户为空", "", "123qwe"},
+		{"密码为空", "porter", ""},
+		{"密码超过72字节", "porter", strings.Repeat("a", 73)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := svc.Login(tc.account, tc.password)
+			//测试条件不全必须爆错，没错就是不对
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("err = %v 期望 ErrInvalidInput", err)
+			}
+			//条件为空，登陆应该报错，如果有返回值，说明登陆成功，那不对
+			if result != nil {
+				t.Fatalf("失败时不应该返回结果: %v", result)
+			}
+		})
+	}
+
+}
+
+// 测试72位密码能不能正常登陆
+func TestLoginPassword72(t *testing.T) {
+	//连接数据库
+	svc := newTestAuthService(t)
+	//注册
+	if _, err := svc.Register("porter", "porter@xxx.com", strings.Repeat("a", 72)); err != nil {
+		t.Fatalf("注册失败： %v", err)
+	}
+
+	//使用72位登陆成功，不成功表明错误
+	_, err := svc.Login("porter", strings.Repeat("a", 72))
+	if err != nil {
+		t.Fatalf("登陆失败: %v 期望登陆成功", err)
+	}
+}
+
+// 数据库不可用时，登录必须返回数据库错误，不能误判成凭据错误（401）。
+func TestLoginDatabaseError(t *testing.T) {
+	svc := newTestAuthService(t)
+
+	sqlDB, err := svc.db.DB()
+	if err != nil {
+		t.Fatalf("获取底层连接失败: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("关闭测试连接失败: %v", err)
+	}
+
+	result, err := svc.Login("porter", "123456")
+
+	if err == nil {
+		t.Fatal("数据库不可用却返回成功")
+	}
+	if errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("数据库错误被误判成业务错误: %v", err)
+	}
+	if result != nil {
+		t.Fatalf("出错时不应返回结果: %+v", result)
+	}
+}

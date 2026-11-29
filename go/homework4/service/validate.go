@@ -17,6 +17,12 @@ func normalize(username, email string) (string, string) {
 	return u, e
 }
 
+// normalizeAccount 把登录账号统一成用户名/邮箱入库时的形式。
+// account 可能是用户名或邮箱，所以只做去空格和转小写，不判断类型。
+func normalizeAccount(account string) string {
+	return strings.ToLower(strings.TrimSpace(account))
+}
+
 // validateRegisterInput 校验注册参数，失败时返回包装了 ErrInvalidInput 的错误。
 // 调用前 username/email 必须已经 normalize 过。
 func validateRegisterInput(username, email, password string) error {
@@ -45,6 +51,21 @@ func validateRegisterInput(username, email, password string) error {
 	// 密码按字节数限制：bcrypt 只使用前 72 字节，超过直接拒绝而不是截断
 	if len(password) < 6 || len(password) > 72 {
 		return fmt.Errorf("%w: 密码长度必须为 6-72 字节", ErrInvalidInput)
+	}
+
+	return nil
+}
+
+// validateLoginInput 校验登录参数，失败时返回包装了 ErrInvalidInput 的错误。
+// 只检查非空和 bcrypt 的 72 字节上限；account 不校验格式，
+// 因为用户名和邮箱共用同一个字段，格式错误最终都按凭据错误处理。
+func validateLoginInput(account, password string) error {
+	if account == "" || password == "" {
+		return fmt.Errorf("%w: 账户或密码不正确", ErrInvalidInput)
+	}
+
+	if len(password) > 72 {
+		return fmt.Errorf("%w: 账户或密码不正确", ErrInvalidInput)
 	}
 
 	return nil

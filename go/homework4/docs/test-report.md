@@ -1,7 +1,7 @@
 # 迭代 0 测试报告
 
-- 测试日期：2026-11-28（注册）、2026-11-29（请求体上限、JWT）
-- 测试对象：`POST /api/v1/register`、全局 1MB 请求体限制（BodyLimit）、JWT 签发与解析（`pkg/token`）
+- 测试日期：2026-11-28（注册）、2026-11-29（请求体上限、JWT、登录 service）
+- 测试对象：`POST /api/v1/register`、全局 1MB 请求体限制（BodyLimit）、JWT 签发与解析（`pkg/token`）、登录 service（`AuthService.Login`）
 - 环境：macOS (arm64) / Go 1.27.4 / PostgreSQL 18.7（Docker，宿主端口 5433）/ Gin 1.12.0 / GORM 1.31.2
 - 服务地址：`http://localhost:8080`
 - 测试方式：curl 冒烟（手工，模拟 Postman 请求）+ Go 自动化测试（`go test`）
@@ -213,8 +213,52 @@ ok  	blog/pkg/token	0.351s
 
 `pkg/token` 的签发/解析契约符合设计：只接受 HS256、`issuer=blog`、带 `exp`/`iat` 且 `user_id != 0` 的 token；过期、篡改、换密钥、`alg=none` 均无法通过。测试只依赖字符串密钥，不连接数据库，也不需要 `TEST_DATABASE_URL`。
 
-## 六、未覆盖说明
+## 六、登录 service（2026-11-29）
+
+### 6.1 自动化测试
+
+执行：
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race -count=1 ./service
+```
+
+结果：
+
+```text
+ok  	blog/service	16.995s
+```
+
+覆盖率：
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -count=1 -cover ./service
+```
+
+```text
+ok  	blog/service	2.488s	coverage: 94.4% of statements
+```
+
+### 6.2 用例
+
+| 测试 | 覆盖点 | 结果 |
+|---|---|---|
+| `TestLoginSuccess` | username 登录成功、token 非空、用户信息正确、版本 0 → 1 | PASS |
+| `TestLoginFail` | 用户名存在密码错、邮箱存在密码错、用户名不存在、邮箱不存在，四种均返回 `ErrInvalidCredentials` 且无结果（4 个子用例） | PASS |
+| `TestLoginSuccessVariants` | username、email、带空格和大写、邮箱带空格和大写（4 个子用例） | PASS |
+| `TestLoginInvalidInput` | 空账号、空密码、73 字节密码均返回 `ErrInvalidInput`（3 个子用例） | PASS |
+| `TestLoginPassword72` | 正好 72 字节密码可注册并登录成功 | PASS |
+| `TestLoginVersionIncrement` | 注册版本 0、失败不变、连续两次成功 1 → 2 | PASS |
+| `TestLoginDatabaseError` | 关闭连接池后登录返回数据库错误，不误判为 401 | PASS |
+
+### 6.3 结论
+
+登录 service 覆盖成功、凭据失败、输入校验、版本递增和数据库故障五类路径；账号枚举的四种失败返回同一错误，未知账号也执行 dummy bcrypt。test 使用 `blog_test` 库并在每个用例前清表，不触碰开发库。
+
+## 七、未覆盖说明
 
 - 500 分支没有放进 curl 冒烟：需要停掉数据库才能触发，属于破坏性操作；由 `TestRegisterHandlerInternalError` 自动化覆盖。
 - 注册限流不在迭代 0 范围（见 `openspec/changes/add-user-registration/proposal.md` 的 Non-Goals）；请求体上限已在登录迭代落地，见第四节。
-- 登录 service / handler / 中间件测试尚未开始，对应登录迭代的第 4–6 阶段，完成后追加到本报告。
+- 登录 handler / 中间件测试尚未开始，对应登录迭代的第 5–6 阶段，完成后追加到本报告；service 部分见第六节。

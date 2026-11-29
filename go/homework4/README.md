@@ -38,14 +38,15 @@ openspec show user-auth                      # 查看注册规格
 openspec list                                # 进行中的变更
 ```
 
-当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 的规格与文档已完成；代码已完成第 2–3 阶段（请求体上限、错误哨兵、`token_version`、`pkg/token`），第 4 阶段 `service.Login` 进行中。
+当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 的规格与文档已完成；代码已完成第 2–4 阶段（请求体上限、错误哨兵、`token_version`、`pkg/token`、`service.Login` 及其测试），下一步第 5 阶段 HTTP 登录接口。
 
 ## 实施状态
 
 - 已完成：八份设计文档 + 测试报告、OpenSpec 注册规格；迭代 0 的 `go.mod` 依赖、`models` 模型、`pkg/response` 统一响应、Viper `config` 配置、`db` 连接与 AutoMigrate；**注册功能端到端**——`service` 业务与 10 个测试、`handlers` + DTO、`router` 路由装配、`main` 启动装配；冒烟 9 条用例与数据库校验通过，详见 [docs/test-report.md](docs/test-report.md)
 - 已完成（2026-11-29，登录第 2–3 阶段）：全局 1MB `BodyLimit` 中间件 + 自动化测试、`service/errors.go` 四个哨兵、`users.token_version`、`pkg/token` 签发/解析 + 10 个测试；详见 [docs/test-report.md](docs/test-report.md)
+- 已完成（2026-11-29，登录第 4 阶段）：`service.Login`（username/email 登录、dummy bcrypt、原子版本自增、JWT 签发）+ 7 个 service 测试；`go test -race ./service` 通过，覆盖率 94.4%
 - **登录（文档阶段）**：OpenSpec 变更 `add-user-login`（登录、单端 token、鉴权中间件、错误矩阵）与 `docs/errors.md` 已完成；生产代码按 tasks 分阶段实现，测试由你编写、助手 review
-- 进行中：`service.Login`（第 4 阶段）、后续 HTTP 登录与鉴权中间件、文章 CRUD（见下方清单）
+- 进行中：HTTP 登录接口与鉴权中间件（第 5–6 阶段）、文章 CRUD（见下方清单）
 - 运行说明见 [docs/runbook.md](docs/runbook.md)；测试结果见 [docs/test-report.md](docs/test-report.md)；每轮更新本文件
 
 ## 目录结构

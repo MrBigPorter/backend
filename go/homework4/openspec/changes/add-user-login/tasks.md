@@ -31,10 +31,12 @@
 
 ## 4. service 登录
 
-- [ ] 4.1 【用户】实现 `Login`：归一化 → 72 字节检查 → 单条 OR 查询 → 未找到时 dummy bcrypt → 密码比较 → 原子自增版本 → 签发；验证方式：`go build ./...` 通过
-- [ ] 4.2 【用户】版本更新使用 `UPDATE ... RETURNING`，`RowsAffected == 0` 时不签发；验证方式：单测断言每次成功登录版本 +1，失败登录版本不变
-- [ ] 4.3 【用户】写 service 测试，助手提供用例清单与 review：username/email 成功、大小写与空格归一化、错密码、用户不存在、账号枚举三种路径同一错误、>72 字节拒绝、72 字节成功、版本 1→2、数据库断开；验证方式：`go test -race ./service` 全绿
-- [ ] 4.4 【助手】核对 service 覆盖率；验证方式：带 `TEST_DATABASE_URL` 跑覆盖率，`./service` ≥ 70%
+> 完成：2026-11-29（4.1–4.4 全部通过，service 覆盖率 94.4%）
+
+- [x] 4.1 【用户】实现 `Login`：归一化 → 72 字节检查 → 单条 OR 查询 → 未找到时 dummy bcrypt → 密码比较 → 原子自增版本 → 签发；验证方式：`go build ./...` 通过
+- [x] 4.2 【用户】版本更新使用 `UPDATE ... RETURNING`，`RowsAffected == 0` 时不签发；验证方式：单测断言每次成功登录版本 +1，失败登录版本不变
+- [x] 4.3 【用户】写 service 测试，助手提供用例清单与 review：username/email 成功、大小写与空格归一化、错密码、用户不存在、账号枚举三种路径同一错误、>72 字节拒绝、72 字节成功、版本 1→2、数据库断开；验证方式：`go test -race ./service` 全绿
+- [x] 4.4 【助手】核对 service 覆盖率；验证方式：带 `TEST_DATABASE_URL` 跑覆盖率，`./service` ≥ 70%
 
 ## 5. HTTP 登录接口
 
