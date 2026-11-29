@@ -9,7 +9,7 @@
 | 迁移 | golang-migrate + information_schema | up/down/回填/索引 | 每个迁移文件 |
 | 并发 | `go test -race` + 多 goroutine | 计数器、日志队列、缓存 | 并发代码 |
 | 基准 | `go test -bench` + `b.RunParallel` | 中间件附加开销、热点查询 | 性能相关改动 |
-| 冒烟 | curl 脚本 / Postman | 端到端业务流 | 每轮结束 |
+| 冒烟 | `go test -tags smoke ./smoke`（需先起服务） / Postman | 端到端业务流 | 每轮结束 |
 
 ## 二、测试环境
 
@@ -33,7 +33,7 @@
 - bodylimit：超过 1MB 的请求体返回 4xx，进程不退出，随后正常请求成功
 - post：创建/列表/详情；更新作者 200、非作者 403、无 token 401、不存在 404；删除同理
 - handler：非法 JSON 400；缺必填字段 400
-- 冒烟：`docs/api.md` 的 curl 脚本
+- 冒烟：`docs/api.md` 的 curl 脚本；自动化版本 `go test -tags smoke ./smoke`（需先起服务）
 
 ### 迭代 1 — 评论 + 生产基线
 

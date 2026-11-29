@@ -1,7 +1,7 @@
 # 迭代 0 测试报告
 
 - 测试日期：2026-11-28（注册）、2026-11-29（请求体上限、JWT、登录 service）
-- 测试对象：`POST /api/v1/register`、全局 1MB 请求体限制（BodyLimit）、JWT 签发与解析（`pkg/token`）、登录 service（`AuthService.Login`）
+- 测试对象：`POST /api/v1/register`、全局 1MB 请求体限制（BodyLimit）、JWT 签发与解析（`pkg/token`）、登录 service（`AuthService.Login`）、登录 HTTP 接口、鉴权中间件、端到端冒烟（`smoke/`）
 - 环境：macOS (arm64) / Go 1.27.4 / PostgreSQL 18.7（Docker，宿主端口 5433）/ Gin 1.12.0 / GORM 1.31.2
 - 服务地址：`http://localhost:8080`
 - 测试方式：curl 冒烟（手工，模拟 Postman 请求）+ Go 自动化测试（`go test`）
@@ -356,7 +356,51 @@ P50=226.208µs P99=434.792µs max=841.958µs
 
 中间件行为符合 spec：身份注入正确，401 与 503 语义分开，数据库错误不会伪装成登录失效。性能数据支持当前“每请求一次主键查询”的方案。
 
-## 九、未覆盖说明
+## 九、登录集成验收（第 7 阶段，2026-11-29）
+
+### 9.1 冒烟测试
+
+服务用 `go run .`（或 `air`）启动、连开发库；冒烟用 Go 测试直连真实 HTTP 与数据库：
+
+```bash
+SMOKE_BASE_URL=http://localhost:8080 \
+  go test -tags smoke -count=1 -v ./smoke
+```
+
+结果：
+
+```text
+--- PASS: TestSmoke (0.28s)
+    --- PASS: TestSmoke/注册 (0.06s)
+    --- PASS: TestSmoke/重复注册 (0.00s)
+    --- PASS: TestSmoke/username_登录 (0.05s)
+    --- PASS: TestSmoke/邮箱登录 (0.06s)
+    --- PASS: TestSmoke/枚举防护 (0.10s)
+    --- PASS: TestSmoke/缺字段 (0.00s)
+    --- PASS: TestSmoke/超过_1MB (0.00s)
+PASS
+ok  	blog/smoke	0.725s
+```
+
+| # | 检查 | 期望 | 结果 |
+|---|---|---|---|
+| 1 | 注册（首尾空格 + 大写） | 201，用户名/邮箱归一化，响应无 password | 通过 |
+| 2 | 重复注册 | 409 / 40900，统一文案 | 通过 |
+| 3 | username 登录 | 200，`Cache-Control: no-store`，token 非空 | 通过 |
+| 4 | 邮箱登录（大写 + 空格） | 200 | 通过 |
+| 5 | 枚举防护 | 用户存在密码错、用户不存在，均 401/40100 且 body 逐字节相同 | 通过 |
+| 6 | 缺 password | 400 / 40000 | 通过 |
+| 7 | 2MB 请求体 | 400 / 40000 | 通过 |
+
+每次运行使用唯一用户名 `smoke_<UnixNano>`，不会和历史数据冲突；冒烟在开发库留下 `smoke_*` 用户，属预期。默认 `go test ./...` 不编译、不运行冒烟，必须显式 `-tags smoke` 并先启动服务。
+
+### 9.2 结论
+
+注册与登录链路在真实进程、真实数据库上通过：归一化、错误码、枚举防护、`no-store` 与 1MB 上限均符合 [api.md](api.md) 与 [errors.md](errors.md)。
+
+未覆盖：连续两次登录后旧 token 401、新 token 放行——需要中间件挂到业务路由，等文章接口接入后补第 8 条。
+
+## 十、未覆盖说明
 
 - 500 分支没有放进 curl 冒烟：需要停掉数据库才能触发，属于破坏性操作；由 `TestRegisterHandlerInternalError` 自动化覆盖。
 - 注册限流不在迭代 0 范围（见 `openspec/changes/add-user-registration/proposal.md` 的 Non-Goals）；请求体上限已在登录迭代落地，见第四节。

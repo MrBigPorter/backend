@@ -158,3 +158,12 @@ curl -s -X PUT $BASE/posts/1 -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"title":"改标题","content":"改内容"}'
 curl -s -X DELETE $BASE/posts/1 -H "Authorization: Bearer $TOKEN"
 ```
+
+自动化版本（失败时非零退出，推荐每轮执行）：
+
+```bash
+# 先在另一个终端起服务（air 或 go run .）
+SMOKE_BASE_URL=http://localhost:8080 go test -tags smoke -count=1 -v ./smoke
+```
+
+覆盖注册、重复注册、username/email 登录、枚举防护、缺字段、1MB 请求体上限；受保护接口 401 等中间件挂上业务路由后补。默认 `go test ./...` 不会运行冒烟。
