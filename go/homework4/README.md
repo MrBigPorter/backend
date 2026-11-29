@@ -38,7 +38,7 @@ openspec show user-auth                      # 查看注册规格
 openspec list                                # 进行中的变更
 ```
 
-当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 的规格与文档已完成；代码已完成第 2–6 阶段（请求体上限、错误哨兵、`token_version`、`pkg/token`、`service.Login`、HTTP 登录接口、鉴权中间件及其测试/压测），第 7 阶段冒烟测试已通过（`smoke/`），待全量回归、枚举时间采样与 `token_version` 校验后归档。
+当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 已完成并归档（2026-11-29）：第 2–6 阶段代码、第 7 阶段冒烟与验收全部通过，规格并入 `openspec/specs/user-auth/`；仅旧 token 401 的端到端用例待中间件挂上文章路由后补。
 
 ## 实施状态
 
@@ -48,8 +48,9 @@ openspec list                                # 进行中的变更
 - 已完成（2026-11-29，登录第 5 阶段）：`handlers.Login` + `loginRequest`/`loginResponse` DTO、`POST /api/v1/login` 路由、错误映射与 `Cache-Control: no-store` + 4 组 handler 测试；`pkg/response.Unavailable`（503/50301）已就绪
 - 已完成（2026-11-29，登录第 6 阶段）：`middleware.RequireAuth`（Bearer 验签 → 查 `token_version` → 注入身份，401/503 分开）+ 4 个测试与基准压测；中间件 P99 0.43ms，本轮不挂路由
 - 已完成（2026-11-29，登录第 7 阶段·冒烟）：`smoke/` 端到端测试（`//go:build smoke`），7 条用例覆盖注册、登录、枚举防护、缺字段与 1MB 上限；详见 test-report 第九节
-- **登录（文档阶段）**：OpenSpec 变更 `add-user-login`（登录、单端 token、鉴权中间件、错误矩阵）与 `docs/errors.md` 已完成；生产代码按 tasks 分阶段实现，测试由你编写、助手 review
-- 进行中：第 7 阶段全量回归（7.1）、枚举时间采样（7.3）、`token_version` 校验（7.4）与归档；文章 CRUD（见下方清单）
+- 已完成（2026-11-29，登录第 7 阶段·验收）：全量 `go test -race ./...` 通过；枚举时间中位数 51.134 ms vs 51.235 ms；`token_version` 注册后 0 → 失败登录 0 → 两次成功登录 1、2
+- **登录（已归档，2026-11-29）**：OpenSpec 变更 `add-user-login` 已并入 `openspec/specs/user-auth/`（15 条需求）；登录、单端 token、鉴权中间件与错误矩阵完成，生产代码按 tasks 分阶段实现，测试由你编写、助手 review
+- 进行中：第 7 阶段收尾（7.5）与归档；文章 CRUD（见下方清单）
 - 运行说明见 [docs/runbook.md](docs/runbook.md)；测试结果见 [docs/test-report.md](docs/test-report.md)；每轮更新本文件
 
 ## 目录结构
@@ -71,7 +72,7 @@ homework4/
 ├── docs/                    # 设计、运行手册、错误码、测试报告
 ├── openspec/
 │   ├── specs/               # 已归档的能力规格（user-auth）
-│   └── changes/             # 进行中的变更（add-user-login）
+│   └── changes/             # 变更归档（2026-11-29-add-user-login）
 ├── docker-compose.yml       # PostgreSQL（后续加 Redis）
 ├── .env.example             # 环境变量模板
 ├── go.mod / go.sum          # 模块与依赖

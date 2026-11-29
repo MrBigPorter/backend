@@ -59,11 +59,11 @@
 
 ## 7. 集成验收
 
-- [ ] 7.1 全量回归：`TEST_DATABASE_URL=... go test -race -count=1 ./...` 全部通过
+- [x] 7.1 全量回归：`TEST_DATABASE_URL=... go test -race -count=1 ./...` 全部通过（2026-11-29：handlers/middleware/pkg/token/service 全绿，无 DATA RACE）
 - [ ] 7.2 冒烟：username/email 登录 200、连续两次登录旧 token 401 新 token 放行、2MB body 4xx、`Cache-Control: no-store` 存在（2026-11-29 部分完成：`smoke/` 已覆盖注册、username/email 登录、no-store、枚举防护、缺字段与 2MB 4xx，见 `docs/test-report.md` 第九节；旧 token 401 待中间件挂业务路由）
-- [ ] 7.3 枚举时间采样：存在账号错密码与不存在账号各 20 次，中位数差异不构成稳定信号；验证方式：记录结果到 `docs/test-report.md`
-- [ ] 7.4 psql 检查 `token_version` 每次成功登录 +1、失败登录不变；验证方式：SQL 结果符合预期
-- [ ] 7.5 更新 `docs/test-report.md` 登录部分与 `README.md` 状态；验证方式：`openspec validate add-user-login --strict` 与文档链接检查通过
+- [x] 7.3 枚举时间采样：存在账号错密码与不存在账号各 20 次，中位数差异不构成稳定信号；验证方式：记录结果到 `docs/test-report.md`（2026-11-29：51.134 ms vs 51.235 ms）
+- [x] 7.4 psql 检查 `token_version` 每次成功登录 +1、失败登录不变；验证方式：SQL 结果符合预期（2026-11-29：0 → 失败仍 0 → 1 → 2）
+- [x] 7.5 更新 `docs/test-report.md` 登录部分与 `README.md` 状态；验证方式：`openspec validate add-user-login --strict` 与文档链接检查通过（2026-11-29）
 
 ## Workflow follow-up
 
