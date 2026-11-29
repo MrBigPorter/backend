@@ -40,19 +40,22 @@
 
 ## 5. HTTP 登录接口
 
-- [ ] 5.1 【用户】`pkg/response` 增加 `Unavailable`（503 / 50301）；验证方式：单测或 curl 返回预期 code
-- [ ] 5.2 【用户】DTO：`loginRequest{Account,Password}`、共用 `userResponse`、`loginResponse{Token,User}` 与转换函数；验证方式：响应 key 为 snake_case 且无 password
-- [ ] 5.3 【用户】实现 `handlers.Login`：绑定失败/`ErrInvalidInput` → 400，`ErrInvalidCredentials` → 401，其他 → 日志 + 500；成功设置 `Cache-Control: no-store`；验证方式：httptest 覆盖 200/400/401/500
-- [ ] 5.4 【用户】`RegisterRoutes` 注册 `POST /login`；验证方式：`go run .` 启动日志出现该路由
-- [ ] 5.5 【助手】补 handler 测试：200 含 token 与 user、无 password、no-store；两类 401 body 逐字节相同；缺字段/非法 JSON/超长密码 400；500 不泄露内部信息；验证方式：`go test ./handlers` 全绿
-- [ ] 5.6 【助手】核对 `docs/api.md`、`docs/errors.md` 与实际响应；验证方式：curl 五种情况（username/email/错密码/缺字段/超长密码）与文档一致
+- [x] 5.1 【用户】`pkg/response` 增加 `Unavailable`（503 / 50301）；验证方式：单测或 curl 返回预期 code
+- [x] 5.2 【用户】DTO：`loginRequest{Account,Password}`、共用 `userResponse`、`loginResponse{Token,User}` 与转换函数；验证方式：响应 key 为 snake_case 且无 password
+- [x] 5.3 【用户】实现 `handlers.Login`：绑定失败/`ErrInvalidInput` → 400，`ErrInvalidCredentials` → 401，其他 → 日志 + 500；成功设置 `Cache-Control: no-store`；验证方式：httptest 覆盖 200/400/401/500
+- [x] 5.4 【用户】`RegisterRoutes` 注册 `POST /login`；验证方式：`go run .` 启动日志出现该路由
+- [x] 5.5 【助手】补 handler 测试：200 含 token 与 user、无 password、no-store；两类 401 body 逐字节相同；缺字段/非法 JSON/超长密码 400；500 不泄露内部信息；验证方式：`go test ./handlers` 全绿（2026-11-29）
+- [x] 5.6 【助手】核对 `docs/api.md`、`docs/errors.md` 与实际响应；验证方式：curl 五种情况（username/email/错密码/缺字段/超长密码）与文档一致（2026-11-29）
 
 ## 6. 鉴权中间件
 
-- [ ] 6.1 【用户】实现 `middleware.RequireAuth`：Bearer 解析 → 版本查询 → 比对 → 注入 `user_id`/`username`；查无用户 401，数据库错误 503；验证方式：`go build ./...` 通过
-- [ ] 6.2 【用户】本轮不挂业务路由，仅提供构造函数；验证方式：启动日志中受保护路由未出现，现有接口行为不变
-- [ ] 6.3 【助手】补中间件测试：合法放行、缺头、格式错、过期、错密钥、版本旧、用户已删 → 401；停库 → 503；验证方式：`go test ./middleware` 全绿
-- [ ] 6.4 【助手】核对 `docs/architecture.md` 的 401/503 区分与“未挂载”说明；验证方式：与代码行为一致
+> 完成：2026-11-29（6.1–6.5 全部通过；中间件串行 P99 0.43ms，低于 1ms 目标）
+
+- [x] 6.1 【用户】实现 `middleware.RequireAuth`：Bearer 解析 → 版本查询 → 比对 → 注入 `user_id`/`username`；查无用户 401，数据库错误 503；验证方式：`go build ./...` 通过
+- [x] 6.2 【用户】本轮不挂业务路由，仅提供构造函数；验证方式：启动日志中受保护路由未出现，现有接口行为不变
+- [x] 6.3 【助手】补中间件测试：合法放行、缺头、格式错、过期、错密钥、版本旧、用户已删 → 401；停库 → 503；验证方式：`go test ./middleware` 全绿
+- [x] 6.4 【助手】核对 `docs/architecture.md` 的 401/503 区分与“未挂载”说明；验证方式：与代码行为一致
+- [x] 6.5 【助手】压测鉴权中间件：基准对比“挂/不挂”的单请求耗时与并发吞吐，记录 P50/P99 到 `docs/test-report.md`，给出“保持现状”或“列入迭代 3 Redis 缓存”的结论；验证方式：`go test -bench` 通过且数据可复现
 
 ## 7. 集成验收
 

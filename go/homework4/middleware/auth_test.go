@@ -1,0 +1,319 @@
+// package middleware_test：外部测试包，只通过 RequireAuth 的导出 API 验证行为。
+package middleware_test
+
+import (
+	"blog/db"
+	"blog/middleware"
+	"blog/models"
+	"blog/pkg/response"
+	"blog/pkg/token"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+const (
+	testSecret = "middleware-test-secret-at-least-32-bytes"
+	// 401 文案必须全局一致，测试里单独抽出来，方便逐字节比对。
+	invalidTokenMsg = "登录已失效，请重新登录"
+)
+
+// apiResponse 对应 pkg/response 的统一返回结构。
+type apiResponse struct {
+	Code    int            `json:"code"`
+	Message string         `json:"message"`
+	Data    map[string]any `json:"data"`
+}
+
+// newTestDB 连测试库，并放进独立 schema：
+// `go test ./...` 会并行跑 service / handlers 包，它们各自 TRUNCATE 自己的表，
+// 用独立 schema 就不会互相清数据。
+func newTestDB(tb testing.TB) *gorm.DB {
+	tb.Helper()
+
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		tb.Skip("TEST_DATABASE_URL 未设置，跳过中间件测试")
+	}
+
+	const schema = "middleware_test"
+
+	admin, err := db.New(dsn)
+	if err != nil {
+		tb.Fatalf("连接测试数据库失败: %v", err)
+	}
+	admin.Logger = logger.Discard
+	if err := admin.Exec("CREATE SCHEMA IF NOT EXISTS " + schema).Error; err != nil {
+		tb.Fatalf("创建测试 schema 失败: %v", err)
+	}
+	if sqlDB, err := admin.DB(); err == nil {
+		sqlDB.Close()
+	}
+
+	u, err := url.Parse(dsn)
+	if err != nil {
+		tb.Fatalf("解析 TEST_DATABASE_URL 失败: %v", err)
+	}
+	q := u.Query()
+	q.Set("search_path", schema)
+	u.RawQuery = q.Encode()
+
+	conn, err := db.New(u.String())
+	if err != nil {
+		tb.Fatalf("连接测试数据库失败: %v", err)
+	}
+	// 压测时 GORM 默认会打印每条 SQL，几万行会淹没基准结果。
+	conn.Logger = logger.Discard
+	if err := conn.AutoMigrate(&models.User{}); err != nil {
+		tb.Fatalf("迁移测试表失败: %v", err)
+	}
+	if err := conn.Exec("TRUNCATE TABLE users RESTART IDENTITY CASCADE").Error; err != nil {
+		tb.Fatalf("清空 users 表失败: %v", err)
+	}
+	tb.Cleanup(func() {
+		// 某个用例可能已经关掉连接池，清理失败忽略即可。
+		conn.Exec("TRUNCATE TABLE users RESTART IDENTITY CASCADE")
+	})
+
+	return conn
+}
+
+// createUser 直接写库造用户，密码字段只是占位，鉴权不校验密码。
+func createUser(tb testing.TB, conn *gorm.DB, username string, version uint) models.User {
+	tb.Helper()
+
+	user := models.User{
+		Username:     username,
+		Email:        username + "@example.com",
+		Password:     "x",
+		TokenVersion: version,
+	}
+	if err := conn.Create(&user).Error; err != nil {
+		tb.Fatalf("创建测试用户失败: %v", err)
+	}
+	return user
+}
+
+// protectedEngine 挂上被测中间件和一个最小 handler：
+// handler 把上下文里的身份回显出来，用来确认注入成功。
+func protectedEngine(conn *gorm.DB, secret string) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+
+	r := gin.New()
+	r.Use(middleware.RequireAuth(conn, secret))
+	r.GET("/me", func(c *gin.Context) {
+		// 用真实响应包，和业务 handler 保持一致，测试里就能按统一结构断言。
+		response.Ok(c, gin.H{
+			"user_id":  c.GetUint("user_id"),
+			"username": c.GetString("username"),
+		})
+	})
+	return r
+}
+
+// doGet 发一次 GET 请求；authHeader 为空表示不带 Authorization 头。
+func doGet(t *testing.T, engine *gin.Engine, authHeader string) (*httptest.ResponseRecorder, apiResponse) {
+	t.Helper()
+
+	req := httptest.NewRequest(http.MethodGet, "/me", nil)
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+
+	var resp apiResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v，原始内容: %s", err, rec.Body.String())
+	}
+	return rec, resp
+}
+
+// expiredToken 用同一把密钥签一个已经过期的 token。
+// token.Sign 固定签 24 小时，过期场景只能手工构造 claims。
+func expiredToken(t *testing.T, userID, version uint) string {
+	t.Helper()
+
+	claims := token.Claims{
+		UserID:   userID,
+		Username: "porter",
+		Version:  version,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    "blog",
+			IssuedAt:  jwt.NewNumericDate(time.Now().Add(-2 * time.Hour)),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(-time.Hour)),
+		},
+	}
+	raw, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(testSecret))
+	if err != nil {
+		t.Fatalf("签发过期 token 失败: %v", err)
+	}
+	return raw
+}
+
+func TestRequireAuthPass(t *testing.T) {
+	conn := newTestDB(t)
+	user := createUser(t, conn, "porter", 1)
+	raw, _, err := token.Sign(testSecret, user.ID, user.TokenVersion, user.Username)
+	if err != nil {
+		t.Fatalf("签发 token 失败: %v", err)
+	}
+
+	rec, resp := doGet(t, protectedEngine(conn, testSecret), "Bearer "+raw)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, 期望 200，响应: %s", rec.Code, rec.Body.String())
+	}
+	if resp.Data["user_id"] != float64(user.ID) {
+		t.Fatalf("user_id = %v, 期望 %d", resp.Data["user_id"], user.ID)
+	}
+	if resp.Data["username"] != user.Username {
+		t.Fatalf("username = %v, 期望 %q", resp.Data["username"], user.Username)
+	}
+}
+
+// 所有“登录失效”场景：401、code=40100、message 固定，且响应体逐字节相同。
+func TestRequireAuthRejects(t *testing.T) {
+	conn := newTestDB(t)
+	validUser := createUser(t, conn, "porter", 1)
+
+	goodToken, _, err := token.Sign(testSecret, validUser.ID, validUser.TokenVersion, validUser.Username)
+	if err != nil {
+		t.Fatalf("签发 token 失败: %v", err)
+	}
+	wrongSecretToken, _, err := token.Sign("another-secret-at-least-32-bytes-long", validUser.ID, validUser.TokenVersion, validUser.Username)
+	if err != nil {
+		t.Fatalf("签发错密钥 token 失败: %v", err)
+	}
+	oldVersionToken, _, err := token.Sign(testSecret, validUser.ID, 0, validUser.Username)
+	if err != nil {
+		t.Fatalf("签发旧版本 token 失败: %v", err)
+	}
+	deletedUserToken, _, err := token.Sign(testSecret, 9999, 0, "ghost")
+	if err != nil {
+		t.Fatalf("签发已删用户 token 失败: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		header string
+	}{
+		{"缺少 Authorization 头", ""},
+		{"不是 Bearer 格式", "Basic " + goodToken},
+		{"只有 Bearer 没有 token", "Bearer"},
+		{"token 被篡改", "Bearer " + goodToken + "x"},
+		{"错误密钥签发", "Bearer " + wrongSecretToken},
+		{"已过期", "Bearer " + expiredToken(t, validUser.ID, validUser.TokenVersion)},
+		{"版本已旧（被新登录挤掉）", "Bearer " + oldVersionToken},
+		{"用户已删除", "Bearer " + deletedUserToken},
+	}
+
+	engine := protectedEngine(conn, testSecret)
+	var first string
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, resp := doGet(t, engine, tc.header)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("状态码 = %d, 期望 401，响应: %s", rec.Code, rec.Body.String())
+			}
+			if resp.Code != 40100 {
+				t.Fatalf("业务码 = %d, 期望 40100", resp.Code)
+			}
+			if resp.Message != invalidTokenMsg {
+				t.Fatalf("message = %q, 期望 %q", resp.Message, invalidTokenMsg)
+			}
+
+			body := rec.Body.String()
+			if first == "" {
+				first = body
+				return
+			}
+			if body != first {
+				t.Fatalf("401 响应不一致:\n第一个: %s\n当前:   %s", first, body)
+			}
+		})
+	}
+}
+
+// TestRequireAuthLatency 串行发 1000 次请求，记录单请求耗时的 P50/P99。
+// 基准测试给的是并发吞吐，这里给的是用户感知的延迟分位数。
+// 阈值放得很宽（P99 < 5ms），只拦截异常退化，不追求 CI 里复现精确数字。
+func TestRequireAuthLatency(t *testing.T) {
+	conn := newTestDB(t)
+	user := createUser(t, conn, "porter", 1)
+	raw, _, err := token.Sign(testSecret, user.ID, user.TokenVersion, user.Username)
+	if err != nil {
+		t.Fatalf("签发 token 失败: %v", err)
+	}
+	engine := protectedEngine(conn, testSecret)
+
+	const n = 1000
+	durations := make([]time.Duration, 0, n)
+
+	for i := 0; i < n; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/me", nil)
+		req.Header.Set("Authorization", "Bearer "+raw)
+		rec := httptest.NewRecorder()
+
+		start := time.Now()
+		engine.ServeHTTP(rec, req)
+		durations = append(durations, time.Since(start))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("第 %d 次请求状态码 = %d, 期望 200", i+1, rec.Code)
+		}
+	}
+
+	sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
+	p50 := durations[len(durations)*50/100]
+	p99 := durations[len(durations)*99/100]
+	t.Logf("串行 %d 次：P50=%v P99=%v max=%v", n, p50, p99, durations[n-1])
+
+	if p99 > 5*time.Millisecond {
+		t.Fatalf("P99 = %v, 超过 5ms 预期", p99)
+	}
+}
+
+// 数据库不可用必须 503，不能伪装成 401：客户端会误以为 token 失效而清掉登录态。
+func TestRequireAuthDatabaseError(t *testing.T) {
+	conn := newTestDB(t)
+	user := createUser(t, conn, "porter", 1)
+	raw, _, err := token.Sign(testSecret, user.ID, user.TokenVersion, user.Username)
+	if err != nil {
+		t.Fatalf("签发 token 失败: %v", err)
+	}
+
+	engine := protectedEngine(conn, testSecret)
+
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatalf("获取底层 sql.DB 失败: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("关闭测试连接失败: %v", err)
+	}
+
+	rec, resp := doGet(t, engine, "Bearer "+raw)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("状态码 = %d, 期望 503，响应: %s", rec.Code, rec.Body.String())
+	}
+	if resp.Code != 50301 {
+		t.Fatalf("业务码 = %d, 期望 50301", resp.Code)
+	}
+	if resp.Message != "服务暂时不可用，请稍后重试" {
+		t.Fatalf("message = %q, 期望固定文案", resp.Message)
+	}
+}

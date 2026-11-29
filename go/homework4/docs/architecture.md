@@ -261,9 +261,10 @@ homework4/
 
 - 算法 HS256，`iss=blog`，有效期 24 小时；claims：`user_id`、`username`、`ver`、`iat`、`exp`
 - 签发与解析集中在 `pkg/token`；解析强制 HMAC 算法、issuer、`exp`、`iat`，并拒绝 `user_id=0`
-- 单端登录：登录成功使 `users.token_version + 1`，token 带 `ver`；中间件比对库中当前值，旧 token 立即失效
+- 单端登录：登录成功使 `users.token_version + 1`，token 带 `ver`；中间件只查该列与 `ver` 比对，旧 token 立即失效
 - 数据库只存版本号，不存 token；无登出接口，退出登录靠再次登录或等待过期
 - 中间件本次实现但**暂未挂载**，文章接口接入时再挂到受保护路由组
+- 压测（2026-11-29）：中间件附加开销约 0.23ms（一次主键查询），串行 P99 0.43ms，低于 1ms 目标；暂不加缓存，详见 [test-report.md](test-report.md) 第八节
 - `role` 不在本轮 claims 中，迭代 4 加入；解析侧需兼容没有 `role` 的旧 token
 
 ## 八、并发设计

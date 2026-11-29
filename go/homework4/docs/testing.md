@@ -8,6 +8,7 @@
 | 集成 | httptest + 测试库 | 路由、中间件、状态码 | 每个接口 |
 | 迁移 | golang-migrate + information_schema | up/down/回填/索引 | 每个迁移文件 |
 | 并发 | `go test -race` + 多 goroutine | 计数器、日志队列、缓存 | 并发代码 |
+| 基准 | `go test -bench` + `b.RunParallel` | 中间件附加开销、热点查询 | 性能相关改动 |
 | 冒烟 | curl 脚本 / Postman | 端到端业务流 | 每轮结束 |
 
 ## 二、测试环境
@@ -28,7 +29,7 @@
 - auth 登录：username/email 登录 200；大小写与首尾空格归一化；响应含 token + user、无 password、带 `Cache-Control: no-store`；错密码、用户名不存在、邮箱不存在三种情况 401 且 body 逐字节相同；缺字段/非法 JSON/password >72 字节 400；72 字节密码可登录；数据库断开 500
 - 单端登录：连续两次登录版本 1→2，旧 token 401、新 token 放行；失败登录不改变版本；并发登录只有较高版本有效
 - token：签发/解析往返；过期、错密钥、篡改、`alg=none`、缺 exp、错 issuer、`user_id=0` 全部拒绝
-- middleware：合法 token 放行并注入 user_id/username；缺头、格式错、过期、错密钥、版本旧、用户已删 → 401；数据库断开 → 503
+- middleware：合法 token 放行并注入 user_id/username；缺头、格式错、过期、错密钥、版本旧、用户已删 → 401；数据库断开 → 503；压测对比“挂 / 不挂”中间件的单请求耗时与并发吞吐，P99 附加开销目标 ≤ 1ms
 - bodylimit：超过 1MB 的请求体返回 4xx，进程不退出，随后正常请求成功
 - post：创建/列表/详情；更新作者 200、非作者 403、无 token 401、不存在 404；删除同理
 - handler：非法 JSON 400；缺必填字段 400

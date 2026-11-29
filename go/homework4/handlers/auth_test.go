@@ -186,6 +186,181 @@ func TestRegisterHandlerBadRequest(t *testing.T) {
 	}
 }
 
+// postJSON 发一次 JSON 请求，返回原始 recorder。
+// 和 doRequest 的区别：保留响应头和原始 body，方便检查 Cache-Control 和逐字节比较。
+func postJSON(t *testing.T, engine *gin.Engine, path, body string) *httptest.ResponseRecorder {
+	//这个函数是 helper，报错时跳过它，指向调用它的那行。
+	t.Helper()
+
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	return rec
+}
+
+// parseResponse 把 recorder 的 body 解析成 apiResponse，顺带断言是合法 JSON。
+func parseResponse(t *testing.T, rec *httptest.ResponseRecorder) apiResponse {
+	t.Helper()
+
+	var resp apiResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v，原始内容: %s", err, rec.Body.String())
+	}
+	return resp
+}
+
+func TestLoginHandlerSuccess(t *testing.T) {
+	engine, _ := newTestEngine(t)
+
+	postJSON(t, engine, "/api/v1/register", `{"username":"porter","email":"porter@example.com","password":"secret123"}`)
+
+	rec := postJSON(t, engine, "/api/v1/login", `{"account":" Porter","password":"secret123"}`)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, 期望 200，响应: %s", rec.Code, rec.Body.String())
+	}
+	// token 不能进浏览器/代理缓存。
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, 期望 no-store", got)
+	}
+
+	resp := parseResponse(t, rec)
+	if resp.Code != 0 {
+		t.Fatalf("业务码 = %d, 期望 0", resp.Code)
+	}
+
+	token, _ := resp.Data["token"].(string)
+	if token == "" {
+		t.Fatalf("响应缺少 token: %+v", resp.Data)
+	}
+
+	user, ok := resp.Data["user"].(map[string]any)
+	if !ok {
+		t.Fatalf("响应缺少 user 对象: %+v", resp.Data)
+	}
+	wantKeys := []string{"id", "username", "email", "created_at"}
+	if len(user) != len(wantKeys) {
+		t.Fatalf("user 字段数 = %d, 期望 %d, 实际: %+v", len(user), len(wantKeys), user)
+	}
+	for _, k := range wantKeys {
+		if _, ok := user[k]; !ok {
+			t.Fatalf("user 缺少字段 %q: %+v", k, user)
+		}
+	}
+	if _, ok := user["password"]; ok {
+		t.Fatal("响应泄露了 password 字段")
+	}
+	if user["username"] != "porter" {
+		t.Fatalf("username = %v, 期望 porter", user["username"])
+	}
+}
+
+// 账号枚举：用户存在但密码错、用户不存在，响应必须逐字节相同。
+// 时间通道由 service 的 dummy bcrypt 处理，不在这里断言（会抖动）。
+func TestLoginHandlerIndistinguishableFailures(t *testing.T) {
+	engine, _ := newTestEngine(t)
+
+	postJSON(t, engine, "/api/v1/register", `{"username":"porter","email":"porter@example.com","password":"secret123"}`)
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"用户名存在密码错", `{"account":"porter","password":"wrong"}`},
+		{"邮箱存在密码错", `{"account":"porter@example.com","password":"wrong"}`},
+		{"用户名不存在", `{"account":"nobody","password":"wrong"}`},
+		{"邮箱不存在", `{"account":"nobody@example.com","password":"wrong"}`},
+	}
+
+	var first string
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := postJSON(t, engine, "/api/v1/login", tc.body)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("状态码 = %d, 期望 401，响应: %s", rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "" {
+				t.Fatalf("失败响应不应设置 no-store，实际 %q", got)
+			}
+
+			resp := parseResponse(t, rec)
+			if resp.Code != 40100 {
+				t.Fatalf("业务码 = %d, 期望 40100", resp.Code)
+			}
+			if resp.Message != "用户名或密码错误" {
+				t.Fatalf("message = %q, 期望统一文案", resp.Message)
+			}
+
+			// 逐字节比较：body 里不能有任何区分账号是否存在的痕迹。
+			body := rec.Body.String()
+			if first == "" {
+				first = body
+				return
+			}
+			if body != first {
+				t.Fatalf("失败响应不一致:\n第一个: %s\n当前:   %s", first, body)
+			}
+		})
+	}
+}
+
+func TestLoginHandlerBadRequest(t *testing.T) {
+	engine, _ := newTestEngine(t)
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"非法 JSON", `not-json`},
+		{"缺 account", `{"password":"secret123"}`},
+		{"缺 password", `{"account":"porter"}`},
+		{"空 account", `{"account":"","password":"secret123"}`},
+		{"密码超过 72 字节", `{"account":"porter","password":"` + strings.Repeat("a", 73) + `"}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := postJSON(t, engine, "/api/v1/login", tc.body)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("状态码 = %d, 期望 400，响应: %s", rec.Code, rec.Body.String())
+			}
+			resp := parseResponse(t, rec)
+			if resp.Code != 40000 {
+				t.Fatalf("业务码 = %d, 期望 40000", resp.Code)
+			}
+		})
+	}
+}
+
+func TestLoginHandlerInternalError(t *testing.T) {
+	engine, conn := newTestEngine(t)
+
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatalf("获取底层 sql.DB 失败: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("关闭测试数据库失败: %v", err)
+	}
+
+	rec := postJSON(t, engine, "/api/v1/login", `{"account":"porter","password":"secret123"}`)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("状态码 = %d, 期望 500，响应: %s", rec.Code, rec.Body.String())
+	}
+	resp := parseResponse(t, rec)
+	if resp.Code != 50000 {
+		t.Fatalf("业务码 = %d, 期望 50000", resp.Code)
+	}
+	if strings.Contains(resp.Message, "sql") || strings.Contains(resp.Message, "closed") {
+		t.Fatalf("响应泄露了内部错误细节: %q", resp.Message)
+	}
+}
+
 func TestRegisterHandlerInternalError(t *testing.T) {
 	engine, conn := newTestEngine(t)
 

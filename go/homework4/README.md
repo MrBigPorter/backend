@@ -38,15 +38,17 @@ openspec show user-auth                      # 查看注册规格
 openspec list                                # 进行中的变更
 ```
 
-当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 的规格与文档已完成；代码已完成第 2–4 阶段（请求体上限、错误哨兵、`token_version`、`pkg/token`、`service.Login` 及其测试），下一步第 5 阶段 HTTP 登录接口。
+当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 的规格与文档已完成；代码已完成第 2–6 阶段（请求体上限、错误哨兵、`token_version`、`pkg/token`、`service.Login`、HTTP 登录接口、鉴权中间件及其测试/压测），下一步第 7 阶段集成验收。
 
 ## 实施状态
 
 - 已完成：八份设计文档 + 测试报告、OpenSpec 注册规格；迭代 0 的 `go.mod` 依赖、`models` 模型、`pkg/response` 统一响应、Viper `config` 配置、`db` 连接与 AutoMigrate；**注册功能端到端**——`service` 业务与 10 个测试、`handlers` + DTO、`router` 路由装配、`main` 启动装配；冒烟 9 条用例与数据库校验通过，详见 [docs/test-report.md](docs/test-report.md)
 - 已完成（2026-11-29，登录第 2–3 阶段）：全局 1MB `BodyLimit` 中间件 + 自动化测试、`service/errors.go` 四个哨兵、`users.token_version`、`pkg/token` 签发/解析 + 10 个测试；详见 [docs/test-report.md](docs/test-report.md)
 - 已完成（2026-11-29，登录第 4 阶段）：`service.Login`（username/email 登录、dummy bcrypt、原子版本自增、JWT 签发）+ 7 个 service 测试；`go test -race ./service` 通过，覆盖率 94.4%
+- 已完成（2026-11-29，登录第 5 阶段）：`handlers.Login` + `loginRequest`/`loginResponse` DTO、`POST /api/v1/login` 路由、错误映射与 `Cache-Control: no-store` + 4 组 handler 测试；`pkg/response.Unavailable`（503/50301）已就绪
+- 已完成（2026-11-29，登录第 6 阶段）：`middleware.RequireAuth`（Bearer 验签 → 查 `token_version` → 注入身份，401/503 分开）+ 4 个测试与基准压测；中间件 P99 0.43ms，本轮不挂路由
 - **登录（文档阶段）**：OpenSpec 变更 `add-user-login`（登录、单端 token、鉴权中间件、错误矩阵）与 `docs/errors.md` 已完成；生产代码按 tasks 分阶段实现，测试由你编写、助手 review
-- 进行中：HTTP 登录接口与鉴权中间件（第 5–6 阶段）、文章 CRUD（见下方清单）
+- 进行中：第 7 阶段集成验收、文章 CRUD（见下方清单）
 - 运行说明见 [docs/runbook.md](docs/runbook.md)；测试结果见 [docs/test-report.md](docs/test-report.md)；每轮更新本文件
 
 ## 目录结构
@@ -83,7 +85,7 @@ homework4/
 3. [x] `config/`：Viper 读取 `config.dev.yaml`，环境变量可覆盖
 4. [x] `main.go` 里调用 `db.AutoMigrate(&models.User{}, &models.Post{})`
 5. [x] `service/auth.go`：注册（归一化、校验、bcrypt、唯一冲突映射）+ 测试
-6. [ ] `service/auth.go`：登录、JWT 签发
+6. [x] `service/auth.go`：登录、JWT 签发（含 `POST /api/v1/login` 与 handler 测试）
 7. [ ] `service/post.go`：创建/列表/详情/更新/删除，更新删除校验作者
 8. [x] `handlers/` + `router/`：参数绑定、响应 DTO、错误映射、`POST /api/v1/register` 注册
 9. [x] `main.go` 装配完成，冒烟通过（201/409/400，见 `docs/test-report.md`）

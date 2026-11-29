@@ -257,8 +257,107 @@ ok  	blog/service	2.488s	coverage: 94.4% of statements
 
 登录 service 覆盖成功、凭据失败、输入校验、版本递增和数据库故障五类路径；账号枚举的四种失败返回同一错误，未知账号也执行 dummy bcrypt。test 使用 `blog_test` 库并在每个用例前清表，不触碰开发库。
 
-## 七、未覆盖说明
+## 七、登录 handler（2026-11-29）
+
+### 7.1 自动化测试
+
+执行：
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race -count=1 ./handlers
+```
+
+结果：
+
+```text
+ok  	blog/handlers	7.946s
+```
+
+### 7.2 用例
+
+| 测试 | 覆盖点 | 结果 |
+|---|---|---|
+| `TestLoginHandlerSuccess` | 200、`code=0`、token 非空、user 仅 id/username/email/created_at、无 password、`Cache-Control: no-store`、account 带空格和大写仍能登录 | PASS |
+| `TestLoginHandlerIndistinguishableFailures` | 用户名存在密码错、邮箱存在密码错、用户名不存在、邮箱不存在，四种均 401/40100 且响应体逐字节相同（4 个子用例） | PASS |
+| `TestLoginHandlerBadRequest` | 非法 JSON、缺 account、缺 password、空 account、密码 73 字节（5 个子用例）→ 400/40000 | PASS |
+| `TestLoginHandlerInternalError` | 关闭连接池 → 500/50000，响应不含 `sql`/`closed` 等内部细节 | PASS |
+
+### 7.3 手工冒烟（任务 5.6）
+
+对运行中的服务用 curl 验证文档与实际响应一致：
+
+| 用例 | 请求 | 实际 | 结果 |
+|---|---|---|---|
+| username 登录 | `{"account":"curltest8479","password":"secret123"}` | 200，`Cache-Control: no-store`，返回 token + user | 通过 |
+| email 登录（大写+空格） | `{"account":"curltest8479@EXAMPLE.com ","password":"secret123"}` | 200 | 通过 |
+| 密码错误 | `{"account":"curltest8479","password":"wrong"}` | 401 `{"code":40100,"message":"用户名或密码错误"}` | 通过 |
+| 缺字段 | `{"account":"curltest8479"}` | 400 `{"code":40000,"message":"参数不合法"}` | 通过 |
+| 密码 73 字节 | 73 个 `a` | 400 `{"code":40000,"message":"参数不合法"}` | 通过 |
+
+### 7.4 结论
+
+登录接口的 HTTP 契约与 [api.md](api.md)、[errors.md](errors.md) 一致：成功响应带 token 与用户信息且不泄露密码，失败响应不区分账号是否存在，内部错误只记日志。handler 测试同样使用独立 schema（`handlers_test`），与 service 测试并行时不互相清表。
+
+## 八、鉴权中间件（RequireAuth，2026-11-29）
+
+### 8.1 自动化测试
+
+执行：
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race -count=1 ./middleware
+```
+
+结果：
+
+```text
+ok  	blog/middleware	2.778s
+```
+
+| 测试 | 覆盖点 | 结果 |
+|---|---|---|
+| `TestRequireAuthPass` | 合法 token 放行，handler 拿到 `user_id`/`username` | PASS |
+| `TestRequireAuthRejects` | 缺头、非 Bearer、只有 Bearer、篡改、错密钥、过期、版本旧、用户已删，8 个子用例均 401/40100 且响应体逐字节相同 | PASS |
+| `TestRequireAuthDatabaseError` | 关闭连接池 → 503/50301，不误判为 401 | PASS |
+| `TestRequireAuthLatency` | 串行 1000 次，P99 < 5ms 的宽松阈值 | PASS |
+| `TestBodyLimit` | 原有请求体上限用例未受影响 | PASS |
+
+### 8.2 压力测试
+
+执行：
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -run '^$' -bench 'Benchmark(RequireAuth|NoAuth|VersionQuery)$' \
+  -benchtime=2s -cpu 1,4 ./middleware
+```
+
+| 基准 | 1 CPU | 4 CPU | 说明 |
+|---|---|---|---|
+| `BenchmarkRequireAuth` | 224 µs/op | 127 µs/op | 完整中间件 + 空 handler，并发 |
+| `BenchmarkNoAuth` | 2.4 µs/op | 1.1 µs/op | 基线：同样 handler 不挂中间件 |
+| `BenchmarkVersionQuery` | 234 µs/op | 245 µs/op | 只跑 `SELECT token_version WHERE id = ?` |
+
+串行延迟（`TestRequireAuthLatency`，1000 次）：
+
+```text
+P50=226.208µs P99=434.792µs max=841.958µs
+```
+
+解读：
+
+- 中间件附加开销基本等于那次版本查询（约 0.23ms），验签和上下文注入在微秒级
+- 串行 P99 0.43ms，低于设计目标 1ms；4 并发下吞吐翻倍，没有明显锁争用
+- 结论：**保持每请求查库**，不引入缓存；若后续受保护接口 QPS 增大，按 design 记录把 `token_version` 缓存列入迭代 3 的 Redis 项
+
+### 8.3 结论
+
+中间件行为符合 spec：身份注入正确，401 与 503 语义分开，数据库错误不会伪装成登录失效。性能数据支持当前“每请求一次主键查询”的方案。
+
+## 九、未覆盖说明
 
 - 500 分支没有放进 curl 冒烟：需要停掉数据库才能触发，属于破坏性操作；由 `TestRegisterHandlerInternalError` 自动化覆盖。
 - 注册限流不在迭代 0 范围（见 `openspec/changes/add-user-registration/proposal.md` 的 Non-Goals）；请求体上限已在登录迭代落地，见第四节。
-- 登录 handler / 中间件测试尚未开始，对应登录迭代的第 5–6 阶段，完成后追加到本报告；service 部分见第六节。
+- 中间件本轮未挂载到业务路由（任务 6.2），端到端“旧 token 401”等冒烟留到第 7 阶段文章接口接入后执行。

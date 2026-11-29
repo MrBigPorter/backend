@@ -8,16 +8,16 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Registrar 是所有 handler 必须满足的契约：
-// 想接入路由，就得提供 RegisterRoutes。
-type Registrar interface {
-	RegisterRoutes(*gin.RouterGroup)
+// AuthRouter 是 auth 模块必须满足的路由契约：
+// 想接入路由，就得提供 AuthRoutes。
+type AuthRouter interface {
+	AuthRoutes(*gin.RouterGroup)
 }
 
 // Handlers 汇总所有 HTTP handler。
 // 新增业务时加字段即可，New 的签名不用改。
 type Handlers struct {
-	Auth Registrar
+	Auth AuthRouter
 }
 
 // New 创建并配置 gin.Engine，供 main 启动，测试时也可以直接拿来起 httptest。
@@ -32,7 +32,7 @@ func New(h Handlers) *gin.Engine {
 	// 所有业务接口统一挂在 /api/v1 下，handler 内只写相对路径。
 	v1 := r.Group("/api/v1")
 	// 路由由各 handler 自己声明，router 只负责分组和中间件。
-	h.Auth.RegisterRoutes(v1)
+	h.Auth.AuthRoutes(v1)
 
 	return r
 }
