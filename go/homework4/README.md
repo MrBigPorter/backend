@@ -1,6 +1,6 @@
 # Blog 后端 — 设计文档
 
-Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 0 功能完成**（注册、登录、鉴权、文章 CRUD 均已实现并测试通过）。
+Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 0 功能完成**（注册、登录、鉴权、文章 CRUD 均已实现并测试通过）；**迭代 1 文档完成，待实现**（评论 + 生产基线）。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
 
 ## 文档
 
@@ -38,7 +38,7 @@ openspec show user-auth                      # 查看注册规格
 openspec list                                # 进行中的变更
 ```
 
-当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 已完成并归档（2026-11-29）。`add-post-crud` 已完成并归档（2026-11-30）：规格并入 `openspec/specs/posts/`，5 个文章接口、作者校验与端到端冒烟全部通过。
+当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 已完成并归档（2026-11-29）。`add-post-crud` 已完成并归档（2026-11-30）：规格并入 `openspec/specs/posts/`，5 个文章接口、作者校验与端到端冒烟全部通过。迭代 1 的 `add-comments-and-production-baseline` 文档已就绪（proposal/spec/design/tasks，两个 capability：`comments`、`production-baseline`），代码按 tasks 分阶段实现。
 
 ## 实施状态
 
@@ -51,6 +51,7 @@ openspec list                                # 进行中的变更
 - 已完成（2026-11-29，登录第 7 阶段·验收）：全量 `go test -race ./...` 通过；枚举时间中位数 51.134 ms vs 51.235 ms；`token_version` 注册后 0 → 失败登录 0 → 两次成功登录 1、2
 - **登录（已归档，2026-11-29）**：OpenSpec 变更 `add-user-login` 已并入 `openspec/specs/user-auth/`（15 条需求）；登录、单端 token、鉴权中间件与错误矩阵完成，生产代码按 tasks 分阶段实现，测试由你编写、助手 review
 - **文章 CRUD（已归档，2026-11-30）**：`service/post.go` 5 个方法 + 13 个 service 测试（`post.go` 覆盖率 100%）、`handlers/post*.go` 5 个 handler 与 DTO、`router` 公开/受保护分组、`main` 装配；handler 测试覆盖 201/200/400/401/403/404/500/503；冒烟第 8 条文章流程通过。详见 [docs/test-report.md](docs/test-report.md) 第十节
+- **迭代 1（文档完成，2026-11-30）**：`openspec/changes/add-comments-and-production-baseline/` 已写好 proposal、`comments` 与 `production-baseline` 两份 spec、design、tasks；`docs/` 已同步评论接口、错误矩阵、数据库 comments 表、迁移与 healthz/Request-ID/优雅关闭。生产代码尚未开始，按 tasks 先迁移后评论。审核、评论分页、楼中楼、点赞、敏感词等非目标已登记在 [docs/roadmap.md](docs/roadmap.md)「评论后续项」
 - 运行说明见 [docs/runbook.md](docs/runbook.md)；测试结果见 [docs/test-report.md](docs/test-report.md)；每轮更新本文件
 
 ## 目录结构
@@ -59,7 +60,7 @@ openspec list                                # 进行中的变更
 homework4/
 ├── main.go                  # 装配依赖、启动 HTTP 服务
 ├── config/                  # Viper 配置：config.go + dev/prod yaml
-├── db/                      # PostgreSQL 连接、AutoMigrate
+├── db/                      # PostgreSQL 连接（迭代 1 起不再 AutoMigrate）
 ├── models/                  # GORM 模型（User、Post）
 ├── service/                 # 业务逻辑：auth、validate、errors
 ├── handlers/                # HTTP 层：请求绑定、DTO、错误映射
@@ -72,7 +73,7 @@ homework4/
 ├── docs/                    # 设计、运行手册、错误码、测试报告
 ├── openspec/
 │   ├── specs/               # 已归档的能力规格（user-auth、posts）
-│   └── changes/             # 变更归档（2026-11-29-add-user-login、2026-11-30-add-post-crud）
+│   └── changes/             # 进行中与归档的变更（当前 add-comments-and-production-baseline；归档见 2026-11-29-add-user-login、2026-11-30-add-post-crud）
 ├── docker-compose.yml       # PostgreSQL（后续加 Redis）
 ├── .env.example             # 环境变量模板
 ├── go.mod / go.sum          # 模块与依赖
@@ -94,4 +95,4 @@ homework4/
 9. [x] `main.go` 装配完成，冒烟通过（201/409/400，见 `docs/test-report.md`）
 10. [x] 按 `docs/api.md` 跑通完整冒烟（登录、文章依赖第 6、7 项）
 
-迭代 1 会把 AutoMigrate 换成版本化迁移，并补评论、测试、健康检查等。
+迭代 1 会把 AutoMigrate 换成版本化迁移，并补评论、健康检查、Request-ID 与优雅关闭；文档见 `openspec/changes/add-comments-and-production-baseline/`，实现后目录会新增 `migrations/`、`cmd/migrate/`、`Makefile` 与 `handlers/comment*.go`、`service/comment.go`。

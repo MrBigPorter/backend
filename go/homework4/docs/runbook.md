@@ -33,6 +33,7 @@ psql "host=localhost port=5433 user=blog password=blog dbname=blog sslmode=disab
 **方式 A：普通运行**
 
 ```bash
+make migrate-up     # 迭代 1 起：先把结构升到最新，启动时不再 AutoMigrate
 go run .
 ```
 
@@ -41,6 +42,7 @@ go run .
 ```bash
 go install github.com/air-verse/air@latest   # 只装一次
 export PATH="$PATH:$(go env GOPATH)/bin"     # 写进 ~/.zshrc 可永久生效
+make migrate-up
 air
 ```
 
@@ -50,6 +52,8 @@ air
 [GIN-debug] POST   /api/v1/register --> ...
 [GIN-debug] Listening and serving HTTP on :8080
 ```
+
+> 若日志提示「数据库未迁移：请先执行 make migrate-up」，说明跳过迁移直接启动了应用。应用只校验表是否存在，不会自动建表。
 
 > 两种方式都会占用 8080。同时开会报 `bind: address already in use`，先停掉旧的：
 > `lsof -iTCP:8080 -sTCP:LISTEN` 找到 PID 后 `kill <pid>`。
@@ -87,7 +91,7 @@ curl -s -X POST http://localhost:8080/api/v1/login \
 
 成功响应带 `Cache-Control: no-store`，用 `curl -si` 可看到；token 用 `jq -r .data.token` 取出。错误码见 [errors.md](errors.md)。
 
-> `/healthz` 目前**没有实现**（迭代 1 补），访问会 404，属正常现象。
+> `/healthz` 迭代 1 已提供（含数据库 ping）：`curl -si localhost:8080/healthz` 返回 200；数据库断开时返回 503/`50301`。响应头与响应体都带同一个 `X-Request-ID`/`request_id`，可用 `curl -si -H 'X-Request-ID: trace-123' ...` 验证回显。
 
 ### 1.5 看日志
 
@@ -95,7 +99,7 @@ curl -s -X POST http://localhost:8080/api/v1/login \
 
 | 来源 | 样子 | 看什么 |
 |---|---|---|
-| Gin | `[GIN] 2026/11/29 - 10:00:00 \| 201 \| 1.2ms \| ::1 \| POST "/api/v1/register"` | 状态码、耗时 |
+| Gin | `[GIN] 2026/11/29 - 10:00:00 \| 201 \| 1.2ms \| ::1 \| POST "/api/v1/register"` | 状态码、耗时；迭代 1 起日志行带 `rid=`，与响应头 `X-Request-ID` 一致 |
 | GORM | `[2.1ms] [rows:1] INSERT INTO "users" ... VALUES ($1,$2,...)` | 执行了哪些 SQL，参数是 `$1` 占位符 |
 | handler | `register failed: ...` | 只有 500 才打，带内部错误 |
 
@@ -132,7 +136,14 @@ set -a; source .env; set +a
 # 进 psql（容器内）
 docker exec -it blog-db psql -U blog -d blog
 
-# 清空用户和文章，重置自增 id
+# 迁移状态 / 升级（迭代 1 起）
+make migrate-version
+make migrate-up
+
+# 迁移前后核对结构，确认 baseline 没有与实际库漂移
+docker exec blog-db psql -U blog -d blog -c '\d users' -c '\d posts' -c '\d comments'
+
+# 清空用户、文章与评论，重置自增 id（外键级联会一并清理）
 docker exec blog-db psql -U blog -d blog \
   -c 'TRUNCATE TABLE users RESTART IDENTITY CASCADE;'
 
@@ -194,7 +205,12 @@ export TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=
 go test ./service -run TestRegister -v      # service 层注册
 go test ./handlers -run TestRegister -v     # HTTP 层注册
 go test ./pkg/token -v                      # JWT 签发/解析
-go test ./middleware -v                     # 鉴权、bodylimit
+go test ./middleware -v                     # 鉴权、bodylimit、request-id
+go test ./migrations -v                     # 迁移 up/down/up
+
+# 测试库上手动验证回退与再升级
+go run ./cmd/migrate -url "$TEST_DATABASE_URL" down 1
+go run ./cmd/migrate -url "$TEST_DATABASE_URL" up
 ```
 
 ### 2.5 并行隔离说明
@@ -203,13 +219,14 @@ go test ./middleware -v                     # 鉴权、bodylimit
 
 | 包 | schema | 表 |
 |---|---|---|
-| `service` | `public`（默认） | `users` |
-| `handlers` | `handlers_test` | `users` |
+| `service` | `public`（默认） | `users`、`posts`、`comments` |
+| `handlers` | `handlers_test` | `users`、`posts`、`comments` |
+| `migrations` | 临时 `migrations_test` | `users`、`posts`、`comments`、`schema_migrations` |
 
-每个用例开始前 `TRUNCATE`，结束再清一次，所以同包内、跨包都不会互相污染。
+每个用例开始前 `TRUNCATE comments, posts, users RESTART IDENTITY CASCADE`，结束再清一次，所以同包内、跨包都不会互相污染。迭代 1 起建表改由 `migrations.Up` 完成，不再使用 AutoMigrate（`middleware` 测试只用到 `users`，仍可单独 AutoMigrate）。
 
 > ⚠️ 测试会清表。**绝对不要**把 `TEST_DATABASE_URL` 指向开发库 `blog`。
-> 测试残留数据可手动清：`docker exec blog-db psql -U blog -d blog_test -c 'TRUNCATE users RESTART IDENTITY CASCADE;'`
+> 测试残留数据可手动清：`docker exec blog-db psql -U blog -d blog_test -c 'TRUNCATE comments, posts, users RESTART IDENTITY CASCADE;'`
 
 ### 2.6 手动查测试数据
 
@@ -237,9 +254,9 @@ go tool cover -html=coverage.out    # 浏览器查看红绿标记
 
 ### 3.1 现状：本机模拟生产（可运行）
 
-**部署前备份（每次改 `users` 表之前）**
+**部署前备份（每次迁移前）**
 
-新版本启动时会跑 `AutoMigrate` 补列（本次是 `users.token_version`），顺序必须是**先备份、再启动**：
+迭代 1 起应用启动不再执行 `AutoMigrate`；结构变更必须先跑迁移。顺序固定为**先备份 → 再迁移 → 再启动**：
 
 ```bash
 # 放仓库外，避免误提交；有单独备份盘时改成挂载路径
@@ -284,6 +301,15 @@ pg_restore -d "$DATABASE_URL" --clean --if-exists --no-owner --no-privileges "$B
 go build -o blog .
 ```
 
+**迁移**（独立步骤，不要塞进应用启动）
+
+```bash
+go run ./cmd/migrate -url "$DATABASE_URL" up
+go run ./cmd/migrate -url "$DATABASE_URL" version   # 期望版本 2，dirty=false
+```
+
+迁移失败进入 dirty 状态时，先定位失败语句，修复后用 `force <version>` 恢复；生产优先向前修复，不依赖 down。
+
 **启动**（两个值必须注入，`config.prod.yaml` 里是空的）
 
 ```bash
@@ -297,7 +323,7 @@ JWT_SECRET="$(openssl rand -base64 32)" \
 |---|---|---|
 | `CONFIG_ENV=prod` | 是（否则读 dev 配置） | 用开发默认值连本地 5433 |
 | `DATABASE_URL` | 是 | 连库失败，启动退出：`连接数据库失败: ...` |
-| `JWT_SECRET` | 是，且 ≥32 字节 | 启动退出：`jwt_secret 不能为空` / `jwt_secret 至少 32 字节`；prod 下使用开发默认值也会退出 |
+| `JWT_SECRET` | 是（目标 ≥32 字节；当前代码仅校验非空） | 为空时启动退出：`jwt_secret 不能为空` |
 | `PORT` | 否 | 默认 8080，可用 `PORT=9000 ./blog` 覆盖 |
 
 > 二进制也要在**有 `config/` 目录的位置**运行（项目根目录，或把 `config/` 一起拷到二进制旁边），否则 `load config` 直接失败。
@@ -306,11 +332,10 @@ JWT_SECRET="$(openssl rand -base64 32)" \
 
 | 缺口 | 影响 |
 |---|---|
-| 启动时跑 `AutoMigrate` | 需要 DDL 权限；多副本同时启动有竞争；无法回滚 |
-| 没有 `/healthz`、`/readyz` | 负载均衡/编排无法判断实例是否可用 |
-| 没有优雅关闭 | 发版时在途请求被直接切断 |
+| 没有 `/readyz` | `/healthz` 暂时兼做就绪检查；liveness/readiness 拆分留到迭代 6 |
+| 没有 Dockerfile / compose app 服务 | 只能本机二进制模拟生产 |
 | 明文 HTTP | 必须由 Nginx 等反向代理终止 TLS |
-| 日志只有 stdout | 需要平台采集，没有文件轮转与结构化字段 |
+| 日志只有 stdout | 需要平台采集；Request-ID 已带 `rid`，结构化日志迭代 2 |
 | `JWT_SECRET` 无轮换机制 | 更换密钥会使全部 token 失效，用户需重新登录 |
 | 时区 | 容器默认 UTC，接口 `created_at` 是 `...Z`；本机开发可能是 `+08:00`，对比时注意 |
 
@@ -322,17 +347,17 @@ JWT_SECRET="$(openssl rand -base64 32)" \
 - [ ] 前面有反向代理做 TLS
 - [ ] 已按 3.1 备份整库（至少 `users`），备份文件可被 `pg_restore -l` 读取
 
-### 3.2 目标态（迭代 1 落地，**尚未实现**）
+### 3.2 目标态（迭代 1 起逐步落地）
 
 | 项 | 目标 | 状态 |
 |---|---|---|
-| 镜像 | 多阶段 Dockerfile，builder 编译 → 运行镜像非 root | 未落地 |
-| 容器编排 | compose 增加 `app` 服务，`depends_on: db healthy`，`docker compose logs -f app` | 未落地 |
-| 迁移 | golang-migrate 独立 job：备份 → migrate up → 启 app；不再用 AutoMigrate | 未落地 |
-| 探针 | `/healthz`（迭代 1）；`/readyz` 含 DB ping（迭代 6，与指标一起） | 未落地 |
-| 关闭 | `signal.NotifyContext` + `http.Server.Shutdown`，在途请求上限 10s | 未落地 |
-| 可观测 | Request-ID、结构化日志（迭代 1），指标（迭代 6） | 未落地 |
-| 密钥 | 来自平台 Secret，不进镜像、不进仓库 | 未落地 |
+| 镜像 | 多阶段 Dockerfile，builder 编译 → 运行镜像非 root | 后续迭代 |
+| 容器编排 | compose 增加 `app` 服务，`depends_on: db healthy`，`docker compose logs -f app` | 后续迭代 |
+| 迁移 | golang-migrate 独立步骤：备份 → migrate up → 启 app；不再用 AutoMigrate | 迭代 1 已实现（`make migrate-*` / `cmd/migrate`） |
+| 探针 | `/healthz` 含 DB ping（迭代 1）；`/readyz` 拆分（迭代 6，与指标一起） | healthz 迭代 1 已实现 |
+| 关闭 | `signal.NotifyContext` + `http.Server.Shutdown`，在途请求上限 10s | 迭代 1 已实现 |
+| 可观测 | Request-ID（迭代 1）、结构化日志（迭代 2）、指标（迭代 6） | Request-ID 迭代 1 已实现 |
+| 密钥 | 来自平台 Secret，不进镜像、不进仓库 | 后续迭代 |
 
 这部分设计与理由见 [architecture.md](architecture.md) 第 3 节，落地后本文再补操作命令。
 
@@ -347,11 +372,11 @@ JWT_SECRET="$(openssl rand -base64 32)" \
 | 配置来源 | `config.dev.yaml` | `TEST_DATABASE_URL` | `config.prod.yaml` + 环境变量 |
 | 密钥 | yaml 里的开发值 | 测试代码里的 `test-secret` | `JWT_SECRET`（Secret） |
 | 日志 | Gin + GORM Info，stdout | 测试输出，`-v` 才详细 | stdout 采集（目标态结构化） |
-| 迁移 | `AutoMigrate` 随启动 | 测试内 `AutoMigrate` | 目标态：迁移 job |
-| 探针 | 无 | 无 | 目标态：healthz/readyz |
+| 迁移 | `make migrate-up`（独立步骤） | 测试 helper 内 `migrations.Up` | 独立迁移步骤：备份 → migrate up → 启 app |
+| 探针 | `/healthz` | 测试内直接调用 handler | `/healthz`（`/readyz` 迭代 6） |
 | TLS | 无 | 无 | 反向代理终止 |
 
-> [architecture.md](architecture.md) 里的“容器联调”形态（compose 起 app）目前也未实现，等迭代 1 的 Dockerfile。
+> [architecture.md](architecture.md) 里的“容器联调”形态（compose 起 app）尚未实现，Dockerfile 在后续迭代补。
 
 ### 4.2 常见问题
 
@@ -360,11 +385,11 @@ JWT_SECRET="$(openssl rand -base64 32)" \
 | `Cannot connect to the Docker daemon` | colima 没启动 | `colima start` |
 | `port is already allocated` / 5433 冲突 | 端口被占 | `lsof -iTCP:5433 -sTCP:LISTEN` 查占用 |
 | `bind: address already in use`（8080） | 旧的 `go run`/`air` 还在 | 杀掉旧进程再启动 |
-| `load config: jwt_secret 不能为空` / `至少 32 字节` | `CONFIG_ENV=prod` 但没给 `JWT_SECRET`，或密钥太短 | 注入 ≥32 字节随机值：`export JWT_SECRET="$(openssl rand -base64 32)"` |
-| `jwt_secret 不能使用开发默认值` | prod 下仍用 `config.dev.yaml` 的默认密钥 | 注入独立的生产密钥 |
+| `load config: jwt_secret 不能为空` | `CONFIG_ENV=prod` 但没给 `JWT_SECRET` | 注入随机值：`export JWT_SECRET="$(openssl rand -base64 32)"` |
+| 生产密钥太短 | 当前代码只校验非空，不会报错（既有文档偏差） | 启动前自行确认 ≥32 字节；代码校验留待后续迭代 |
 | `连接数据库失败` | `DATABASE_URL` 空或地址/密码错 | 检查连接串；本地确认 db 是 healthy |
 | `open config/config.*.yaml: no such file` | 不在项目根目录运行 | `cd` 回项目根目录，或把 `config/` 放二进制旁 |
-| 接口返回 404（`/healthz`） | 尚未实现 | 迭代 1 提供，不是故障 |
+| 接口返回 404（`/healthz`） | 运行的是迭代 1 之前的旧二进制，或路由未注册 | 重新构建并启动；迭代 1 起应返回 200 |
 | 测试全是 SKIP | 没设 `TEST_DATABASE_URL` | 按 2.2 的命令带上前缀 |
 | 测试报 409 用户名已存在 | 上次数据没清 / 没设测试库指向 | 确认 DSN 是 `blog_test`，或手动 TRUNCATE |
 | 改了代码行为没变 | 没重启，或 `go run` 不会热重载 | 用 `air`，或手动重启 |

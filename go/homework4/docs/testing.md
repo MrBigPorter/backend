@@ -14,8 +14,9 @@
 ## 二、测试环境
 
 - 独立库 `blog_test`，通过 `TEST_DATABASE_URL` 指定
-- `go test ./...` 会并行跑各包，因此每个测试包用独立 schema：service 用 `public`，handler 用 `handlers_test`，互不干扰
-- 每个测试前 TRUNCATE 相关表，`t.Cleanup` 清理
+- `go test ./...` 会并行跑各包，因此每个测试包用独立 schema：service 用 `public`，handler 用 `handlers_test`，互不干扰；迁移测试临时建 `migrations_test`
+- 迭代 1 起测试建库改用 `migrations.Up`（真实 SQL），不再用 AutoMigrate；handler/service helper 在各自 schema 内执行迁移，`middleware` 只用到 `users` 表可继续 AutoMigrate
+- 每个测试前 `TRUNCATE comments, posts, users RESTART IDENTITY CASCADE`，`t.Cleanup` 清理；迁移测试清理时 `DROP SCHEMA`
 - 默认命令：`go test ./... -race`；带测试库的完整命令、跳过与排错见 [runbook.md](runbook.md) 测试节
 - 每轮实际执行结果（用例、请求、响应、结论）记录在 `docs/test-report.md`
 - service 覆盖率目标 ≥ 70%
@@ -26,7 +27,7 @@
 ### 迭代 0 — MVP
 
 - auth 注册：注册成功；重复用户名/邮箱 409（统一文案）；大小写变体 409；trim 后入库；用户名非法字符 400；密码 <6 或 >72 字节 400；邮箱格式错误 400；非法 JSON 400；密码入库是 bcrypt；查询错误不当成可注册；未知唯一冲突 500；响应不含 password
-- auth 登录：username/email 登录 200；大小写与首尾空格归一化；响应含 token + user、无 password、带 `Cache-Control: no-store`；错密码、用户名不存在、邮箱不存在三种情况 401 且 body 逐字节相同；缺字段/非法 JSON/password >72 字节 400；72 字节密码可登录；数据库断开 500
+- auth 登录：username/email 登录 200；大小写与首尾空格归一化；响应含 token + user、无 password、带 `Cache-Control: no-store`；错密码、用户名不存在、邮箱不存在三种情况 401 且 body 逐字节相同（带 Request-ID 后，测试需让两次请求使用同一个 `X-Request-ID`）；缺字段/非法 JSON/password >72 字节 400；72 字节密码可登录；数据库断开 500
 - 单端登录：连续两次登录版本 1→2，旧 token 401、新 token 放行；失败登录不改变版本；并发登录只有较高版本有效
 - token：签发/解析往返；过期、错密钥、篡改、`alg=none`、缺 exp、错 issuer、`user_id=0` 全部拒绝
 - middleware：合法 token 放行并注入 user_id/username；缺头、格式错、过期、错密钥、版本旧、用户已删 → 401；数据库断开 → 503；压测对比“挂 / 不挂”中间件的单请求耗时与并发吞吐，P99 附加开销目标 ≤ 1ms
@@ -38,10 +39,16 @@
 
 ### 迭代 1 — 评论 + 生产基线
 
-- 评论：创建成功；文章不存在 404；未登录 401；空内容 400；列表按时间排序
-- 迁移：空库 up 后表/外键/索引齐全；down 1 可回退；再 up 一致
-- request-id：响应头存在，且与日志字段一致
-- 探针：DB 正常时 healthz/readyz 200；停 DB 后 readyz 503
+- 评论 service 创建：成功写 `approved` 并返回作者名；内容 trim 后存储；1000 字符成功、1001 字符 400；空白/缺失 400 且不写库；文章不存在 404；内容非法且文章不存在时 400 优先；检查后文章被删的 `23503` 映射 404；数据库断开返回错误
+- 评论 service 列表：空结果为非 nil 空切片；只返回 `approved` 且未软删除；按 `created_at ASC, id ASC`；软删除后 API 不可见但原始行仍存在；文章不存在 404
+- 评论 service 删除：作者软删除成功；非作者 403；不存在/重复删除 404；`RowsAffected=0` 竞态按 404；数据库断开返回错误
+- 评论级联：删除带评论的文章成功，评论随之删除
+- 评论 handler：发表 201 与六字段（无 `status`/`deleted_at`）、伪造 `user_id`/`status` 被忽略；400/401/403/404/500 全矩阵；公开列表无 token 200、带坏 token 仍 200；旧 token 401；删除 200/403/404
+- 迁移：空库 up 后三张表、外键、索引、CHECK 齐全；已有库接管不丢数据；down 1 可回退；再 up 一致；未迁移时应用启动快速失败
+- request-id：合法入站值原样回显（响应头、响应体、日志一致）；未带时生成且两次不同；非法/超长值被替换
+- 探针：DB 正常时 healthz 200；关闭 DB 后 healthz 503/50301；免鉴权，带坏 token 仍按探针处理
+- 优雅关闭：SIGTERM 后停止接收新请求、在途请求完成、进程 10s 内退出；`ErrServerClosed` 不记为错误
+- 冒烟：评论流程（发表、公开列表顺序、401、400、404、非作者 403、作者软删除、重复删除 404、删带评论文章 200）、healthz、Request-ID 回显
 - 回归：迭代 0 全部用例
 
 ### 迭代 2 — 文章生命周期
@@ -85,6 +92,22 @@
 - 覆盖率：service ≥ 70%
 - 发布演练：迁移后跑旧版本接口用例，验证向后兼容
 
+### 迭代 7 — 并发与高负载
+
+并发测试的硬要求：全部跑在 `-race` 下；用 channel/`WaitGroup`/屏障同步，不用 `sleep` 猜时序，失败可复现；goroutine 泄漏用 goleak 在 `TestMain` 或单个测试后检查；压测与 pprof 报告不入 CI，作为迭代验收材料单独存放。
+
+| 场景 | 用例 | 断言 |
+|---|---|---|
+| 0 基线 | `BenchmarkGetPost`、`BenchmarkCreateComment`、pprof 采样脚本 | 记录 p50/p99、QPS、连接池占用；goleak 无残留 |
+| 1 阅读计数 | 1 万 goroutine 并发 `Inc`；flush 前后读 DB；关闭时 flush | 计数精确；落库次数远小于请求数；停机不丢 |
+| 2 详情聚合 | 4 个可控延迟依赖（如 `time.After` 100ms）；一个依赖阻塞；ctx 取消 | 总耗时接近单依赖耗时；阻塞时按超时返回；取消传导、无 race |
+| 3 缓存击穿 | 1000 goroutine 同时读过期 key（用屏障同时放行）；更新后读；Redis 断开 | 回源次数为 1；更新后读到新值；Redis 故障降级 DB 仍 200 |
+| 4 限流 | 突发 N 次 + 第 N+1 次；多 key 并发打点；清理 ticker 后 map 大小 | N 次放行、第 N+1 次 429 + Retry-After；无 race；空闲 limiter 被回收 |
+| 5 事件队列 | 入队 N 条并 drain；队列满；重复幂等键；关闭 10s 内排空 | 成功入队不丢；满时策略明确且可观测；重复只处理一次；drain 完成 |
+| 6 点赞分片（可选） | 同一用户并发重复点赞；并发点赞后 flush | 唯一约束幂等；计数不丢；分片 flush 正确 |
+
+顺序建议：先补 0 的基线，再做 1/3/4 的加固测试，然后 2、5；每个场景先写失败用例（竞态或泄漏）再改实现。
+
 ## 四、命名规范
 
 `TestRegisterDuplicateUsername`、`TestUpdatePostNonAuthor403`：行为 + 场景 + 期望，Go 习惯不加下划线，和现有测试保持一致。
@@ -122,7 +145,7 @@ for _, tc := range cases {
 
 1. `t.Helper()`：失败行号指向调用处，而不是 helper 内部
 2. 读 `TEST_DATABASE_URL`，为空就 `t.Skip`，保证没配环境也能 `go test`
-3. 建连接、`AutoMigrate`、`TRUNCATE`，让用例从空表开始
+3. 建连接、执行 `migrations.Up`、`TRUNCATE`，让用例从空表开始（迁移失败用 `t.Fatalf`）
 4. `t.Cleanup` 收尾，用例中途失败也能清
 
 参考 `newTestAuthService`（[service/auth_test.go:20](../service/auth_test.go#L20)）和 `newTestEngine`（[handlers/auth_test.go:39](../handlers/auth_test.go#L39)）。
