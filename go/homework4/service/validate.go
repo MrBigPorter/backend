@@ -5,6 +5,7 @@ import (
 	"net/mail"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 var usernamePattern = regexp.MustCompile(`^[a-z0-9_]{3,50}$`)
@@ -68,5 +69,21 @@ func validateLoginInput(account, password string) error {
 		return fmt.Errorf("%w: 账户或密码不正确", ErrInvalidInput)
 	}
 
+	return nil
+}
+
+func validatePostTitle(title string) (string, error) {
+	title = strings.TrimSpace(title)
+	n := utf8.RuneCountInString(title)
+	if n < 1 || n > 200 {
+		return "", fmt.Errorf("%w: 请输入1到200字符的标题", ErrInvalidInput)
+	}
+	return title, nil
+}
+
+func validatePostContent(content string) error {
+	if strings.TrimSpace(content) == "" {
+		return fmt.Errorf("%w: 内容不能为空", ErrInvalidInput)
+	}
 	return nil
 }

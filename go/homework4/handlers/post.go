@@ -1,0 +1,182 @@
+package handlers
+
+import (
+	"blog/pkg/response"
+	"blog/service"
+	"errors"
+	"log"
+	"strconv"
+
+	"github.com/gin-gonic/gin"
+)
+
+// 定义结构体,有service依赖
+type PostHandler struct {
+	//字段类型，指向service的指针
+	post *service.PostService
+}
+
+// 创建构造函数，接收service
+func NewPostHandler(post *service.PostService) *PostHandler {
+	return &PostHandler{post: post}
+}
+
+// 设置路由
+func (h *PostHandler) PostRoutes(public, protected *gin.RouterGroup) {
+	protected.POST("/posts", h.Create)
+	protected.PUT("/posts/:id", h.Update)
+	protected.DELETE("/posts/:id", h.Delete)
+	public.GET("/posts/:id", h.Get)
+	public.GET("/posts", h.List)
+}
+
+// 创建文章，*gin.Context：一次请求的上下文对象
+func (h *PostHandler) Create(c *gin.Context) {
+	//检验参数 req
+	var req createPostRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "参数不合法")
+		return
+	}
+	//调用service
+	userID := c.GetUint("user_id")
+	if userID == 0 {
+		response.Unauthorized(c, "登录已失效，请重新登录")
+		return
+	}
+	//创建文章
+	post, err := h.post.Create(userID, req.Title, req.Content)
+	//判断错误类型
+	if err != nil {
+		if errors.Is(err, service.ErrInvalidInput) {
+			response.BadRequest(c, err.Error())
+			return
+		}
+		log.Printf("create post: %v", err)
+		//内部报错
+		response.Internal(c, "系统出错，请稍后再试")
+		return
+
+	}
+	//返回信息
+	response.Created(c, toPostResponse(post))
+}
+
+// 获取文章详情
+func (h *PostHandler) Get(c *gin.Context) {
+	//检查参数合法性,strconv.Atoi自动转换10进制
+	id, err := strconv.Atoi(c.Param("id"))
+
+	if err != nil || id <= 0 {
+		response.BadRequest(c, "参数不合法")
+		return
+	}
+
+	//检查文章ID -> 不存在 -> 404，内部报错
+	post, err := h.post.Get(uint(id))
+	if err != nil {
+		//文章不存在
+		if errors.Is(err, service.ErrPostNotFound) {
+			response.NotFound(c, "资源不存在")
+			return
+		}
+		log.Printf("get post: %v", err)
+		response.Internal(c, "系统出错，请稍后再试")
+		return
+	}
+	//返回信息
+	response.Ok(c, toPostResponse(post))
+}
+
+// 获取列表
+func (h *PostHandler) List(c *gin.Context) {
+	//1.调用service
+	posts, err := h.post.List()
+	//2.只有数据库报错
+	if err != nil {
+		log.Printf("get post list: %v", err)
+		response.Internal(c, "系统出错，请稍后再试")
+		return
+	}
+	// 3. 转换 + 返回
+	response.Ok(c, toPostResponses(posts))
+}
+
+// 更新文章
+func (h *PostHandler) Update(c *gin.Context) {
+	//1.从body拿到参数，检验->参数不合法
+	var req updatePostRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "参数不合法")
+		return
+	}
+	//判断文章ID
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		response.BadRequest(c, "参数不合法")
+		return
+	}
+	//2.获取用户ID
+	userID := c.GetUint("user_id")
+	if userID == 0 {
+		response.Unauthorized(c, "登录已失效，请重新登录")
+		return
+	}
+	//2.调用service，判断报错类型
+	post, err := h.post.Update(userID, uint(id), req.Title, req.Content)
+	if err != nil {
+		//参数不合法
+		if errors.Is(err, service.ErrInvalidInput) {
+			response.BadRequest(c, err.Error())
+			return
+		}
+		//文章不存在
+		if errors.Is(err, service.ErrPostNotFound) {
+			response.NotFound(c, "资源不存在")
+			return
+		}
+		//无权操作
+		if errors.Is(err, service.ErrForbidden) {
+			response.Forbidden(c, "无权限")
+			return
+		}
+		log.Printf("update post: %v", err)
+		response.Internal(c, "系统出错，请稍后再试")
+		return
+	}
+	//3.返回文章信息
+	response.Ok(c, toPostResponse(post))
+}
+
+// delete 文章
+func (h *PostHandler) Delete(c *gin.Context) {
+	// c.Param("id") 拿到ID
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		response.BadRequest(c, "参数不合法")
+		return
+	}
+	//获取userID：登陆失败失效
+	userID := c.GetUint("user_id")
+	if userID == 0 {
+		response.Unauthorized(c, "登录已失效，请重新登录")
+		return
+	}
+	//调用service：文章不存在，无权操作，系统报错
+	err = h.post.Delete(userID, uint(id))
+	if err != nil {
+		if errors.Is(err, service.ErrPostNotFound) {
+			response.NotFound(c, "资源不存在")
+			return
+		}
+		if errors.Is(err, service.ErrForbidden) {
+			response.Forbidden(c, "无权限")
+			return
+		}
+		log.Printf("delete post: %v", err)
+		response.Internal(c, "系统出错，请稍后再试")
+		return
+	}
+	//返回 nil
+	response.Ok(c, nil)
+}

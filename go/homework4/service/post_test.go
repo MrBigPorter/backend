@@ -1,0 +1,533 @@
+package service
+
+import (
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"blog/db"
+	"blog/models"
+
+	"gorm.io/gorm"
+)
+
+// newTestPostService 连接 blog_test、迁移、清空数据，返回可用的 PostService。
+// 没有设置 TEST_DATABASE_URL 时跳过测试。
+func newTestPostService(t *testing.T) *PostService {
+	t.Helper()
+
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("未设置 TEST_DATABASE_URL，跳过数据库测试")
+	}
+
+	conn, err := db.New(dsn)
+	if err != nil {
+		t.Fatalf("连接测试库失败: %v", err)
+	}
+	if err := conn.AutoMigrate(&models.User{}, &models.Post{}); err != nil {
+		t.Fatalf("迁移失败: %v", err)
+	}
+	if err := conn.Exec("TRUNCATE TABLE posts, users RESTART IDENTITY CASCADE").Error; err != nil {
+		t.Fatalf("清理测试数据失败: %v", err)
+	}
+	t.Cleanup(func() {
+		conn.Exec("TRUNCATE TABLE posts, users RESTART IDENTITY CASCADE")
+	})
+
+	return NewPostService(conn)
+}
+
+// mustCreateUser 直接写库创建用户，省去走注册流程。
+func mustCreateUser(t *testing.T, svc *PostService, username string) *models.User {
+	t.Helper()
+
+	user := models.User{
+		Username: username,
+		Email:    username + "@example.com",
+		Password: "test-hash",
+	}
+	if err := svc.db.Create(&user).Error; err != nil {
+		t.Fatalf("创建测试用户失败: %v", err)
+	}
+	return &user
+}
+
+func strPtr(s string) *string {
+	return &s
+}
+
+// mustCreatePost 走 Create 创建文章，失败直接终止测试。
+func mustCreatePost(t *testing.T, svc *PostService, userID uint, title, content string) *models.Post {
+	t.Helper()
+
+	post, err := svc.Create(userID, title, content)
+	if err != nil {
+		t.Fatalf("创建测试文章失败: %v", err)
+	}
+	return post
+}
+
+func TestCreatePost(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "porter")
+
+	// 标题带首尾空格、内容带空格和换行，验证 trim 只作用于标题。
+	post, err := svc.Create(user.ID, "  第一篇  ", "  第一行\n第二行  ")
+	if err != nil {
+		t.Fatalf("创建失败: %v", err)
+	}
+
+	if post.ID == 0 {
+		t.Fatal("文章 ID 没有被数据库回填")
+	}
+	if post.Title != "第一篇" {
+		t.Fatalf("title = %q, 期望 %q", post.Title, "第一篇")
+	}
+	if post.Content != "  第一行\n第二行  " {
+		t.Fatalf("content 被改写: %q", post.Content)
+	}
+	if post.UserID != user.ID {
+		t.Fatalf("user_id = %d, 期望 %d", post.UserID, user.ID)
+	}
+	if post.User.Username != user.Username {
+		t.Fatalf("username = %q, 期望 %q", post.User.Username, user.Username)
+	}
+
+	// 边界：200 个字符的标题可以创建。
+	title200 := strings.Repeat("世", 200)
+	post2, err := svc.Create(user.ID, title200, "内容")
+	if err != nil {
+		t.Fatalf("200 字符标题创建失败: %v", err)
+	}
+	if post2.Title != title200 {
+		t.Fatalf("200 字符标题被改写, 长度 = %d", len([]rune(post2.Title)))
+	}
+}
+
+func TestCreatePostInvalid(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "porter")
+
+	tests := []struct {
+		name    string
+		title   string
+		content string
+	}{
+		{"标题为空", "", "内容"},
+		{"标题为空白", "  \n\t", "内容"},
+		{"标题超过200字符", strings.Repeat("世", 201), "内容"},
+		{"内容为空", "标题", ""},
+		{"内容为空白", "标题", "  \n\t"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			post, err := svc.Create(user.ID, tt.title, tt.content)
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("err = %v, 期望 ErrInvalidInput", err)
+			}
+			if post != nil {
+				t.Fatalf("失败时不应返回文章: %+v", post)
+			}
+
+			var count int64
+			if err := svc.db.Model(&models.Post{}).Count(&count).Error; err != nil {
+				t.Fatalf("统计文章数失败: %v", err)
+			}
+			if count != 0 {
+				t.Fatalf("校验失败却写入了 %d 条文章", count)
+			}
+		})
+	}
+}
+
+func TestListPosts(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "porter")
+
+	// 空表必须返回非 nil 空切片，序列化才是 []。
+	posts, err := svc.List()
+	if err != nil {
+		t.Fatalf("查询空列表失败: %v", err)
+	}
+	if posts == nil {
+		t.Fatal("空列表返回了 nil，期望非 nil 空切片")
+	}
+	if len(posts) != 0 {
+		t.Fatalf("空表返回 %d 条文章", len(posts))
+	}
+
+	p1 := mustCreatePost(t, svc, user.ID, "第一篇", "内容1")
+	p2 := mustCreatePost(t, svc, user.ID, "第二篇", "内容2")
+	p3 := mustCreatePost(t, svc, user.ID, "第三篇", "内容3")
+
+	posts, err = svc.List()
+	if err != nil {
+		t.Fatalf("查询列表失败: %v", err)
+	}
+	if len(posts) != 3 {
+		t.Fatalf("返回 %d 条文章, 期望 3", len(posts))
+	}
+
+	wantIDs := []uint{p3.ID, p2.ID, p1.ID}
+	for i, want := range wantIDs {
+		if posts[i].ID != want {
+			t.Fatalf("第 %d 条 id = %d, 期望 %d（应按创建时间/ID 倒序）", i, posts[i].ID, want)
+		}
+		if posts[i].User.Username != user.Username {
+			t.Fatalf("第 %d 条 username = %q, 期望 %q", i, posts[i].User.Username, user.Username)
+		}
+	}
+}
+
+func TestGetPost(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "porter")
+	created := mustCreatePost(t, svc, user.ID, "第一篇", "hello")
+
+	post, err := svc.Get(created.ID)
+	if err != nil {
+		t.Fatalf("查询失败: %v", err)
+	}
+	if post.ID != created.ID || post.Title != "第一篇" || post.Content != "hello" {
+		t.Fatalf("查询结果不对: %+v", post)
+	}
+	if post.User.Username != user.Username {
+		t.Fatalf("username = %q, 期望 %q", post.User.Username, user.Username)
+	}
+
+	// 不存在映射成业务错误，不是 404 之外的数据库错误。
+	_, err = svc.Get(99999)
+	if !errors.Is(err, ErrPostNotFound) {
+		t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+	}
+}
+
+func TestUpdatePostPartial(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "porter")
+
+	tests := []struct {
+		name        string
+		title       *string
+		content     *string
+		wantTitle   string
+		wantContent string
+	}{
+		{"只改标题", strPtr("新标题"), nil, "新标题", "旧内容"},
+		{"只改内容", nil, strPtr("新内容"), "旧标题", "新内容"},
+		{"两个都改", strPtr("新标题"), strPtr("新内容"), "新标题", "新内容"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			post := mustCreatePost(t, svc, user.ID, "旧标题", "旧内容")
+
+			updated, err := svc.Update(user.ID, post.ID, tt.title, tt.content)
+			if err != nil {
+				t.Fatalf("更新失败: %v", err)
+			}
+			if updated.Title != tt.wantTitle || updated.Content != tt.wantContent {
+				t.Fatalf("返回 title=%q content=%q, 期望 %q/%q",
+					updated.Title, updated.Content, tt.wantTitle, tt.wantContent)
+			}
+			if updated.User.Username != user.Username {
+				t.Fatalf("username = %q, 期望 %q", updated.User.Username, user.Username)
+			}
+
+			// 再查一次，确认真的落库。
+			var stored models.Post
+			if err := svc.db.First(&stored, post.ID).Error; err != nil {
+				t.Fatalf("回查失败: %v", err)
+			}
+			if stored.Title != tt.wantTitle || stored.Content != tt.wantContent {
+				t.Fatalf("库中 title=%q content=%q, 期望 %q/%q",
+					stored.Title, stored.Content, tt.wantTitle, tt.wantContent)
+			}
+		})
+	}
+}
+
+func TestUpdatePostInvalid(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "porter")
+
+	tests := []struct {
+		name    string
+		title   *string
+		content *string
+	}{
+		{"两个字段都没传", nil, nil},
+		{"标题为空", strPtr(""), nil},
+		{"标题为空白", strPtr("  \n"), nil},
+		{"内容为空", nil, strPtr("")},
+		{"内容为空白", nil, strPtr(" \t\n")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			post := mustCreatePost(t, svc, user.ID, "原标题", "原内容")
+
+			_, err := svc.Update(user.ID, post.ID, tt.title, tt.content)
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("err = %v, 期望 ErrInvalidInput", err)
+			}
+
+			var stored models.Post
+			if err := svc.db.First(&stored, post.ID).Error; err != nil {
+				t.Fatalf("回查失败: %v", err)
+			}
+			if stored.Title != "原标题" || stored.Content != "原内容" {
+				t.Fatalf("校验失败却修改了数据: title=%q content=%q", stored.Title, stored.Content)
+			}
+		})
+	}
+}
+
+func TestUpdatePostForbidden(t *testing.T) {
+	svc := newTestPostService(t)
+	owner := mustCreateUser(t, svc, "owner")
+	other := mustCreateUser(t, svc, "other")
+	post := mustCreatePost(t, svc, owner.ID, "原标题", "原内容")
+
+	_, err := svc.Update(other.ID, post.ID, strPtr("篡改"), nil)
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("err = %v, 期望 ErrForbidden", err)
+	}
+
+	var stored models.Post
+	if err := svc.db.First(&stored, post.ID).Error; err != nil {
+		t.Fatalf("回查失败: %v", err)
+	}
+	if stored.Title != "原标题" {
+		t.Fatalf("非作者更新后标题变成 %q", stored.Title)
+	}
+}
+
+func TestUpdatePostNotFound(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "porter")
+
+	// 文章不存在时优先 404，即使请求者也不是作者。
+	_, err := svc.Update(user.ID, 99999, strPtr("新标题"), nil)
+	if !errors.Is(err, ErrPostNotFound) {
+		t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+	}
+}
+
+func TestDeletePost(t *testing.T) {
+	svc := newTestPostService(t)
+	owner := mustCreateUser(t, svc, "owner")
+	other := mustCreateUser(t, svc, "other")
+
+	t.Run("作者删除", func(t *testing.T) {
+		post := mustCreatePost(t, svc, owner.ID, "待删除", "内容")
+
+		if err := svc.Delete(owner.ID, post.ID); err != nil {
+			t.Fatalf("删除失败: %v", err)
+		}
+		if _, err := svc.Get(post.ID); !errors.Is(err, ErrPostNotFound) {
+			t.Fatalf("删除后 Get err = %v, 期望 ErrPostNotFound", err)
+		}
+	})
+
+	t.Run("非作者删除", func(t *testing.T) {
+		post := mustCreatePost(t, svc, owner.ID, "别人的文章", "内容")
+
+		err := svc.Delete(other.ID, post.ID)
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("err = %v, 期望 ErrForbidden", err)
+		}
+		if _, err := svc.Get(post.ID); err != nil {
+			t.Fatalf("非作者删除后文章不应消失: %v", err)
+		}
+	})
+
+	t.Run("删除不存在的文章", func(t *testing.T) {
+		err := svc.Delete(owner.ID, 99999)
+		if !errors.Is(err, ErrPostNotFound) {
+			t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+		}
+	})
+
+	t.Run("重复删除", func(t *testing.T) {
+		post := mustCreatePost(t, svc, owner.ID, "重复删除", "内容")
+
+		if err := svc.Delete(owner.ID, post.ID); err != nil {
+			t.Fatalf("第一次删除失败: %v", err)
+		}
+		err := svc.Delete(owner.ID, post.ID)
+		if !errors.Is(err, ErrPostNotFound) {
+			t.Fatalf("第二次删除 err = %v, 期望 ErrPostNotFound", err)
+		}
+	})
+}
+
+// 在查询和删除之间用另一条连接删掉文章，覆盖 RowsAffected == 0 的兜底分支。
+func TestDeletePostConcurrentDelete(t *testing.T) {
+	svc := newTestPostService(t)
+	owner := mustCreateUser(t, svc, "owner")
+	post := mustCreatePost(t, svc, owner.ID, "并发删除", "内容")
+
+	sqlDB, err := svc.db.DB()
+	if err != nil {
+		t.Fatalf("获取底层 sql.DB 失败: %v", err)
+	}
+
+	// Delete 里的 First 执行完后，立刻用独立连接删掉同一行，
+	// 模拟另一个请求在“查到”和“删除”之间完成删除。
+	if err := svc.db.Callback().Query().After("gorm:query").Register("test:delete_after_find", func(tx *gorm.DB) {
+		dest, ok := tx.Statement.Dest.(*models.Post)
+		if !ok || dest.ID != post.ID {
+			return
+		}
+		if _, err := sqlDB.Exec("DELETE FROM posts WHERE id = $1", post.ID); err != nil {
+			t.Errorf("模拟并发删除失败: %v", err)
+		}
+	}); err != nil {
+		t.Fatalf("注册查询回调失败: %v", err)
+	}
+
+	// 查到文章 → 作者校验通过 → 条件删除影响 0 行 → 兜底返回 404。
+	err = svc.Delete(owner.ID, post.ID)
+	if !errors.Is(err, ErrPostNotFound) {
+		t.Fatalf("err = %v, 期望 ErrPostNotFound（RowsAffected == 0）", err)
+	}
+}
+
+// 文章已写入，但创建后的回查失败时，应返回错误而不是成功的半成品。
+func TestCreatePostRequeryError(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "porter")
+
+	// 回查时 Dest 是已带 ID 的 *models.Post；首次 Create 不走查询回调。
+	forced := errors.New("forced requery error")
+	if err := svc.db.Callback().Query().Before("gorm:query").Register("test:fail_requery", func(tx *gorm.DB) {
+		dest, ok := tx.Statement.Dest.(*models.Post)
+		if !ok || dest.ID == 0 {
+			return
+		}
+		tx.AddError(forced)
+	}); err != nil {
+		t.Fatalf("注册查询回调失败: %v", err)
+	}
+
+	post, err := svc.Create(user.ID, "标题", "内容")
+	if err == nil {
+		t.Fatal("回查失败却返回成功")
+	}
+	if post != nil {
+		t.Fatalf("失败时不应返回文章: %+v", post)
+	}
+	if errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("回查错误被误判成参数错误: %v", err)
+	}
+
+	// 写入已经发生：这是“创建成功但响应失败”的已知行为。
+	var count int64
+	if err := svc.db.Model(&models.Post{}).Count(&count).Error; err != nil {
+		t.Fatalf("统计文章数失败: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("文章数 = %d, 期望 1（Insert 已执行）", count)
+	}
+}
+
+// 保存语句失败时返回原始错误，且数据保持原样。
+func TestUpdatePostSaveError(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "porter")
+	post := mustCreatePost(t, svc, user.ID, "原标题", "原内容")
+
+	// 查询和作者校验都通过后，让 UPDATE 语句本身报错。
+	forced := errors.New("forced save error")
+	if err := svc.db.Callback().Update().Before("gorm:update").Register("test:fail_save", func(tx *gorm.DB) {
+		tx.AddError(forced)
+	}); err != nil {
+		t.Fatalf("注册更新回调失败: %v", err)
+	}
+
+	updated, err := svc.Update(user.ID, post.ID, strPtr("新标题"), nil)
+	if err == nil {
+		t.Fatal("Save 失败却返回成功")
+	}
+	if updated != nil {
+		t.Fatalf("失败时不应返回文章: %+v", updated)
+	}
+	if errors.Is(err, ErrPostNotFound) || errors.Is(err, ErrForbidden) || errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("保存错误被误判成业务错误: %v", err)
+	}
+
+	var stored models.Post
+	if err := svc.db.First(&stored, post.ID).Error; err != nil {
+		t.Fatalf("回查失败: %v", err)
+	}
+	if stored.Title != "原标题" {
+		t.Fatalf("保存失败后标题变成 %q", stored.Title)
+	}
+}
+
+// 删除语句本身失败时返回原始错误，不能伪装成 404/403。
+func TestDeletePostDeleteError(t *testing.T) {
+	svc := newTestPostService(t)
+	owner := mustCreateUser(t, svc, "owner")
+	post := mustCreatePost(t, svc, owner.ID, "删除失败", "内容")
+
+	// 查询和作者校验都通过后，让 DELETE 语句本身报错。
+	forced := errors.New("forced delete error")
+	if err := svc.db.Callback().Delete().Before("gorm:delete").Register("test:fail_delete", func(tx *gorm.DB) {
+		tx.AddError(forced)
+	}); err != nil {
+		t.Fatalf("注册删除回调失败: %v", err)
+	}
+
+	err := svc.Delete(owner.ID, post.ID)
+	if err == nil {
+		t.Fatal("DELETE 失败却返回成功")
+	}
+	if errors.Is(err, ErrPostNotFound) || errors.Is(err, ErrForbidden) {
+		t.Fatalf("删除错误被误判成业务错误: %v", err)
+	}
+}
+
+// 数据库不可用时，五个方法都应返回错误，且不能被误判成 404/403/400。
+func TestPostDatabaseError(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "porter")
+	post := mustCreatePost(t, svc, user.ID, "标题", "内容")
+
+	sqlDB, err := svc.db.DB()
+	if err != nil {
+		t.Fatalf("获取底层 sql.DB 失败: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("关闭测试连接失败: %v", err)
+	}
+
+	assertDBError := func(name string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: 数据库不可用却返回成功", name)
+		}
+		if errors.Is(err, ErrPostNotFound) || errors.Is(err, ErrForbidden) || errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("%s: 数据库错误被误判成业务错误: %v", name, err)
+		}
+	}
+
+	_, err = svc.Create(user.ID, "标题", "内容")
+	assertDBError("Create", err)
+
+	_, err = svc.List()
+	assertDBError("List", err)
+
+	_, err = svc.Get(post.ID)
+	assertDBError("Get", err)
+
+	_, err = svc.Update(user.ID, post.ID, strPtr("新标题"), nil)
+	assertDBError("Update", err)
+
+	err = svc.Delete(user.ID, post.ID)
+	assertDBError("Delete", err)
+}

@@ -1,6 +1,6 @@
 # Blog 后端 — 设计文档
 
-Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 0 开发中**（模型层已完成）。
+Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 0 功能完成**（注册、登录、鉴权、文章 CRUD 均已实现并测试通过）。
 
 ## 文档
 
@@ -14,7 +14,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 | [docs/api.md](docs/api.md) | 接口清单、请求/响应、冒烟脚本 |
 | [docs/errors.md](docs/errors.md) | 全局错误码、401 两种语义、登录/鉴权错误矩阵 |
 | [docs/testing.md](docs/testing.md) | 测试分层与每轮测试用例 |
-| [docs/test-report.md](docs/test-report.md) | 迭代 0 注册、请求体上限与 JWT 测试报告（用例、实际响应、结果） |
+| [docs/test-report.md](docs/test-report.md) | 迭代 0 注册、请求体上限、JWT、登录与文章 CRUD 测试报告（用例、实际响应、结果） |
 | [docs/roadmap.md](docs/roadmap.md) | 迭代路线与交付节点 |
 
 ## 快速开始
@@ -38,7 +38,7 @@ openspec show user-auth                      # 查看注册规格
 openspec list                                # 进行中的变更
 ```
 
-当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 已完成并归档（2026-11-29）：第 2–6 阶段代码、第 7 阶段冒烟与验收全部通过，规格并入 `openspec/specs/user-auth/`；仅旧 token 401 的端到端用例待中间件挂上文章路由后补。
+当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 已完成并归档（2026-11-29）。`add-post-crud` 已完成并归档（2026-11-30）：规格并入 `openspec/specs/posts/`，5 个文章接口、作者校验与端到端冒烟全部通过。
 
 ## 实施状态
 
@@ -50,7 +50,7 @@ openspec list                                # 进行中的变更
 - 已完成（2026-11-29，登录第 7 阶段·冒烟）：`smoke/` 端到端测试（`//go:build smoke`），7 条用例覆盖注册、登录、枚举防护、缺字段与 1MB 上限；详见 test-report 第九节
 - 已完成（2026-11-29，登录第 7 阶段·验收）：全量 `go test -race ./...` 通过；枚举时间中位数 51.134 ms vs 51.235 ms；`token_version` 注册后 0 → 失败登录 0 → 两次成功登录 1、2
 - **登录（已归档，2026-11-29）**：OpenSpec 变更 `add-user-login` 已并入 `openspec/specs/user-auth/`（15 条需求）；登录、单端 token、鉴权中间件与错误矩阵完成，生产代码按 tasks 分阶段实现，测试由你编写、助手 review
-- 进行中：第 7 阶段收尾（7.5）与归档；文章 CRUD（见下方清单）
+- **文章 CRUD（已归档，2026-11-30）**：`service/post.go` 5 个方法 + 13 个 service 测试（`post.go` 覆盖率 100%）、`handlers/post*.go` 5 个 handler 与 DTO、`router` 公开/受保护分组、`main` 装配；handler 测试覆盖 201/200/400/401/403/404/500/503；冒烟第 8 条文章流程通过。详见 [docs/test-report.md](docs/test-report.md) 第十节
 - 运行说明见 [docs/runbook.md](docs/runbook.md)；测试结果见 [docs/test-report.md](docs/test-report.md)；每轮更新本文件
 
 ## 目录结构
@@ -63,7 +63,7 @@ homework4/
 ├── models/                  # GORM 模型（User、Post）
 ├── service/                 # 业务逻辑：auth、validate、errors
 ├── handlers/                # HTTP 层：请求绑定、DTO、错误映射
-├── middleware/              # Gin 中间件：bodylimit（鉴权后续加入）
+├── middleware/              # Gin 中间件：BodyLimit、RequireAuth
 ├── router/                  # gin.Engine、全局中间件、路由注册
 ├── pkg/
 │   ├── response/            # 统一响应结构（code/message/data）
@@ -71,8 +71,8 @@ homework4/
 ├── smoke/                   # 端到端冒烟测试（//go:build smoke，需先起服务）
 ├── docs/                    # 设计、运行手册、错误码、测试报告
 ├── openspec/
-│   ├── specs/               # 已归档的能力规格（user-auth）
-│   └── changes/             # 变更归档（2026-11-29-add-user-login）
+│   ├── specs/               # 已归档的能力规格（user-auth、posts）
+│   └── changes/             # 变更归档（2026-11-29-add-user-login、2026-11-30-add-post-crud）
 ├── docker-compose.yml       # PostgreSQL（后续加 Redis）
 ├── .env.example             # 环境变量模板
 ├── go.mod / go.sum          # 模块与依赖
@@ -81,7 +81,7 @@ homework4/
 
 分层方向：`handlers → service → models/GORM`，`main` 只负责装配；`pkg/` 放不依赖上层的公共代码。`blog`、`tmp/`、`coverage.out` 是本地构建/测试产物，不提交。
 
-## 迭代 0 实现清单（进行中）
+## 迭代 0 实现清单（已完成）
 
 1. [x] `models/models.go`：`User`（username/email 唯一、password 存 bcrypt）、`Post`（user_id 外键索引）
 2. [x] `pkg/response`：统一响应结构 + 成功/错误封装
@@ -89,9 +89,9 @@ homework4/
 4. [x] `main.go` 里调用 `db.AutoMigrate(&models.User{}, &models.Post{})`
 5. [x] `service/auth.go`：注册（归一化、校验、bcrypt、唯一冲突映射）+ 测试
 6. [x] `service/auth.go`：登录、JWT 签发（含 `POST /api/v1/login` 与 handler 测试）
-7. [ ] `service/post.go`：创建/列表/详情/更新/删除，更新删除校验作者
+7. [x] `service/post.go`：创建/列表/详情/更新/删除，更新删除校验作者
 8. [x] `handlers/` + `router/`：参数绑定、响应 DTO、错误映射、`POST /api/v1/register` 注册
 9. [x] `main.go` 装配完成，冒烟通过（201/409/400，见 `docs/test-report.md`）
-10. [ ] 按 `docs/api.md` 跑通完整冒烟（登录、文章依赖第 6、7 项）
+10. [x] 按 `docs/api.md` 跑通完整冒烟（登录、文章依赖第 6、7 项）
 
 迭代 1 会把 AutoMigrate 换成版本化迁移，并补评论、测试、健康检查等。

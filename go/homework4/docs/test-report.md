@@ -1,7 +1,7 @@
 # 迭代 0 测试报告
 
-- 测试日期：2026-11-28（注册）、2026-11-29（请求体上限、JWT、登录 service）
-- 测试对象：`POST /api/v1/register`、全局 1MB 请求体限制（BodyLimit）、JWT 签发与解析（`pkg/token`）、登录 service（`AuthService.Login`）、登录 HTTP 接口、鉴权中间件、端到端冒烟（`smoke/`）
+- 测试日期：2026-11-28（注册）、2026-11-29（请求体上限、JWT、登录 service）、2026-11-30（文章 CRUD）
+- 测试对象：`POST /api/v1/register`、全局 1MB 请求体限制（BodyLimit）、JWT 签发与解析（`pkg/token`）、登录 service（`AuthService.Login`）、登录 HTTP 接口、鉴权中间件、文章 CRUD（`PostService`、`/api/v1/posts`）、端到端冒烟（`smoke/`）
 - 环境：macOS (arm64) / Go 1.27.4 / PostgreSQL 18.7（Docker，宿主端口 5433）/ Gin 1.12.0 / GORM 1.31.2
 - 服务地址：`http://localhost:8080`
 - 测试方式：curl 冒烟（手工，模拟 Postman 请求）+ Go 自动化测试（`go test`）
@@ -427,10 +427,69 @@ docker exec blog-db psql -U blog -d blog -tAc \
 
 注册与登录链路在真实进程、真实数据库上通过：归一化、错误码、枚举防护、`no-store` 与 1MB 上限均符合 [api.md](api.md) 与 [errors.md](errors.md)。
 
-未覆盖：连续两次登录后旧 token 401、新 token 放行——需要中间件挂到业务路由，等文章接口接入后补第 8 条。
+未覆盖：连续两次登录后旧 token 401、新 token 放行——需要中间件挂到业务路由，已在文章 CRUD 阶段补齐，见第十节。
 
-## 十、未覆盖说明
+## 十、文章 CRUD（2026-11-30）
 
-- 500 分支没有放进 curl 冒烟：需要停掉数据库才能触发，属于破坏性操作；由 `TestRegisterHandlerInternalError` 自动化覆盖。
+### 10.1 自动化测试
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race -count=1 ./...
+```
+
+结果：`handlers`、`service`、`middleware`、`pkg/token` 全部 ok，无 DATA RACE。文章相关覆盖：
+
+| 层 | 覆盖 |
+|---|---|
+| service | `post.go` 五个方法 100%；标题 trim/长度、内容原文、空列表、404/403、重复删除、并发删除、数据库故障 |
+| handler | 创建 201（7 字段、username、伪造 user_id 被忽略）、400 矩阵、列表 `[]` 与倒序、详情 404/非法 id 400、局部更新、删除与重复删除、401/403/404/500、受保护接口数据库故障 503 |
+
+### 10.2 冒烟测试
+
+服务用 `go run .` 启动、连开发库：
+
+```bash
+SMOKE_BASE_URL=http://localhost:8080 \
+  go test -tags smoke -count=1 -v ./smoke
+```
+
+结果：
+
+```text
+--- PASS: TestSmoke (0.46s)
+    --- PASS: TestSmoke/注册 (0.08s)
+    --- PASS: TestSmoke/重复注册 (0.00s)
+    --- PASS: TestSmoke/username_登录 (0.05s)
+    --- PASS: TestSmoke/邮箱登录 (0.05s)
+    --- PASS: TestSmoke/枚举防护 (0.10s)
+    --- PASS: TestSmoke/缺字段 (0.00s)
+    --- PASS: TestSmoke/超过_1MB (0.00s)
+    --- PASS: TestSmoke/文章流程 (0.17s)
+PASS
+ok  	blog/smoke	0.918s
+```
+
+第 8 条「文章流程」检查项：
+
+| # | 检查 | 期望 | 结果 |
+|---|---|---|---|
+| 1 | 无 token 创建 | 401 / 40100 | 通过 |
+| 2 | 旧 token（第 3 条登录后已被挤掉）创建 | 401 / 40100 | 通过 |
+| 3 | 新 token 创建，请求体伪造 `user_id` | 201，`user_id`/`username` 均为作者，title trim、content 原文 | 通过 |
+| 4 | 公开列表 | 200，包含刚创建的文章 | 通过 |
+| 5 | 公开详情 | 200 | 通过 |
+| 6 | 非作者更新 / 删除 | 403 / 40300 | 通过 |
+| 7 | 作者局部更新 title | 200，title 更新、content 不变 | 通过 |
+| 8 | 2MB 请求体创建 | 400 / 40000 | 通过 |
+| 9 | 作者删除 | 200；再查 404；重复删除 404 | 通过 |
+
+### 10.3 结论
+
+文章 CRUD 在真实进程与真实数据库上通过：作者只取自 token（伪造 `user_id` 无效）、公开读不要求登录、404 先于 403、局部更新语义、删除后重复操作 404，均符合 [api.md](api.md) 与文章错误矩阵。冒烟会在开发库留下 `smoke_*` 用户与文章数据，属预期。
+
+## 十一、未覆盖说明
+
+- 500 分支没有放进 curl 冒烟：需要停掉数据库才能触发，属于破坏性操作；由 `TestRegisterHandlerInternalError`、`TestPostHandlerReadInternalError` 自动化覆盖。
 - 注册限流不在迭代 0 范围（见 `openspec/changes/add-user-registration/proposal.md` 的 Non-Goals）；请求体上限已在登录迭代落地，见第四节。
-- 中间件本轮未挂载到业务路由（任务 6.2），端到端“旧 token 401”等冒烟留到第 7 阶段文章接口接入后执行。
+- 受保护文章接口在数据库故障时返回 503（中间件行为），由 `TestPostHandlerAuthDBUnavailable` 覆盖；公开读接口的 500 由 `TestPostHandlerReadInternalError` 覆盖。

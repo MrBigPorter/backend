@@ -70,23 +70,31 @@ func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 	if err != nil {
 		t.Fatalf("连接测试数据库失败: %v", err)
 	}
-	if err := conn.AutoMigrate(&models.User{}); err != nil {
+	if err := conn.AutoMigrate(&models.User{}, &models.Post{}); err != nil {
 		t.Fatalf("迁移测试表失败: %v", err)
 	}
 
 	// 每个用例从空表开始，避免互相污染。
-	if err := conn.Exec("TRUNCATE TABLE users RESTART IDENTITY CASCADE").Error; err != nil {
-		t.Fatalf("清空 users 表失败: %v", err)
+	if err := conn.Exec("TRUNCATE TABLE posts, users RESTART IDENTITY CASCADE").Error; err != nil {
+		t.Fatalf("清空测试表失败: %v", err)
 	}
 	t.Cleanup(func() {
 		// 连接可能已被某个用例关掉，这里失败也无所谓，忽略错误。
-		conn.Exec("TRUNCATE TABLE users RESTART IDENTITY CASCADE")
+		conn.Exec("TRUNCATE TABLE posts, users RESTART IDENTITY CASCADE")
 	})
 
 	gin.SetMode(gin.TestMode) // 关掉 debug 日志，测试输出干净
 
 	svc := service.NewAuthService(conn, "test-secret")
-	engine := router.New(router.Handlers{Auth: handlers.NewAuthHandler(svc)})
+	postSvc := service.NewPostService(conn)
+	engine := router.New(
+		router.Handlers{
+			Auth: handlers.NewAuthHandler(svc),
+			Post: handlers.NewPostHandler(postSvc),
+		},
+		conn,
+		"test-secret",
+	)
 	return engine, conn
 }
 

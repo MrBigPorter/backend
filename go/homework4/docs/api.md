@@ -106,7 +106,34 @@ Content-Type: application/json
 
 完整错误码见 [errors.md](errors.md)。
 
-### 创建文章（迭代 0）
+### 文章列表（迭代 0，公开）
+
+```http
+GET /api/v1/posts
+```
+
+成功返回 200，data 为数组，按 `created_at` 倒序、同一时间按 `id` 倒序；无数据时是 `[]`，不是 `null`。迭代 0 不分页，列表与详情用同一个文章结构。
+
+```json
+{"code":0,"message":"ok","data":[
+  {"id":2,"title":"第二篇","content":"world","user_id":1,"username":"porter","created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"}
+]}
+```
+
+公开接口不读取 `Authorization`：带上无效或旧 token 仍返回 200。数据库错误返回 500。
+
+### 文章详情（迭代 0，公开）
+
+```http
+GET /api/v1/posts/1
+```
+
+- 200：data 为单个文章，字段同上
+- 400：`:id` 为 `0`、负数或非数字（`code=40000`），不查库
+- 404：文章不存在（`code=40400`，「资源不存在」）
+- 500：数据库错误（`code=50000`）
+
+### 创建文章（迭代 0，需登录）
 
 ```http
 POST /api/v1/posts
@@ -115,15 +142,50 @@ Authorization: Bearer <token>
 {"title":"第一篇","content":"hello"}
 ```
 
-- 401 无 token / token 无效
-- 400 标题或内容为空
+| 字段 | 规则 |
+|---|---|
+| title | 必填；trim 后按字符（rune）计 1–200；存 trim 后的值 |
+| content | 必填；trim 后非空；存原值，不 trim |
+| user_id | 不接受，传了也忽略；作者取自 token |
 
-### 更新/删除（迭代 0）
+成功返回 201，data 为完整文章结构（含 `user_id`、`username`）。`username` 是注册时归一化后的用户名。
 
-- 作者本人：200
-- 其他登录用户：403
-- 文章不存在：404
-- 未登录：401
+- 400 缺字段 / 非法 JSON / 标题为空或超过 200 字符 / 内容为空 / body 超过 1MB（`code=40000`）
+- 401 无 token / token 无效、过期、版本失效（`code=40100`，「登录已失效，请重新登录」）
+- 503 鉴权时数据库不可用（`code=50301`）
+- 500 数据库错误（`code=50000`）
+
+### 更新文章（迭代 0，需登录，仅作者）
+
+```http
+PUT /api/v1/posts/1
+Authorization: Bearer <token>
+
+{"title":"新标题"}
+```
+
+局部更新：`title`、`content` 至少传一个；传了就必须非空。未传的字段保持不变。
+
+- 200：data 为更新后的文章
+- 400 两个字段都没传 / 传了空值 / 非法 JSON / `:id` 非法（`code=40000`），数据不变
+- 401 未登录或 token 失效（`code=40100`）
+- 403 文章存在但不是作者（`code=40300`，「无权限」），数据不变
+- 404 文章不存在（`code=40400`），优先于作者判断
+- 500 数据库错误（`code=50000`）
+
+### 删除文章（迭代 0，需登录，仅作者）
+
+```http
+DELETE /api/v1/posts/1
+Authorization: Bearer <token>
+```
+
+- 200：`{"code":0,"message":"ok"}`，统一结构，不使用 204
+- 400 `:id` 非法（`code=40000`）
+- 401 未登录或 token 失效（`code=40100`）
+- 403 文章存在但不是作者（`code=40300`）
+- 404 文章不存在或已删除（`code=40400`）
+- 500 数据库错误（`code=50000`）
 
 ### 分页（迭代 3）
 
@@ -166,4 +228,4 @@ curl -s -X DELETE $BASE/posts/1 -H "Authorization: Bearer $TOKEN"
 SMOKE_BASE_URL=http://localhost:8080 go test -tags smoke -count=1 -v ./smoke
 ```
 
-覆盖注册、重复注册、username/email 登录、枚举防护、缺字段、1MB 请求体上限；受保护接口 401 等中间件挂上业务路由后补。默认 `go test ./...` 不会运行冒烟。
+覆盖注册、重复注册、username/email 登录、枚举防护、缺字段、1MB 请求体上限；文章接口实现后由冒烟第 8 条补受保护接口 401、旧 token、403/404 与文章全流程。默认 `go test ./...` 不会运行冒烟。

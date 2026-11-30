@@ -45,7 +45,7 @@ homework4/
 │   ├── config.dev.yaml      # 开发默认配置
 │   └── config.prod.yaml     # 生产骨架（密钥留空，走环境变量）
 ├── models/models.go         # User、Post
-├── middleware/              # bodylimit.go、auth.go（登录迭代新增；auth 暂未挂载）
+├── middleware/              # bodylimit.go、auth.go（已挂到文章受保护路由组）
 ├── service/                 # auth.go、post.go（业务逻辑）
 ├── handlers/                # auth.go、post.go（HTTP 层）
 ├── pkg/response/            # 统一返回
@@ -217,7 +217,7 @@ RequestID → Logger → Recovery → BodyLimit → CORS → RateLimit → [Auth
 | BodyLimit | 0（本次） | 全局请求体上限 1MB，超限按 400 处理 |
 | CORS | 6 | 跨域 |
 | RateLimit | 3 | 令牌桶，超限 429 |
-| Auth | 0（本次） | 解析 Bearer JWT，校验 `ver`，注入 user_id/username；失效 401，数据库故障 503。**本次实现，暂未挂载** |
+| Auth | 0（本次） | 解析 Bearer JWT，校验 `ver`，注入 user_id/username；失效 401，数据库故障 503。已挂到 `/api/v1/posts` 的写路由 |
 | Timeout | 2 | 每请求 3s，超时 504，并把 ctx 传给 GORM |
 
 ## 五、目录结构（最终态）
@@ -250,7 +250,7 @@ homework4/
 响应结构与 code 总表见 **[errors.md](errors.md)**，此处不重复维护。
 
 - 请求绑定失败：handler 直接 `response.BadRequest`
-- service 哨兵错误：`ErrInvalidInput`、`ErrUsernameTaken`、`ErrEmailTaken`、`ErrInvalidCredentials` 集中在 `service/errors.go`，handler 用 `errors.Is` 映射
+- service 哨兵错误：`ErrInvalidInput`、`ErrUsernameTaken`、`ErrEmailTaken`、`ErrInvalidCredentials`、`ErrPostNotFound`、`ErrForbidden` 集中在 `service/errors.go`，handler 用 `errors.Is` 映射
 - 401 分两种文案：登录凭据错误「用户名或密码错误」；token 失效「登录已失效，请重新登录」
 - 鉴权时数据库故障返回 503 / `50301`，不能当成 401
 - 未知错误只记日志，响应固定「服务器内部错误」，不泄露 SQL 或内部细节
@@ -263,7 +263,7 @@ homework4/
 - 签发与解析集中在 `pkg/token`；解析强制 HMAC 算法、issuer、`exp`、`iat`，并拒绝 `user_id=0`
 - 单端登录：登录成功使 `users.token_version + 1`，token 带 `ver`；中间件只查该列与 `ver` 比对，旧 token 立即失效
 - 数据库只存版本号，不存 token；无登出接口，退出登录靠再次登录或等待过期
-- 中间件本次实现但**暂未挂载**，文章接口接入时再挂到受保护路由组
+- 中间件已挂到文章受保护路由组（`POST/PUT/DELETE /api/v1/posts`）；公开读接口不经过鉴权
 - 压测（2026-11-29）：中间件附加开销约 0.23ms（一次主键查询），串行 P99 0.43ms，低于 1ms 目标；暂不加缓存，详见 [test-report.md](test-report.md) 第八节
 - `role` 不在本轮 claims 中，迭代 4 加入；解析侧需兼容没有 `role` 的旧 token
 

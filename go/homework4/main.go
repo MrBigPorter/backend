@@ -37,9 +37,22 @@ func main() {
 	// 4. 装配：db → service → handler → router。
 	//    每一层都通过构造函数接收上一层的依赖，自己不负责创建。
 	//    这样测试时可以传入测试库，生产传入真实连接。
+	//登陆注册模块
 	authSvc := service.NewAuthService(dbConn, cfg.JWTSecret)
 	authHandler := handlers.NewAuthHandler(authSvc)
-	r := router.New(router.Handlers{Auth: authHandler})
+	//文章模块
+	postSvc := service.NewPostService(dbConn)
+	postHandler := handlers.NewPostHandler(postSvc)
+
+	//连接handler
+	r := router.New(
+		router.Handlers{
+			Auth: authHandler,
+			Post: postHandler,
+		},
+		dbConn,
+		cfg.JWTSecret,
+	)
 
 	// 5. 启动 HTTP 服务。
 	//    r.Run 内部阻塞，直到进程被 Ctrl+C 或 SIGTERM 终止；

@@ -46,17 +46,34 @@ func baseURL() string {
 // 读完 body 再返回，调用方可以安全关闭 resp.Body。
 func post(t *testing.T, path, body string) (*http.Response, []byte) {
 	t.Helper()
+	return request(t, http.MethodPost, path, body, "")
+}
 
-	req, err := http.NewRequest(http.MethodPost, baseURL()+"/api/v1"+path, strings.NewReader(body))
+// request 是通用请求函数：支持任意方法、可选 token。
+// body 为空时不设 Content-Type；token 为空时不带 Authorization。
+func request(t *testing.T, method, path, body, token string) (*http.Response, []byte) {
+	t.Helper()
+
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+
+	req, err := http.NewRequest(method, baseURL()+"/api/v1"+path, reader)
 	if err != nil {
 		t.Fatalf("构造请求失败: %v", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("POST %s 失败（服务是否已启动？）: %v", path, err)
+		t.Fatalf("%s %s 失败（服务是否已启动？）: %v", method, path, err)
 	}
 	defer resp.Body.Close()
 
@@ -103,6 +120,39 @@ func requireRegistered(t *testing.T, st *state) {
 	if !st.registered {
 		t.Skip("注册失败，跳过依赖用户的检查")
 	}
+}
+
+// registerUser 注册一个用户，失败直接 Fatal。
+func registerUser(t *testing.T, username, email, password string) {
+	t.Helper()
+
+	body := fmt.Sprintf(`{"username":%q,"email":%q,"password":%q}`, username, email, password)
+	resp, raw := post(t, "/register", body)
+	wantStatus(t, resp, raw, http.StatusCreated)
+	wantCode(t, decode(t, raw), 0)
+}
+
+// login 登录并返回 token 和用户 id。
+func login(t *testing.T, account, password string) (string, uint) {
+	t.Helper()
+
+	body := fmt.Sprintf(`{"account":%q,"password":%q}`, account, password)
+	resp, raw := post(t, "/login", body)
+	wantStatus(t, resp, raw, http.StatusOK)
+
+	got := decode(t, raw)
+	wantCode(t, got, 0)
+
+	token, _ := got.Data["token"].(string)
+	if token == "" {
+		t.Fatalf("响应缺少 token: %+v", got.Data)
+	}
+	user, ok := got.Data["user"].(map[string]any)
+	if !ok {
+		t.Fatalf("响应缺少 user 对象: %+v", got.Data)
+	}
+	id, _ := user["id"].(float64)
+	return token, uint(id)
 }
 
 func TestSmoke(t *testing.T) {
@@ -264,7 +314,114 @@ func TestSmoke(t *testing.T) {
 		wantCode(t, got, 40000)
 	})
 
-	// 第 8 条（预留）：受保护接口 401、旧 token 失效。
-	// 中间件目前未挂到业务路由，等文章接口接入后补：
-	// 无 token 请求 /api/v1/posts 应 401；第 3 条的旧 token 也应 401。
+	// 第 8 条：文章接口 —— 鉴权、作者校验与 CRUD 主路径。
+	t.Run("文章流程", func(t *testing.T) {
+		requireRegistered(t, st)
+
+		// 重新登录拿当前 token；st.token 已被“邮箱登录”挤掉，正好用来验证旧 token 401。
+		tokenA, userAID := login(t, st.username, st.password)
+
+		// 第二个用户 B：只用来验证 403，不参与写文章。
+		usernameB := st.username + "_b"
+		registerUser(t, usernameB, usernameB+"@example.com", st.password)
+		tokenB, _ := login(t, usernameB, st.password)
+
+		createBody := `{"title":"smoke title","content":"smoke content"}`
+
+		// 无 token → 401。
+		resp, raw := request(t, http.MethodPost, "/posts", createBody, "")
+		wantStatus(t, resp, raw, http.StatusUnauthorized)
+
+		// 旧 token（第 3 条登录拿到的）→ 401。
+		resp, raw = request(t, http.MethodPost, "/posts", createBody, st.token)
+		wantStatus(t, resp, raw, http.StatusUnauthorized)
+
+		// 新 token 创建 → 201；请求体伪造 user_id 必须被忽略，作者取自 token。
+		body := fmt.Sprintf(`{"user_id":%d,"title":"  smoke title  ","content":"  smoke content  "}`,
+			userAID+1000)
+		resp, raw = request(t, http.MethodPost, "/posts", body, tokenA)
+		wantStatus(t, resp, raw, http.StatusCreated)
+
+		created := decode(t, raw)
+		wantCode(t, created, 0)
+		if created.Data["user_id"] != float64(userAID) {
+			t.Fatalf("user_id = %v, 期望作者 %d（伪造值应被忽略）", created.Data["user_id"], userAID)
+		}
+		if created.Data["username"] != st.username {
+			t.Fatalf("username = %v, 期望 %q", created.Data["username"], st.username)
+		}
+		if created.Data["title"] != "smoke title" {
+			t.Fatalf("title = %v, 期望 trim 后的 smoke title", created.Data["title"])
+		}
+		if created.Data["content"] != "  smoke content  " {
+			t.Fatalf("content = %v, 期望保留原文", created.Data["content"])
+		}
+
+		id, _ := created.Data["id"].(float64)
+		if id == 0 {
+			t.Fatalf("响应缺少文章 id: %+v", created.Data)
+		}
+		postPath := fmt.Sprintf("/posts/%d", uint(id))
+
+		// 列表：公开可读，且包含刚创建的文章。
+		resp, raw = request(t, http.MethodGet, "/posts", "", "")
+		wantStatus(t, resp, raw, http.StatusOK)
+
+		var list struct {
+			Code int              `json:"code"`
+			Data []map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &list); err != nil {
+			t.Fatalf("列表响应不是合法 JSON: %v，原始内容: %s", err, raw)
+		}
+		found := false
+		for _, p := range list.Data {
+			if p["id"] == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("列表里找不到刚创建的文章 id=%d: %s", uint(id), raw)
+		}
+
+		// 详情：公开可读。
+		resp, raw = request(t, http.MethodGet, postPath, "", "")
+		wantStatus(t, resp, raw, http.StatusOK)
+		wantCode(t, decode(t, raw), 0)
+
+		// 非作者更新/删除 → 403。
+		resp, raw = request(t, http.MethodPut, postPath, `{"title":"hacked"}`, tokenB)
+		wantStatus(t, resp, raw, http.StatusForbidden)
+
+		resp, raw = request(t, http.MethodDelete, postPath, "", tokenB)
+		wantStatus(t, resp, raw, http.StatusForbidden)
+
+		// 作者局部更新：只改 title，content 保持原值。
+		resp, raw = request(t, http.MethodPut, postPath, `{"title":"updated title"}`, tokenA)
+		wantStatus(t, resp, raw, http.StatusOK)
+		updated := decode(t, raw)
+		wantCode(t, updated, 0)
+		if updated.Data["title"] != "updated title" {
+			t.Fatalf("title = %v, 期望 updated title", updated.Data["title"])
+		}
+		if updated.Data["content"] != "  smoke content  " {
+			t.Fatalf("content = %v, 期望未被覆盖", updated.Data["content"])
+		}
+
+		// 2MB 请求体 → 400（全局 1MB 上限）。
+		big := `{"title":"too big","content":"` + strings.Repeat("a", 2<<20) + `"}`
+		resp, raw = request(t, http.MethodPost, "/posts", big, tokenA)
+		wantStatus(t, resp, raw, http.StatusBadRequest)
+
+		// 作者删除 → 200；再查 → 404；重复删除 → 404。
+		resp, raw = request(t, http.MethodDelete, postPath, "", tokenA)
+		wantStatus(t, resp, raw, http.StatusOK)
+
+		resp, raw = request(t, http.MethodGet, postPath, "", "")
+		wantStatus(t, resp, raw, http.StatusNotFound)
+
+		resp, raw = request(t, http.MethodDelete, postPath, "", tokenA)
+		wantStatus(t, resp, raw, http.StatusNotFound)
+	})
 }

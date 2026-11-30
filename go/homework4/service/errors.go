@@ -7,4 +7,6 @@ var (
 	ErrUsernameTaken      = errors.New("username taken")
 	ErrEmailTaken         = errors.New("email taken")
 	ErrInvalidCredentials = errors.New("invalid credentials")
+	ErrPostNotFound       = errors.New("not found the post")
+	ErrForbidden          = errors.New("the post if for forbidden")
 )
