@@ -23,6 +23,56 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-02 SIGTERM 直接切断在途请求（无优雅关闭）
+
+- **现象**：一个 900KB 的慢上传还在进行时对进程执行 `kill -TERM`，客户端立刻报错，进程被信号直接终止：
+
+  ```text
+  curl: (55) Send failure: Broken pipe
+  慢请求结束后 http=000
+  app 退出码=143（128+15）
+  日志里没有任何关闭记录
+  ```
+
+- **影响**：发布、滚动重启、`docker stop`、K8s 删除 Pod 都会发 SIGTERM；每次都会把在途请求硬切断，客户端看到连接重置或半截响应。请求可能已经写了一半数据库，也可能完全没执行，行为不可预期。
+
+- **原因**：`main` 直接阻塞在 `http.ListenAndServe`，没有注册信号处理。Go 进程对 SIGTERM 的默认行为是立即退出，监听套接字和在途连接随进程一起消失，`defer` 和清理逻辑都不会执行。
+
+  ```go
+  // 旧写法：进程收到 SIGTERM 时没有任何机会收尾
+  if err := r.Run(fmt.Sprintf(":%d", cfg.Port)); err != nil {
+      log.Fatal(err)
+  }
+  ```
+
+- **解法**：改用 `http.Server`，用 `signal.NotifyContext` 把 SIGINT/SIGTERM 转成 context 取消；`ListenAndServe` 放进 goroutine，主流程用 `select` 等「服务器报错」或「收到信号」；收到信号后调用 `Shutdown`（最多 10 秒）停止接收新请求并等待在途请求，返回后再关闭数据库连接池。`http.ErrServerClosed` 视为正常关闭。
+
+  ```go
+  ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+  defer stop()
+
+  serveErr := make(chan error, 1)
+  go func() { serveErr <- srv.ListenAndServe() }()
+
+  select {
+  case err := <-serveErr:
+      if !errors.Is(err, http.ErrServerClosed) { /* 启动失败，退出 */ }
+  case <-ctx.Done():
+      // 收到信号，走 Shutdown
+  }
+
+  shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+  defer cancel()
+  _ = srv.Shutdown(shutdownCtx)
+  _ = sqlDB.Close()
+  ```
+
+  修复后同一场景：请求正常完成（HTTP 201）、进程退出码 0，日志出现「收到退出信号，开始优雅关闭」→「server 已退出」。
+
+- **怎么提前发现**：按 [adversarial-checklist.md](adversarial-checklist.md) 的「生命周期」项做 probe：发一个限速的慢请求，在请求进行中 `kill -TERM`，断言在途请求完成且退出码为 0。普通单元测试覆盖不到，必须真起进程。演示脚本与二进制放在 `/tmp`，不入库；后续可用 8.2 的 `serve(ctx, srv)` 抽成可单测函数。
+
+- **关联**：[main.go](../main.go) 的启动段；[test-report.md](test-report.md) 第十四节 14.3；`openspec/changes/archive/2026-12-02-add-comments-and-production-baseline/` 任务 8.1。
+
 ## 2026-12-01 并发更新丢字段（lost update）
 
 - **现象**：两个请求同时更新同一篇文章，一个只改 `title`，一个只改 `content`。50 轮里有 27 轮 title 丢失、22 轮 content 丢失，最终总是一个字段新、一个字段旧。两个请求都返回 200，没有报错。
