@@ -84,6 +84,7 @@ func main() {
 		dbConn,
 		cfg.JWTSecret,
 		router.WithLogger(appLog),
+		router.WithEnv(cfg.Env),
 	)
 
 	// 5. 启动 HTTP 服务（r.Run 内部阻塞）。

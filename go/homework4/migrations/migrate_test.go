@@ -100,6 +100,20 @@ func tableExists(t *testing.T, conn *gorm.DB, table string) bool {
 	return n == 1
 }
 
+func indexExists(t *testing.T, conn *gorm.DB, table, index string) bool {
+	t.Helper()
+
+	var n int64
+	err := conn.Raw(`
+		SELECT count(*) FROM pg_indexes
+		WHERE schemaname = ? AND tablename = ? AND indexname = ?`,
+		testSchema, table, index).Scan(&n).Error
+	if err != nil {
+		t.Fatalf("查询索引 %s 失败: %v", index, err)
+	}
+	return n == 1
+}
+
 func assertTables(t *testing.T, conn *gorm.DB, want map[string]bool) {
 	t.Helper()
 
@@ -215,14 +229,29 @@ func assertCommentsSchema(t *testing.T, conn *gorm.DB) {
 }
 
 // TestMigrationUpDownUp 走一次完整生命周期：
-// up 建全表 → down 1 只删 comments → up 再建回来。
+// up 建全表与列表索引 → down 1 只删索引 → up 再建回来。
 func TestMigrationUpDownUp(t *testing.T) {
 	dsn := setupMigrationSchema(t)
 	conn := openScopedDB(t, dsn)
 
-	// 1. up：两个版本都执行，版本应为 2。
+	// 1. up：三个版本都执行，版本应为 3。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
+	}
+	assertVersion(t, dsn, 3)
+	assertTables(t, conn, map[string]bool{
+		"users":    true,
+		"posts":    true,
+		"comments": true,
+	})
+	assertCommentsSchema(t, conn)
+	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
+		t.Fatal("up 后缺少索引 idx_posts_created_at_id")
+	}
+
+	// 2. down 1：只回滚 000003，索引删除，三张表都保留。
+	if err := migrations.Down(dsn, 1); err != nil {
+		t.Fatalf("回滚一步失败: %v", err)
 	}
 	assertVersion(t, dsn, 2)
 	assertTables(t, conn, map[string]bool{
@@ -230,24 +259,18 @@ func TestMigrationUpDownUp(t *testing.T) {
 		"posts":    true,
 		"comments": true,
 	})
-	assertCommentsSchema(t, conn)
-
-	// 2. down 1：只回滚 000002，users/posts 必须保留。
-	if err := migrations.Down(dsn, 1); err != nil {
-		t.Fatalf("回滚一步失败: %v", err)
+	if indexExists(t, conn, "posts", "idx_posts_created_at_id") {
+		t.Fatal("down 1 后索引 idx_posts_created_at_id 仍然存在")
 	}
-	assertVersion(t, dsn, 1)
-	assertTables(t, conn, map[string]bool{
-		"users":    true,
-		"posts":    true,
-		"comments": false,
-	})
 
-	// 3. 再 up：comments 能重新建出来，结构不变。
+	// 3. 再 up：索引能重新建出来，结构不变。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 2)
+	assertVersion(t, dsn, 3)
+	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
+		t.Fatal("重新 up 后索引 idx_posts_created_at_id 没有恢复")
+	}
 	if !tableExists(t, conn, "comments") {
 		t.Fatal("重新 up 后 comments 表没有恢复")
 	}

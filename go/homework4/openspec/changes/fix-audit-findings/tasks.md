@@ -12,9 +12,9 @@
 
 ## 2. 列表排序索引迁移
 
-- [ ] 2.1 新增 `migrations/000003_posts_created_at_id.up.sql` 与 `.down.sql`：up 建 `idx_posts_created_at_id (created_at DESC, id DESC)`，down 删除同名索引；验证方式：`go build ./...` 通过，`migrations.Up` 在测试库执行到版本 3
-- [ ] 2.2 扩展 `migrations/migrate_test.go`：up 后查 `pg_indexes` 断言索引存在，`down 1` 后断言消失，再 `up` 恢复；验证方式：`TEST_DATABASE_URL=... go test -race -count=1 ./migrations` 通过
-- [ ] 2.3 更新 `docs/database.md` 的索引清单与迁移版本说明；验证方式：文档中的索引名与 `000003` SQL 一致
+- [x] 2.1 新增 `migrations/000003_posts_created_at_id.up.sql` 与 `.down.sql`：up 建 `idx_posts_created_at_id (created_at DESC, id DESC)`，down 删除同名索引；验证方式：`go build ./...` 通过，`migrations.Up` 在测试库执行到版本 3
+- [x] 2.2 扩展 `migrations/migrate_test.go`：up 后查 `pg_indexes` 断言索引存在，`down 1` 后断言消失，再 `up` 恢复；验证方式：`TEST_DATABASE_URL=... go test -race -count=1 ./migrations` 通过
+- [x] 2.3 更新 `docs/database.md` 的索引清单与迁移版本说明；验证方式：文档中的索引名与 `000003` SQL 一致
 
 ## 3. 并发更新与关联用户投影
 
@@ -26,10 +26,10 @@
 
 ## 4. 启动校验与运行模式
 
-- [ ] 4.1 `Config` 增加 `Env`（默认 `dev`，仅允许 `dev/test/prod`）；校验端口 1–65535、数据库 URL 去空白后非空、prod 拒绝默认 JWT 密钥；配置目录支持 `CONFIG_DIR`（默认 `config`）；验证方式：`go build ./...` 通过
-- [ ] 4.2 新增 `config` 表驱动测试：端口 0/65536、空数据库 URL、非法 env、prod 默认密钥、合法配置；验证方式：`go test -race -count=1 ./config` 通过
-- [ ] 4.3 `router.New` 增加 `WithEnv` 选项，在 `gin.New()` 前按环境设置 release/debug；`main` 传入 `cfg.Env`；验证方式：prod 启动日志无 debug 路由表，dev 仍保留
-- [ ] 4.4 `gin.New()` 后 `SetTrustedProxies(nil)`；新增 router 测试：带 `X-Forwarded-For` 的请求，`ClientIP()` 仍为连接地址；验证方式：`go test -race -count=1 ./router` 通过
+- [x] 4.1 `Config` 增加 `Env`（默认 `dev`，仅允许 `dev/test/prod`）；校验端口 1–65535、数据库 URL 去空白后非空、prod 拒绝默认 JWT 密钥；配置目录支持 `CONFIG_DIR`（默认 `config`）；验证方式：`go build ./...` 通过
+- [x] 4.2 新增 `config` 表驱动测试：端口 0/65536、空数据库 URL、非法 env、prod 默认密钥、合法配置；验证方式：`go test -race -count=1 ./config` 通过
+- [x] 4.3 `router.New` 增加 `WithEnv` 选项，在 `gin.New()` 前按环境设置 release/debug；`main` 传入 `cfg.Env`；验证方式：prod 启动日志无 debug 路由表，dev 仍保留
+- [x] 4.4 `gin.New()` 后 `SetTrustedProxies(nil)`；新增 router 测试：带 `X-Forwarded-For` 的请求，`ClientIP()` 仍为连接地址；验证方式：`go test -race -count=1 ./router` 通过
 - [ ] 4.5 更新 `docs/environment.md` 与 `docs/architecture.md` 的运行模式、代理信任说明；验证方式：文档与 `Config.Env`、router 选项一致
 
 ## 5. 测试入口

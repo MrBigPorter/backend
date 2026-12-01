@@ -41,6 +41,7 @@ type Option func(*options)
 
 type options struct {
 	logger *slog.Logger
+	env    string
 }
 
 // WithLogger 指定访问日志和 panic 日志使用的 logger。
@@ -51,6 +52,12 @@ func WithLogger(l *slog.Logger) Option {
 	}
 }
 
+func WithEnv(env string) Option {
+	return func(o *options) {
+		o.env = env
+	}
+}
+
 // New 创建并配置 gin.Engine，供 main 启动，测试时也可以直接拿来起 httptest。
 func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine {
 	o := options{logger: slog.Default()}
@@ -58,8 +65,19 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 		opt(&o)
 	}
 
+	// gin 的 mode 是全局状态，必须在 gin.New() 之前设置。
+	// 只处理明确的环境值；没有传 WithEnv（比如测试已设 TestMode）时保持原样。
+	switch o.env {
+	case "prod":
+		gin.SetMode(gin.ReleaseMode)
+	case "dev", "test":
+		gin.SetMode(gin.DebugMode)
+	}
+
 	// gin.New 创建空引擎，中间件显式注册，顺序一目了然。
 	r := gin.New()
+	_ = r.SetTrustedProxies(nil) // 不信任任何代理
+
 	// 打开后 Gin 才会对「路径存在、方法不对」返回 405；默认是 404。
 	r.HandleMethodNotAllowed = true
 	// 未知路由和错误方法也走统一 JSON，而不是 Gin 默认的纯文本。

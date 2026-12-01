@@ -244,7 +244,7 @@ homework4/
 │   ├── logger/logger.go  requestid/requestid.go
 │   ├── logqueue/logqueue.go  counter/counter.go  cache/redis.go
 │   └── lru/lru.go
-├── migrations/000001..000006_*.sql
+├── migrations/000001..000007_*.sql
 ├── docs/{requirements,architecture,database,api,testing,roadmap}.md
 ├── docker-compose.yml  Dockerfile  Makefile
 ├── .golangci.yml  .github/workflows/ci.yml  .env.example

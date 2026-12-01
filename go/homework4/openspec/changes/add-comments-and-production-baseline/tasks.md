@@ -65,7 +65,7 @@
 
 ## 9. 冒烟与回归
 
-- [ ] 9.1 `smoke/smoke_test.go` 新增评论流程：两用户、发表/公开列表顺序、无 token 401、空/1001 字符 400、文章不存在 404、非作者 403、作者删除后列表不可见、重复删除 404、删带评论文章 200；验证方式：`go test -tags smoke -count=1 -v ./smoke` 全 PASS
+- [x] 9.1 `smoke/smoke_test.go` 新增评论流程：两用户、发表/公开列表顺序、无 token 401、空/1001 字符 400、文章不存在 404、非作者 403、作者删除后列表不可见、重复删除 404、删带评论文章 200；验证方式：`go test -tags smoke -count=1 -v ./smoke` 全 PASS
 - [x] 9.2 冒烟补 `X-Request-ID` 回显/响应体一致、未知路由 404、错误方法 405；验证方式：断言通过
 - [ ] 9.3 冒烟补 `GET /healthz`（200/503）；验证方式：断言通过
 - [x] 9.4 全量回归：`TEST_DATABASE_URL=... go test -race -count=1 ./...`；验证方式：无失败、无 DATA RACE

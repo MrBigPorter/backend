@@ -431,6 +431,150 @@ func TestSmoke(t *testing.T) {
 		wantStatus(t, resp, raw, http.StatusNotFound)
 	})
 
+	// 第 9 条：评论接口 —— 鉴权、作者校验、内容校验与软删除主路径。
+	t.Run("评论流程", func(t *testing.T) {
+		requireRegistered(t, st)
+
+		// 重新登录拿当前 token（之前登录过多次，旧 token 已失效）。
+		tokenA, userAID := login(t, st.username, st.password)
+
+		// 第二个用户 B：只用来验证非作者删除 403。
+		usernameB := st.username + "_commenter"
+		registerUser(t, usernameB, usernameB+"@example.com", st.password)
+		tokenB, _ := login(t, usernameB, st.password)
+
+		// 先建一篇用于挂评论的文章。
+		resp, raw := request(t, http.MethodPost, "/posts",
+			`{"title":"comment smoke","content":"comment body"}`, tokenA)
+		wantStatus(t, resp, raw, http.StatusCreated)
+		createdPost := decode(t, raw)
+		wantCode(t, createdPost, 0)
+
+		postID, _ := createdPost.Data["id"].(float64)
+		if postID == 0 {
+			t.Fatalf("响应缺少文章 id: %+v", createdPost.Data)
+		}
+		postPath := fmt.Sprintf("/posts/%d", uint(postID))
+		commentsPath := postPath + "/comments"
+
+		// 无 token → 401。
+		resp, raw = request(t, http.MethodPost, commentsPath, `{"content":"hello"}`, "")
+		wantStatus(t, resp, raw, http.StatusUnauthorized)
+
+		// 空内容 → 400，不落库。
+		resp, raw = request(t, http.MethodPost, commentsPath, `{"content":"   "}`, tokenA)
+		wantStatus(t, resp, raw, http.StatusBadRequest)
+		wantCode(t, decode(t, raw), 40000)
+
+		// 1001 个字符 → 400（上限按 rune 计算）。
+		tooLong := fmt.Sprintf(`{"content":%q}`, strings.Repeat("你", 1001))
+		resp, raw = request(t, http.MethodPost, commentsPath, tooLong, tokenA)
+		wantStatus(t, resp, raw, http.StatusBadRequest)
+		wantCode(t, decode(t, raw), 40000)
+
+		// 文章不存在 → 404。
+		resp, raw = request(t, http.MethodPost, "/posts/999999999/comments",
+			`{"content":"orphan"}`, tokenA)
+		wantStatus(t, resp, raw, http.StatusNotFound)
+		wantCode(t, decode(t, raw), 40400)
+
+		// 作者连续发两条：标题带空格，验证 trim；同时为顺序断言准备数据。
+		var commentIDs []uint
+		for _, content := range []string{"  first comment  ", "second comment"} {
+			body := fmt.Sprintf(`{"content":%q,"user_id":%d,"status":"rejected"}`,
+				content, userAID+1000)
+			resp, raw = request(t, http.MethodPost, commentsPath, body, tokenA)
+			wantStatus(t, resp, raw, http.StatusCreated)
+
+			got := decode(t, raw)
+			wantCode(t, got, 0)
+
+			wantComment := strings.TrimSpace(content)
+			if got.Data["content"] != wantComment {
+				t.Fatalf("content = %v, 期望 %q", got.Data["content"], wantComment)
+			}
+			if got.Data["post_id"] != postID {
+				t.Fatalf("post_id = %v, 期望 %v", got.Data["post_id"], postID)
+			}
+			// 伪造的 user_id/status 必须被忽略，作者/状态由服务端决定。
+			if got.Data["user_id"] != float64(userAID) {
+				t.Fatalf("user_id = %v, 期望作者 %d（伪造值应被忽略）", got.Data["user_id"], userAID)
+			}
+			if got.Data["username"] != st.username {
+				t.Fatalf("username = %v, 期望 %q", got.Data["username"], st.username)
+			}
+			// DTO 六字段，不能泄露 status/deleted_at。
+			wantKeys := []string{"id", "content", "post_id", "user_id", "username", "created_at"}
+			if len(got.Data) != len(wantKeys) {
+				t.Fatalf("评论字段数 = %d, 期望 %d，实际: %+v",
+					len(got.Data), len(wantKeys), got.Data)
+			}
+			for _, k := range wantKeys {
+				if _, ok := got.Data[k]; !ok {
+					t.Fatalf("评论缺少字段 %q: %+v", k, got.Data)
+				}
+			}
+
+			id, _ := got.Data["id"].(float64)
+			commentIDs = append(commentIDs, uint(id))
+		}
+		if len(commentIDs) != 2 || commentIDs[0] == 0 || commentIDs[1] == 0 {
+			t.Fatalf("评论 id 异常: %+v", commentIDs)
+		}
+
+		// 公开列表：无 token 可读，按 created_at ASC, id ASC 返回。
+		resp, raw = request(t, http.MethodGet, commentsPath, "", "")
+		wantStatus(t, resp, raw, http.StatusOK)
+
+		var list struct {
+			Code int              `json:"code"`
+			Data []map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &list); err != nil {
+			t.Fatalf("评论列表不是合法 JSON: %v，原始内容: %s", err, raw)
+		}
+		if len(list.Data) != 2 {
+			t.Fatalf("评论数 = %d, 期望 2: %s", len(list.Data), raw)
+		}
+		if list.Data[0]["content"] != "first comment" ||
+			list.Data[1]["content"] != "second comment" {
+			t.Fatalf("评论顺序错误: %v, %v", list.Data[0]["content"], list.Data[1]["content"])
+		}
+
+		// 非作者删除 → 403；作者删除 → 200。
+		commentPath := fmt.Sprintf("/comments/%d", commentIDs[0])
+		resp, raw = request(t, http.MethodDelete, commentPath, "", tokenB)
+		wantStatus(t, resp, raw, http.StatusForbidden)
+
+		resp, raw = request(t, http.MethodDelete, commentPath, "", tokenA)
+		wantStatus(t, resp, raw, http.StatusOK)
+
+		// 删除后公开列表只剩一条；重复删除 → 404。
+		resp, raw = request(t, http.MethodGet, commentsPath, "", "")
+		wantStatus(t, resp, raw, http.StatusOK)
+		if err := json.Unmarshal(raw, &list); err != nil {
+			t.Fatalf("评论列表不是合法 JSON: %v，原始内容: %s", err, raw)
+		}
+		if len(list.Data) != 1 || list.Data[0]["content"] != "second comment" {
+			t.Fatalf("软删除后列表不符: %s", raw)
+		}
+
+		resp, raw = request(t, http.MethodDelete, commentPath, "", tokenA)
+		wantStatus(t, resp, raw, http.StatusNotFound)
+		wantCode(t, decode(t, raw), 40400)
+
+		// 作者删除带评论的文章 → 200；评论随文章级联删除，公开列表变 404。
+		resp, raw = request(t, http.MethodPost, commentsPath,
+			`{"content":"cascade"}`, tokenA)
+		wantStatus(t, resp, raw, http.StatusCreated)
+
+		resp, raw = request(t, http.MethodDelete, postPath, "", tokenA)
+		wantStatus(t, resp, raw, http.StatusOK)
+
+		resp, raw = request(t, http.MethodGet, commentsPath, "", "")
+		wantStatus(t, resp, raw, http.StatusNotFound)
+	})
+
 	t.Run("未知路由统一 404", func(t *testing.T) {
 		resp, raw := request(t, http.MethodGet, "/nope", "", "")
 		wantStatus(t, resp, raw, http.StatusNotFound)
