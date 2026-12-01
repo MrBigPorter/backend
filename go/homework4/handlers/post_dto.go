@@ -20,11 +20,6 @@ type postResponse struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-type deletePostRequest struct {
-	ID     uint `json:"id" binding:"required"`
-	UserID uint `json:"user_id" binding:"required"`
-}
-
 // 用普通 string，{} 和 {"title":""} 都是 ""，没法区分“没传”和“传了空”
 // 空值判断交给 service
 type updatePostRequest struct {

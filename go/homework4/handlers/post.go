@@ -49,7 +49,7 @@ func (h *PostHandler) Create(c *gin.Context) {
 	//判断错误类型
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidInput) {
-			response.BadRequest(c, err.Error())
+			response.BadRequest(c, "参数不合法")
 			return
 		}
 		logger.FromContext(c.Request.Context()).Error("create post failed", "err", err)
@@ -127,7 +127,7 @@ func (h *PostHandler) Update(c *gin.Context) {
 	if err != nil {
 		//参数不合法
 		if errors.Is(err, service.ErrInvalidInput) {
-			response.BadRequest(c, err.Error())
+			response.BadRequest(c, "参数不合法")
 			return
 		}
 		//文章不存在

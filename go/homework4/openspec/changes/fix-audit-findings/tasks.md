@@ -39,17 +39,17 @@
 
 ## 6. P3 卫生
 
-- [ ] 6.1 删除 `handlers/post_dto.go` 的 `deletePostRequest`；`service/errors.go` 的 `ErrForbidden` 文案改为 `forbidden`；`handlers/post.go:52,130` 改为固定中文 `"参数不合法"`；验证方式：`go vet ./...`、`gofmt -l .`、相关 handler/service 测试通过
+- [x] 6.1 删除 `handlers/post_dto.go` 的 `deletePostRequest`；`service/errors.go` 的 `ErrForbidden` 文案改为 `forbidden`；`handlers/post.go:52,130` 改为固定中文 `"参数不合法"`；验证方式：`go vet ./...`、`gofmt -l .`、相关 handler/service 测试通过
 - [x] 6.2 执行 `go mod tidy`，确认 `golang-migrate` 不再是 `// indirect`；验证方式：`go mod tidy -diff` 无输出
 - [x] 6.3 `.gitignore` 增加 `.env`；执行 `git rm --cached .env`（本地文件保留）；确认 `.env.example` 存在并更新 README/`docs/environment.md` 的复制说明；验证方式：`git ls-files .env` 无输出，`git status --short` 显示 `.env` 删除但本地文件仍在
 
 ## 7. 集成验证与反查
 
-- [ ] 7.1 全量回归：`TEST_DATABASE_URL=... go test -race -count=1 ./...`；验证方式：0 FAIL、0 SKIP、无 DATA RACE
-- [ ] 7.2 复跑审计中的关键 probe：并发更新 50 轮无丢失、`?limit` 不在本变更范围但列表索引存在、prod 日志无 `[GIN-debug]`、带 `X-Forwarded-For` 的 `ClientIP` 不被伪造；验证方式：每项有命令与输出记录
-- [ ] 7.3 对照 `docs/adversarial-checklist.md` 自查本变更：并发、数据量、生命周期、权限、坏输入、依赖故障、观测、验收逐项标注「已覆盖 / 不适用 + 原因」；验证方式：清单中本变更相关项都有对应测试或说明
-- [ ] 7.4 交叉检查导师报告：未登记项都有任务，已登记项只链接不重复排期；验证方式：`docs/roadmap.md` 与 `add-comments-and-production-baseline/tasks.md` 的引用无冲突
-- [ ] 7.5 `openspec validate fix-audit-findings --strict` 与 `openspec validate --specs` 通过；验证方式：命令输出无错误
+- [x] 7.1 全量回归：`TEST_DATABASE_URL=... go test -race -count=1 ./...`；验证方式：0 FAIL、0 SKIP、无 DATA RACE
+- [x] 7.2 复跑审计中的关键 probe：并发更新 50 轮无丢失、`?limit` 不在本变更范围但列表索引存在、prod 日志无 `[GIN-debug]`、带 `X-Forwarded-For` 的 `ClientIP` 不被伪造；验证方式：每项有命令与输出记录
+- [x] 7.3 对照 `docs/adversarial-checklist.md` 自查本变更：并发、数据量、生命周期、权限、坏输入、依赖故障、观测、验收逐项标注「已覆盖 / 不适用 + 原因」；验证方式：清单中本变更相关项都有对应测试或说明
+- [x] 7.4 交叉检查导师报告：未登记项都有任务，已登记项只链接不重复排期；验证方式：`docs/roadmap.md` 与 `add-comments-and-production-baseline/tasks.md` 的引用无冲突
+- [x] 7.5 `openspec validate fix-audit-findings --strict` 与 `openspec validate --specs` 通过；验证方式：命令输出无错误
 
 ## 进度记录（2026-12-02）
 
@@ -60,6 +60,34 @@
 - **投影与依赖**：确认 `Preload("User")` 均使用 `selectUserPublic`；`go mod tidy -diff` 无输出。
 - **已验证**：`go test -race -count=1 ./config ./router ./migrations`；`TEST_DATABASE_URL=... go test -race -count=1 ./service ./handlers` 全绿。
 - **待办**：1.5、4.5 文档；5.1–5.2 Makefile 守卫；6.1、6.3；7.1–7.5 收尾验证。
+
+## 7.3 / 7.4 自查记录（2026-12-02）
+
+对照 [docs/adversarial-checklist.md](../../../docs/adversarial-checklist.md) 逐类结论：
+
+| 类别 | 结论 | 依据 |
+|---|---|---|
+| 并发 | 已覆盖 | `TestUpdatePostConcurrent` 50 轮，`-race` 通过 |
+| 数据量 | 部分覆盖 | 补了列表排序索引；分页/大表检索在 roadmap 迭代 3，不在本变更 |
+| 生命周期 | 不适用 | 优雅关闭与 HTTP 超时在 `add-comments-and-production-baseline` 8.1/8.2 |
+| 权限 | 已覆盖 | `UserPublic` + repository 列投影；作者校验测试保持通过 |
+| 坏输入 | 已覆盖 | config 11 个正反用例；post 400 统一为固定中文 |
+| 依赖故障 | 已覆盖 | repository 错误翻译、鉴权 DB 故障 503、启动配置快速失败 |
+| 观测 | 已覆盖 | prod `[GIN-debug]` 0 行；访问日志带 `request_id`；`ClientIP` 不可伪造 |
+| 验收 | 已覆盖 | 7.1 全量回归、7.2 probe、7.5 spec 校验均通过 |
+
+7.2 复跑结果：
+
+- `go test -race -count=1 -run '^TestUpdatePostConcurrent$' ./service` → PASS；
+- `go test -race -count=1 -run '^TestRouterClientIPIgnoresForwardedHeaders$' ./router` → ok；
+- `SELECT indexname ...` → `idx_posts_created_at_id`；
+- `CONFIG_ENV=prod` 启动并请求 `GET /api/v1/posts` → 200，`GIN-debug` 0 行；
+- 全量 `go test -race -count=1 -v ./...` → `SKIP=0 FAIL=0`。
+
+7.4 交叉检查：
+
+- 审计项全部有落点：丢更新 3.1/3.2；Preload 3.3–3.5；索引 2.x；gin/代理 4.3/4.4；`make test` 5.x；启动校验 4.1/4.2；P3 6.1；`.env` 6.3；`go mod tidy` 6.2；文档 1.5/4.5；反面清单 1.1–1.4。
+- 已登记项不重复排期：healthz 在 `add-comments-and-production-baseline` 5.1/5.2；优雅关闭 8.1；handler 500/旧 token 7.4；CI 在 roadmap 迭代 6；连接池与分页在 roadmap 迭代 7/3。
 
 ## Workflow follow-up
 
