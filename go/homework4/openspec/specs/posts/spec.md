@@ -75,7 +75,7 @@
 
 ### Requirement: 文章局部更新
 
-作者 SHALL 通过 `PUT /api/v1/posts/:id` 局部更新自己的文章。请求体 MUST 至少包含 `title`、`content` 之一；提供的字段 MUST 非空。文章不存在 MUST 返回 404；存在但不是作者 MUST 返回 403。
+作者 SHALL 通过 `PUT /api/v1/posts/:id` 局部更新自己的文章。请求体 MUST 至少包含 `title`、`content` 之一；提供的字段 MUST 非空。文章不存在 MUST 返回 404；存在但不是作者 MUST 返回 403。每次更新 MUST 只写入本次请求提供的字段；并发更新同一文章的不同字段 MUST NOT 互相覆盖。
 
 #### Scenario: 只更新标题
 
@@ -86,6 +86,11 @@
 
 - **WHEN** 作者提交 `{"content":"新内容"}`
 - **THEN** 返回 200、`code=0`，内容更新，标题保持不变
+
+#### Scenario: 并发更新不同字段
+
+- **WHEN** 两个请求同时更新同一篇文章，一个只提交 `title`，另一个只提交 `content`，且两个请求都返回 200
+- **THEN** 最终文章的标题与内容分别是两个请求提交的新值，不得有一个字段被旧值覆盖
 
 #### Scenario: 两个字段都没传
 
