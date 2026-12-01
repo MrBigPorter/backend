@@ -28,12 +28,18 @@ type CommentRouter interface {
 	CommentRoutes(public, protected *gin.RouterGroup)
 }
 
+// 健康监测路由
+type HealthRouter interface {
+	HealthRoutes(*gin.Engine)
+}
+
 // Handlers 汇总所有 HTTP handler。
 // 新增业务时加字段即可，New 的签名不用改。
 type Handlers struct {
 	Auth    AuthRouter
 	Post    PostRouter
 	Comment CommentRouter
+	Health  HealthRouter
 }
 
 // Option 配置 router 的行为。
@@ -102,6 +108,8 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 	protected := v1.Group("", middleware.RequireAuth(db, jwtSecret))
 
 	// 路由由各 handler 自己声明，router 只负责分组和中间件。
+	// 健康检查在根路径，免鉴权、不挂 RequireAuth。
+	h.Health.HealthRoutes(r)
 	h.Auth.AuthRoutes(v1)
 	h.Post.PostRoutes(public, protected)
 	h.Comment.CommentRoutes(public, protected)

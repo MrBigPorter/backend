@@ -53,9 +53,15 @@ func post(t *testing.T, path, body string) (*http.Response, []byte) {
 	return request(t, http.MethodPost, path, body, "")
 }
 
-// request 是通用请求函数：支持任意方法、可选 token。
-// body 为空时不设 Content-Type；token 为空时不带 Authorization。
+// request 是业务接口的请求函数，自动补 /api/v1 前缀。
 func request(t *testing.T, method, path, body, token string) (*http.Response, []byte) {
+	t.Helper()
+	return requestAt(t, method, "/api/v1"+path, body, token)
+}
+
+// requestAt 用完整路径发请求，供 healthz 等根路径接口使用。
+// body 为空时不设 Content-Type；token 为空时不带 Authorization。
+func requestAt(t *testing.T, method, urlPath, body, token string) (*http.Response, []byte) {
 	t.Helper()
 
 	var reader io.Reader
@@ -63,7 +69,7 @@ func request(t *testing.T, method, path, body, token string) (*http.Response, []
 		reader = strings.NewReader(body)
 	}
 
-	req, err := http.NewRequest(method, baseURL()+"/api/v1"+path, reader)
+	req, err := http.NewRequest(method, baseURL()+urlPath, reader)
 	if err != nil {
 		t.Fatalf("构造请求失败: %v", err)
 	}
@@ -79,7 +85,7 @@ func request(t *testing.T, method, path, body, token string) (*http.Response, []
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("%s %s 失败（服务是否已启动？）: %v", method, path, err)
+		t.Fatalf("%s %s 失败（服务是否已启动？）: %v", method, urlPath, err)
 	}
 	defer resp.Body.Close()
 
@@ -575,6 +581,45 @@ func TestSmoke(t *testing.T) {
 		wantStatus(t, resp, raw, http.StatusNotFound)
 	})
 
+	// 第 10 条：健康检查 —— 根路径、免鉴权、带 request_id。
+	t.Run("健康检查", func(t *testing.T) {
+		resp, raw := requestAt(t, http.MethodGet, "/healthz", "", "")
+		wantStatus(t, resp, raw, http.StatusOK)
+
+		got := decode(t, raw)
+		wantCode(t, got, 0)
+		if got.Message != "ok" {
+			t.Fatalf("message = %q, 期望 ok", got.Message)
+		}
+		// data 只允许一个 status 字段，不能把数据库等内部状态暴露出去。
+		if got.Data["status"] != "ok" {
+			t.Fatalf("data.status = %v, 期望 ok", got.Data["status"])
+		}
+		if len(got.Data) != 1 {
+			t.Fatalf("data 字段数 = %d, 期望 1: %+v", len(got.Data), got.Data)
+		}
+		// 全局中间件对根路径同样生效。
+		if got.RequestID != smokeRequestID {
+			t.Fatalf("响应体 request_id = %q, 期望 %q", got.RequestID, smokeRequestID)
+		}
+		if id := resp.Header.Get("X-Request-Id"); id != smokeRequestID {
+			t.Fatalf("响应头 X-Request-Id = %q, 期望 %q", id, smokeRequestID)
+		}
+
+		// 对抗：伪造 token 不能影响健康检查（healthz 不挂鉴权）。
+		resp, raw = requestAt(t, http.MethodGet, "/healthz", "", "not-a-valid-token")
+		wantStatus(t, resp, raw, http.StatusOK)
+
+		// 对抗：healthz 只接受 GET，错误方法走统一 405。
+		resp, raw = requestAt(t, http.MethodPost, "/healthz", `{"probe":true}`, "")
+		wantStatus(t, resp, raw, http.StatusMethodNotAllowed)
+		wantCode(t, decode(t, raw), 40500)
+
+		// 对抗：查询参数不能改变结果，也不能触发额外探测。
+		resp, raw = requestAt(t, http.MethodGet, "/healthz?verbose=1&down=1", "", "")
+		wantStatus(t, resp, raw, http.StatusOK)
+	})
+
 	t.Run("未知路由统一 404", func(t *testing.T) {
 		resp, raw := request(t, http.MethodGet, "/nope", "", "")
 		wantStatus(t, resp, raw, http.StatusNotFound)
@@ -599,4 +644,42 @@ func TestSmoke(t *testing.T) {
 			t.Fatalf("响应体 request_id = %q, 期望 %q", got.RequestID, smokeRequestID)
 		}
 	})
+}
+
+// TestHealthzDatabaseDown 验证依赖故障时 /healthz 返回 503，且不泄露内部细节。
+// 正常运行冒烟时跳过：它要求数据库停掉、服务进程还活着，和上面的用例互斥。
+//
+//	docker compose stop db
+//	SMOKE_HEALTHZ_DOWN=1 go test -tags smoke -count=1 -run TestHealthzDatabaseDown ./smoke
+//	docker compose start db
+func TestHealthzDatabaseDown(t *testing.T) {
+	if os.Getenv("SMOKE_HEALTHZ_DOWN") != "1" {
+		t.Skip("跳过：停掉数据库后设 SMOKE_HEALTHZ_DOWN=1 运行")
+	}
+
+	resp, raw := requestAt(t, http.MethodGet, "/healthz", "", "")
+	wantStatus(t, resp, raw, http.StatusServiceUnavailable)
+
+	got := decode(t, raw)
+	wantCode(t, got, 50301)
+	if got.RequestID != smokeRequestID {
+		t.Fatalf("响应体 request_id = %q, 期望 %q", got.RequestID, smokeRequestID)
+	}
+	if got.Message != "服务器不可用" {
+		t.Fatalf("message = %q, 期望统一文案", got.Message)
+	}
+	// 503 不带 data：内部错误只进日志，不出现在响应里。
+	if got.Data != nil {
+		t.Fatalf("503 不应返回 data: %+v", got.Data)
+	}
+
+	// 对抗：响应不能出现驱动、连接串、库名等依赖细节。
+	lower := strings.ToLower(string(raw))
+	for _, leak := range []string{
+		"sql", "dial", "connection", "refused", "postgres", "gorm", "password",
+	} {
+		if strings.Contains(lower, leak) {
+			t.Fatalf("503 响应泄露内部细节 %q: %s", leak, raw)
+		}
+	}
 }

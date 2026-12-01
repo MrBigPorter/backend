@@ -1,6 +1,6 @@
 # Blog 后端 — 设计文档
 
-Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 1 评论与可观测基线大部分已实现**（评论 CRUD、版本化迁移、Request-ID、slog 结构化日志、统一 404/405/panic）；健康检查、优雅关闭、部分 handler 用例与评论冒烟待完成。迭代 0（注册、登录、鉴权、文章 CRUD）已完成；此外用户数据访问收口（`UserPublic` + `repository/`）与一轮审计修复（并发、索引、运行时配置）已归档。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
+Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 1 评论与生产基线已全部实现**（评论 CRUD、版本化迁移、Request-ID、slog 结构化日志、统一 404/405/panic、`/healthz`、优雅关闭与 HTTP 超时），冒烟与测试报告已补齐，已归档（2026-12-02）。迭代 0（注册、登录、鉴权、文章 CRUD）已完成；此外用户数据访问收口（`UserPublic` + `repository/`）与一轮审计修复（并发、索引、运行时配置）已归档。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
 
 ## 文档
 
@@ -48,12 +48,12 @@ openspec show user-auth                      # 查看注册规格
 openspec list                                # 进行中的变更
 ```
 
-当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 已完成并归档（2026-11-29）。`add-post-crud` 已完成并归档（2026-11-30）：规格并入 `openspec/specs/posts/`，5 个文章接口、作者校验与端到端冒烟全部通过。`harden-user-data-access` 已完成并归档（2026-12-01）：`UserPublic` 类型隔离、`repository/` 层与 context 贯通，规格并入 `openspec/specs/user-data-access/`。`fix-audit-findings` 已完成并归档（2026-12-02）：并发丢更新、`(created_at, id)` 索引、gin 运行模式、trusted proxies、启动校验、`make test` 守卫、`.env` 脱管；posts 增量并入 `openspec/specs/posts/`，并新建 `openspec/specs/runtime-hardening/`。迭代 1 的 `add-comments-and-production-baseline` 进行中：评论接口、版本化迁移、迁移测试、测试建库约定、Request-ID、slog 结构化日志与统一 404/405/panic 已实现；健康检查、优雅关闭、部分 handler 用例与评论冒烟待完成。
+当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 已完成并归档（2026-11-29）。`add-post-crud` 已完成并归档（2026-11-30）：规格并入 `openspec/specs/posts/`，5 个文章接口、作者校验与端到端冒烟全部通过。`harden-user-data-access` 已完成并归档（2026-12-01）：`UserPublic` 类型隔离、`repository/` 层与 context 贯通，规格并入 `openspec/specs/user-data-access/`。`fix-audit-findings` 已完成并归档（2026-12-02）：并发丢更新、`(created_at, id)` 索引、gin 运行模式、trusted proxies、启动校验、`make test` 守卫、`.env` 脱管；posts 增量并入 `openspec/specs/posts/`，并新建 `openspec/specs/runtime-hardening/`。迭代 1 的 `add-comments-and-production-baseline` 已完成并归档（2026-12-02）：评论接口、版本化迁移、迁移测试、测试建库约定、Request-ID、slog 结构化日志、统一 404/405/panic、`/healthz`、优雅关闭与 HTTP 超时；规格并入 `openspec/specs/comments/` 与 `openspec/specs/production-baseline/`。
 
 ## 实施状态
 
 - **迭代 0（已归档）**：注册、登录、JWT 鉴权、文章 CRUD 全部完成，对应 `add-user-registration`、`add-user-login`、`add-post-crud`；冒烟与测试报告见 [docs/test-report.md](docs/test-report.md)
-- **迭代 1（进行中）**：评论 CRUD、版本化迁移（`000001_baseline`–`000003_posts_created_at_id`）、Request-ID、slog 结构化日志、统一 404/405/panic 已完成；剩余健康检查、优雅关闭、部分 handler 用例与评论冒烟，见 `openspec/changes/add-comments-and-production-baseline/tasks.md`
+- **迭代 1（已归档，2026-12-02）**：评论 CRUD、版本化迁移（`000001_baseline`–`000003_posts_created_at_id`）、Request-ID、slog 结构化日志、统一 404/405/panic、`/healthz`、优雅关闭与 HTTP 超时已完成，冒烟与测试报告已补齐；规格见 `openspec/specs/comments/` 与 `openspec/specs/production-baseline/`
 - **用户数据访问收口（2026-12-01，已归档）**：`UserPublic` 类型隔离、`repository/` 数据访问层、SQL 列投影与 context 透传；`Preload("User")` 只出现在 `repository/`，规格见 `openspec/specs/user-data-access/`
 - **审计修复（2026-12-02，已归档）**：并发丢更新、`(created_at, id)` 列表索引、gin release 模式、`SetTrustedProxies(nil)`、启动配置校验、`make test` 守卫、`.env` 不再入库；规格并入 `openspec/specs/posts/` 并新建 `openspec/specs/runtime-hardening/`
 - 运行说明见 [docs/runbook.md](docs/runbook.md)；测试结果见 [docs/test-report.md](docs/test-report.md)；每轮更新本文件
@@ -81,8 +81,8 @@ homework4/
 ├── smoke/                   # 端到端冒烟测试（//go:build smoke，需先起服务）
 ├── docs/                    # 设计、运行手册、错误码、测试报告
 ├── openspec/
-│   ├── specs/               # 已归档的能力规格（user-auth、posts、user-data-access、runtime-hardening）
-│   └── changes/             # 进行中与归档的变更（当前 add-comments-and-production-baseline；archive/ 下最新为 2026-12-02-fix-audit-findings）
+│   ├── specs/               # 已归档的能力规格（user-auth、posts、user-data-access、runtime-hardening、comments、production-baseline）
+│   └── changes/             # 进行中与归档的变更（当前无进行中变更；archive/ 下最新为 2026-12-02-add-comments-and-production-baseline）
 ├── Makefile                 # 常用命令：make migrate-up / make test / make test-unit
 ├── docker-compose.yml       # PostgreSQL（后续加 Redis）
 ├── .env.example             # 环境变量模板
@@ -105,4 +105,4 @@ homework4/
 9. [x] `main.go` 装配完成，冒烟通过（201/409/400，见 `docs/test-report.md`）
 10. [x] 按 `docs/api.md` 跑通完整冒烟（登录、文章依赖第 6、7 项）
 
-迭代 1 已把 AutoMigrate 换成版本化迁移，并完成评论、可观测基线、迁移测试与测试建库约定；剩余健康检查、优雅关闭与评论冒烟等，见 `openspec/changes/add-comments-and-production-baseline/tasks.md`。
+迭代 1 已把 AutoMigrate 换成版本化迁移，并完成评论、可观测基线、`/healthz`、优雅关闭、迁移测试与测试建库约定，冒烟与测试报告已补齐，归档见 `openspec/changes/archive/2026-12-02-add-comments-and-production-baseline/tasks.md`。

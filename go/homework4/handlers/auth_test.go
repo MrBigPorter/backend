@@ -92,6 +92,12 @@ func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 
 	gin.SetMode(gin.TestMode) // 关掉 debug 日志，测试输出干净
 
+	// 健康检查直接用 GORM 底层的连接池，和 main 的装配方式一致。
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatalf("获取底层 sql.DB 失败: %v", err)
+	}
+
 	svc := service.NewAuthService(repository.NewUserRepository(conn), "test-secret")
 	postSvc := service.NewPostService(repository.NewPostRepository(conn))
 	commentSvc := service.NewCommentService(repository.NewCommentRepository(conn), repository.NewPostRepository(conn))
@@ -100,6 +106,7 @@ func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 			Auth:    handlers.NewAuthHandler(svc),
 			Post:    handlers.NewPostHandler(postSvc),
 			Comment: handlers.NewCommentHandler(commentSvc),
+			Health:  handlers.NewHealthHandler(sqlDB),
 		},
 		conn,
 		"test-secret",

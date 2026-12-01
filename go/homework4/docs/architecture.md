@@ -56,7 +56,7 @@ homework4/
 职责：根目录只放启动入口和部署文件；每个 Go 包只负责一层；`main` 只做装配，路由集中在 `router/`；`pkg/` 不反向依赖上层；`docs/` 只放文档。
 
 后续迭代增加：
-- 迭代 1（本次）：`migrations/`（`//go:embed` SQL）、`cmd/migrate/`、`Makefile`、`middleware/{requestid,accesslog,recovery}.go`、`pkg/logger/`、`pkg/requestid/`、`handlers/comment*.go`、`service/comment.go`、`models.Comment`；`/healthz` 与优雅关闭落进 `router`/`main`
+- 迭代 1（本次）：`migrations/`（`//go:embed` SQL）、`cmd/migrate/`、`Makefile`、`middleware/{requestid,accesslog,recovery}.go`、`pkg/logger/`、`pkg/requestid/`、`handlers/comment*.go`、`handlers/health.go`、`service/comment.go`、`models.Comment`；`/healthz`（含 2 秒 DB ping）与优雅关闭（`http.Server` 四个超时 + SIGTERM 处理）均已实现，优雅关闭在 `main`（tasks 8.1）
 - 迭代 2：`pkg/apperr`、`pkg/logqueue`、`pkg/counter`
 - 迭代 3：`pkg/cache`（Redis）
 
@@ -130,7 +130,7 @@ compose up
   → db 启动，healthcheck 通过
   → redis 启动，healthcheck 通过
   → 执行迁移（独立 job，或 app 启动时检查版本）
-  → app 启动，/readyz 返回 200
+  → app 启动，/healthz 返回 200（/readyz 拆分留到迭代 6）
   → 接入流量
 ```
 
@@ -147,7 +147,7 @@ compose up
 
 要点：迁移先于 app；未就绪不接流量；关闭必须有超时兜底，不能无限等待。
 
-迭代 1 的目标是「停止接收 → 等待在途请求（10s）→ 关闭数据库 → 退出」，由 tasks 8.1 实现；当前代码仍用 `r.Run`，尚未接入 `http.Server` 与信号处理。异步日志与浏览量 flush 随对应功能（迭代 2）加入，`/readyz` 拆分与指标留到迭代 6。
+迭代 1 的目标是「停止接收 → 等待在途请求（10s）→ 关闭数据库 → 退出」，已由 tasks 8.1 实现：`http.Server` 四个超时 + `signal.NotifyContext` + 10s `Shutdown`，`ErrServerClosed` 视为正常，Shutdown 返回后才关 DB。`/healthz` 由 tasks 5.1 实现（2 秒 DB ping，503/`50301`）；异步日志与浏览量 flush 随对应功能（迭代 2）加入，`/readyz` 拆分与指标留到迭代 6。
 
 ### 3.7 配置与密钥
 

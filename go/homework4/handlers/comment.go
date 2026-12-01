@@ -59,7 +59,7 @@ func (h *CommentHandler) Create(c *gin.Context) {
 			return
 		}
 		logger.FromContext(c.Request.Context()).Error("create comment failed", "err", err)
-		response.Internal(c, "系统出错，请稍后再试")
+		response.Internal(c, "服务器内部错误")
 		return
 	}
 	//返回结果
@@ -82,7 +82,7 @@ func (h *CommentHandler) List(c *gin.Context) {
 			return
 		}
 		logger.FromContext(c.Request.Context()).Error("list comments failed", "err", err)
-		response.Internal(c, "系统出错，请稍后再试")
+		response.Internal(c, "服务器内部错误")
 		return
 	}
 	// 返回结果
@@ -115,7 +115,7 @@ func (h *CommentHandler) Delete(c *gin.Context) {
 			return
 		}
 		logger.FromContext(c.Request.Context()).Error("delete comment failed", "err", err)
-		response.Internal(c, "系统出错，请稍后再试")
+		response.Internal(c, "服务器内部错误")
 		return
 	}
 	// 返回结果

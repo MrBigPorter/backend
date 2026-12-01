@@ -93,7 +93,7 @@ set -a; source .env; set +a            # 可选：先 cp .env.example .env，再
 go build ./...
 make migrate-up                           # 迭代 1 实现后：先迁移
 go run .
-curl -s localhost:8080/healthz            # 迭代 1 实现后可用；未实现前返回 404
+curl -s localhost:8080/healthz            # 迭代 1 已实现：含 2 秒数据库 ping；可用 200，不可用 503
 curl -si -H 'X-Request-ID: trace-123' localhost:8080/api/v1/posts | head -1
 LOG_LEVEL=debug LOG_FORMAT=json go run .  # 临时看调试日志（JSON 输出）
 ```

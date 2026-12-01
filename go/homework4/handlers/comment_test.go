@@ -111,6 +111,8 @@ func TestCreateCommentHandlerBadRequest(t *testing.T) {
 		{"content 超过 1000 字符", commentPath(post.ID), fmt.Sprintf(`{"content":%q}`, strings.Repeat("你", 1001))},
 		{"非法 JSON", commentPath(post.ID), `not-json`},
 		{"空请求体", commentPath(post.ID), ``},
+		// 内容校验先于文章存在性：非法内容 + 不存在的文章仍应是 400，不是 404。
+		{"内容非法且文章不存在", "/api/v1/posts/999999/comments", `{"content":"   "}`},
 	}
 
 	for _, tc := range cases {

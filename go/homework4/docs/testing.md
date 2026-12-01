@@ -113,7 +113,7 @@
 - `23503` 映射：表驱动覆盖文章外键、用户外键、非 PG 错误；确定性 FK 竞态用例（临时 callback/trigger，不用 sleep）返回 404 而不是 500
 - 探针：DB 正常时 healthz 200；关闭 DB 后 healthz 503/50301；免鉴权，带坏 token 仍按探针处理
 - 优雅关闭：SIGTERM 后停止接收新请求、在途请求完成、进程 10s 内退出；`ErrServerClosed` 不记为错误
-- 冒烟：评论流程（发表、公开列表顺序、401、400、404、非作者 403、作者软删除、重复删除 404、删带评论文章 200）、healthz、Request-ID 回显、未知路由 404、错误方法 405
+- 冒烟：评论流程（发表、公开列表顺序、401、400、404、非作者 403、作者软删除、重复删除 404、删带评论文章 200）、healthz（200、坏 token 200、错误方法 405）、Request-ID 回显、未知路由 404、错误方法 405；503 需停库后单跑 `SMOKE_HEALTHZ_DOWN=1 go test -tags smoke -run TestHealthzDatabaseDown ./smoke`
 - 回归：迭代 0 全部用例；登录枚举与冒烟使用固定 `X-Request-ID`，避免响应体随生成值变化
 
 ### 迭代 2 — 文章生命周期

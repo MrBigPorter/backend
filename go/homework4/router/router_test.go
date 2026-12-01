@@ -31,6 +31,10 @@ type stubComment struct{}
 
 func (stubComment) CommentRoutes(_, _ *gin.RouterGroup) {}
 
+type stubHealth struct{}
+
+func (stubHealth) HealthRoutes(*gin.Engine) {}
+
 func newTestEngine(t *testing.T) *gin.Engine {
 	t.Helper()
 
@@ -44,6 +48,7 @@ func newTestEngine(t *testing.T) *gin.Engine {
 		Auth:    stubAuth{},
 		Post:    stubPost{},
 		Comment: stubComment{},
+		Health:  stubHealth{},
 	}, nil, "test-secret")
 }
 
