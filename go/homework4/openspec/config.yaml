@@ -15,6 +15,10 @@ context: |
 #     tasks:
 #       - Break tasks into chunks of max 2 hours
 
+rules:
+  tasks:
+    - 每个新功能/变更的 tasks 必须包含 docs/adversarial-checklist.md 中适用项的验证任务；不适用项写明原因。
+
 # Per-operation guidance (optional)
 # Add advisory guidance for how apply and archive work should be conducted.
 # This is separate from artifact rules above.

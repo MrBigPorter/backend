@@ -41,7 +41,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	}
 
 	// 2. 业务交给 service，handler 不做任何业务判断。
-	user, err := h.auth.Register(req.Username, req.Email, req.Password)
+	user, err := h.auth.Register(c.Request.Context(), req.Username, req.Email, req.Password)
 
 	if err != nil {
 		// 校验失败（用户名格式、邮箱格式、密码长度等）。
@@ -77,7 +77,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	}
 
 	// 2. 登录逻辑全在 service：归一化、查用户、比对密码、版本自增、签发 token。
-	result, err := h.auth.Login(req.Account, req.Password)
+	result, err := h.auth.Login(c.Request.Context(), req.Account, req.Password)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidInput) {
 			response.BadRequest(c, "参数不合法")

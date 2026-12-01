@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,14 +12,23 @@ import (
 	"blog/db"
 	"blog/migrations"
 	"blog/models"
+	"blog/repository"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 )
 
-// newTestAuthService 连接 blog_test、迁移、清空数据，返回可用的 AuthService。
+// authTestEnv 把 service 和底层连接放在一起。
+// 测试既可以通过嵌入的 *AuthService 调业务方法，也可以用 db 直接造数据、查状态。
+type authTestEnv struct {
+	*AuthService
+	db *gorm.DB
+}
+
+// newTestAuthService 连接 blog_test、迁移、清空数据，返回可用的测试环境。
 // 没有设置 TEST_DATABASE_URL 时跳过测试。
-func newTestAuthService(t *testing.T) *AuthService {
+func newTestAuthService(t *testing.T) *authTestEnv {
 	t.Helper()
 
 	dsn := os.Getenv("TEST_DATABASE_URL")
@@ -41,14 +51,17 @@ func newTestAuthService(t *testing.T) *AuthService {
 		conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE")
 	})
 
-	return NewAuthService(conn, "test-secret")
+	return &authTestEnv{
+		AuthService: NewAuthService(repository.NewUserRepository(conn), "test-secret"),
+		db:          conn,
+	}
 }
 
 func TestRegisterSuccess(t *testing.T) {
 	svc := newTestAuthService(t)
 
 	// 输入故意带空格和大写，验证归一化
-	user, err := svc.Register(" Porter ", " Porter@Example.com ", "123456")
+	user, err := svc.Register(context.Background(), " Porter ", " Porter@Example.com ", "123456")
 	if err != nil {
 		t.Fatalf("注册失败: %v", err)
 	}
@@ -71,11 +84,11 @@ func TestRegisterSuccess(t *testing.T) {
 func TestRegisterDuplicateUsername(t *testing.T) {
 	svc := newTestAuthService(t)
 
-	if _, err := svc.Register("porter", "a@example.com", "123456"); err != nil {
+	if _, err := svc.Register(context.Background(), "porter", "a@example.com", "123456"); err != nil {
 		t.Fatalf("第一次注册失败: %v", err)
 	}
 
-	_, err := svc.Register("porter", "b@example.com", "123456")
+	_, err := svc.Register(context.Background(), "porter", "b@example.com", "123456")
 	if !errors.Is(err, ErrUsernameTaken) {
 		t.Fatalf("err = %v, 期望 ErrUsernameTaken", err)
 	}
@@ -85,11 +98,11 @@ func TestRegisterDuplicateUsername(t *testing.T) {
 func TestRegisterDuplicateEmail(t *testing.T) {
 	svc := newTestAuthService(t)
 
-	if _, err := svc.Register("porter", "a@example.com", "123456"); err != nil {
+	if _, err := svc.Register(context.Background(), "porter", "a@example.com", "123456"); err != nil {
 		t.Fatalf("第一次注册失败: %v", err)
 	}
 
-	_, err := svc.Register("porter2", "a@example.com", "123456")
+	_, err := svc.Register(context.Background(), "porter2", "a@example.com", "123456")
 	if !errors.Is(err, ErrEmailTaken) {
 		t.Fatalf("err = %v, 期望 ErrEmailTaken", err)
 	}
@@ -99,11 +112,11 @@ func TestRegisterDuplicateEmail(t *testing.T) {
 func TestRegisterCaseInsensitive(t *testing.T) {
 	svc := newTestAuthService(t)
 
-	if _, err := svc.Register("Porter", "a@example.com", "123456"); err != nil {
+	if _, err := svc.Register(context.Background(), "Porter", "a@example.com", "123456"); err != nil {
 		t.Fatalf("第一次注册失败: %v", err)
 	}
 
-	_, err := svc.Register("porter", "b@example.com", "123456")
+	_, err := svc.Register(context.Background(), "porter", "b@example.com", "123456")
 	if !errors.Is(err, ErrUsernameTaken) {
 		t.Fatalf("err = %v, 期望 ErrUsernameTaken", err)
 	}
@@ -113,11 +126,11 @@ func TestRegisterCaseInsensitive(t *testing.T) {
 func TestRegisterTrimmedVariant(t *testing.T) {
 	svc := newTestAuthService(t)
 
-	if _, err := svc.Register("porter", "a@example.com", "123456"); err != nil {
+	if _, err := svc.Register(context.Background(), "porter", "a@example.com", "123456"); err != nil {
 		t.Fatalf("第一次注册失败: %v", err)
 	}
 
-	_, err := svc.Register(" porter ", "b@example.com", "123456")
+	_, err := svc.Register(context.Background(), " porter ", "b@example.com", "123456")
 	if !errors.Is(err, ErrUsernameTaken) {
 		t.Fatalf("err = %v, 期望 ErrUsernameTaken", err)
 	}
@@ -143,7 +156,7 @@ func TestRegisterInvalidInput(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := svc.Register(tt.username, tt.email, tt.password)
+			_, err := svc.Register(context.Background(), tt.username, tt.email, tt.password)
 			if !errors.Is(err, ErrInvalidInput) {
 				t.Fatalf("err = %v, 期望 ErrInvalidInput", err)
 			}
@@ -174,7 +187,7 @@ func TestRegisterConcurrent(t *testing.T) {
 			defer wg.Done()
 			<-start
 			// 邮箱不同，确保冲突只可能来自 username
-			_, err := svc.Register("porter", fmt.Sprintf("porter%d@example.com", i), "123456")
+			_, err := svc.Register(context.Background(), "porter", fmt.Sprintf("porter%d@example.com", i), "123456")
 			errs <- err
 		}(i)
 	}
@@ -222,7 +235,7 @@ func TestRegisterQueryError(t *testing.T) {
 		t.Fatalf("关闭测试连接失败: %v", err)
 	}
 
-	user, err := svc.Register("tester", "tester@example.com", "123456")
+	user, err := svc.Register(context.Background(), "tester", "tester@example.com", "123456")
 
 	if err == nil {
 		t.Fatal("数据库不可用却返回成功")
@@ -276,12 +289,12 @@ func TestLoginSuccess(t *testing.T) {
 	svc := newTestAuthService(t)
 
 	//注册一个用户
-	if _, err := svc.Register("porter", "porter@example.com", "qweer124"); err != nil {
+	if _, err := svc.Register(context.Background(), "porter", "porter@example.com", "qweer124"); err != nil {
 		t.Fatalf("注册失败: %v", err)
 	}
 
 	//登陆
-	result, err := svc.Login("porter", "qweer124")
+	result, err := svc.Login(context.Background(), "porter", "qweer124")
 	if err != nil {
 		t.Fatalf("登陆失败: %v", err)
 	}
@@ -312,7 +325,7 @@ func TestLoginFail(t *testing.T) {
 	// 连接数据库
 	svc := newTestAuthService(t)
 	//注册账户
-	if _, err := svc.Register("porter", "porter@example.com", "1234qwe"); err != nil {
+	if _, err := svc.Register(context.Background(), "porter", "porter@example.com", "1234qwe"); err != nil {
 		t.Fatalf("注册失败： %v", err)
 	}
 
@@ -331,7 +344,7 @@ func TestLoginFail(t *testing.T) {
 	//循环遍历断言
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := svc.Login(tc.account, tc.password)
+			result, err := svc.Login(context.Background(), tc.account, tc.password)
 			//如果没有报错就说明代码有问题
 			if !errors.Is(err, ErrInvalidCredentials) {
 				t.Fatalf("err = %v, 期望 ErrInvalidCredentials", err)
@@ -348,7 +361,7 @@ func TestLoginVersionIncrement(t *testing.T) {
 	//连接数据库
 	svc := newTestAuthService(t)
 	//1. 注册成功         → 准备用户，版本 0
-	_, err := svc.Register("porter", "porter@sssss.com", "1234qwe")
+	_, err := svc.Register(context.Background(), "porter", "porter@sssss.com", "1234qwe")
 	//注册成功，如果有err就说明失败了
 	if err != nil {
 		t.Fatalf("注册失败: %v", err)
@@ -365,7 +378,7 @@ func TestLoginVersionIncrement(t *testing.T) {
 	}
 
 	//登陆失败后，版本号应该为0，如果不为0，可能是更新版本号有问题
-	_, err = svc.Login("porter", "wrong")
+	_, err = svc.Login(context.Background(), "porter", "wrong")
 	if !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("err = %v 期望ErrInvalidCredentials", err)
 	}
@@ -380,7 +393,7 @@ func TestLoginVersionIncrement(t *testing.T) {
 	}
 
 	//第一次登录成功后，version 应该为 1
-	_, err = svc.Login("porter", "1234qwe")
+	_, err = svc.Login(context.Background(), "porter", "1234qwe")
 	if err != nil {
 		t.Fatalf("第一次登录失败: %v, 期望登录成功", err)
 	}
@@ -395,7 +408,7 @@ func TestLoginVersionIncrement(t *testing.T) {
 	}
 
 	// 再登录一次，版本应继续加到 2
-	_, err = svc.Login("porter", "1234qwe")
+	_, err = svc.Login(context.Background(), "porter", "1234qwe")
 	if err != nil {
 		t.Fatalf("第二次登录失败: %v, 期望登录成功", err)
 	}
@@ -415,7 +428,7 @@ func TestLoginSuccessVariants(t *testing.T) {
 	//连接数据库
 	svc := newTestAuthService(t)
 	//注册新账户
-	if _, err := svc.Register("porter", "porter@example.com", "123qwe"); err != nil {
+	if _, err := svc.Register(context.Background(), "porter", "porter@example.com", "123qwe"); err != nil {
 		t.Fatalf("注册失败： %v", err)
 	}
 
@@ -432,7 +445,7 @@ func TestLoginSuccessVariants(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			//测试登陆成功，如果有失败就是有问题
-			result, err := svc.Login(tc.account, "123qwe")
+			result, err := svc.Login(context.Background(), tc.account, "123qwe")
 			if err != nil {
 				t.Fatalf("登陆失败： %v", err)
 			}
@@ -462,7 +475,7 @@ func TestLoginInvalidInput(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := svc.Login(tc.account, tc.password)
+			result, err := svc.Login(context.Background(), tc.account, tc.password)
 			//测试条件不全必须爆错，没错就是不对
 			if !errors.Is(err, ErrInvalidInput) {
 				t.Fatalf("err = %v 期望 ErrInvalidInput", err)
@@ -481,12 +494,12 @@ func TestLoginPassword72(t *testing.T) {
 	//连接数据库
 	svc := newTestAuthService(t)
 	//注册
-	if _, err := svc.Register("porter", "porter@xxx.com", strings.Repeat("a", 72)); err != nil {
+	if _, err := svc.Register(context.Background(), "porter", "porter@xxx.com", strings.Repeat("a", 72)); err != nil {
 		t.Fatalf("注册失败： %v", err)
 	}
 
 	//使用72位登陆成功，不成功表明错误
-	_, err := svc.Login("porter", strings.Repeat("a", 72))
+	_, err := svc.Login(context.Background(), "porter", strings.Repeat("a", 72))
 	if err != nil {
 		t.Fatalf("登陆失败: %v 期望登陆成功", err)
 	}
@@ -504,7 +517,7 @@ func TestLoginDatabaseError(t *testing.T) {
 		t.Fatalf("关闭测试连接失败: %v", err)
 	}
 
-	result, err := svc.Login("porter", "123456")
+	result, err := svc.Login(context.Background(), "porter", "123456")
 
 	if err == nil {
 		t.Fatal("数据库不可用却返回成功")

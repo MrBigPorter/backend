@@ -1,24 +1,26 @@
 package service
 
 import (
-	"blog/models"
+	"context"
 	"errors"
 
-	"gorm.io/gorm"
+	"blog/models"
+	"blog/repository"
 )
 
-// PostService 承载文章业务：入参校验、作者判断与数据库读写。
+// PostService 承载文章业务：入参校验、作者判断与数据读写。
+// 读写全部通过 PostRepository，service 不再直接持有 *gorm.DB。
 type PostService struct {
-	db *gorm.DB
+	posts repository.PostRepository
 }
 
-// NewPostService 注入数据库连接。
-func NewPostService(db *gorm.DB) *PostService {
-	return &PostService{db: db}
+// NewPostService 注入文章 repository。
+func NewPostService(posts repository.PostRepository) *PostService {
+	return &PostService{posts: posts}
 }
 
 // Create 校验并创建文章，返回带作者信息的文章。
-func (s *PostService) Create(userID uint, title, content string) (*models.Post, error) {
+func (s *PostService) Create(ctx context.Context, userID uint, title, content string) (*models.Post, error) {
 	// 标题 trim 后按字符计 1–200，校验函数返回 trim 后的值
 	newTitle, err := validatePostTitle(title)
 	if err != nil {
@@ -35,46 +37,41 @@ func (s *PostService) Create(userID uint, title, content string) (*models.Post, 
 		Content: content,
 	}
 	// 写库，GORM 会回填 ID 与创建/更新时间
-	if err := s.db.Create(&post).Error; err != nil {
+	if err := s.posts.Create(ctx, &post); err != nil {
 		return nil, err
 	}
 	// 再查一次以加载作者，响应里需要 username
-	if err := s.db.Preload("User").First(&post).Error; err != nil {
-		return nil, err
-	}
-	return &post, nil
-
-}
-
-// List 返回全部文章，最新在前；无数据时返回空切片而不是 nil。
-func (s *PostService) List() ([]models.Post, error) {
-	// 初始化为非 nil 空切片，保证无数据时 JSON 是 []
-	posts := []models.Post{}
-	// 文章与作者分两条 SQL 查询；迭代 0 不分页
-	// 排序：创建时间倒序，时间相同再按 ID 倒序
-	err := s.db.Preload("User").Order("created_at DESC, ID DESC").Find(&posts).Error
-	// 数据库错误原样上抛
+	created, err := s.posts.FindByID(ctx, post.ID)
 	if err != nil {
-		return nil, err
-	}
-	return posts, nil
-}
-
-// Get 公开查询单篇文章；文章不存在返回 ErrPostNotFound。
-func (s *PostService) Get(postID uint) (*models.Post, error) {
-	post := models.Post{}
-	// 带作者一起查；记录不存在映射成业务错误，handler 转 404
-	if err := s.db.Preload("User").First(&post, "id = ?", postID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrPostNotFound
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrCommentNotFound
 		}
 		return nil, err
 	}
-	return &post, nil
+	return created, nil
+}
+
+// List 返回全部文章，最新在前；无数据时返回空切片而不是 nil。
+func (s *PostService) List(ctx context.Context) ([]models.Post, error) {
+	// 排序（created_at DESC, id DESC）与空切片都在 repository 里保证
+	return s.posts.List(ctx)
+}
+
+// Get 公开查询单篇文章；文章不存在返回 ErrPostNotFound。
+func (s *PostService) Get(ctx context.Context, postID uint) (*models.Post, error) {
+	// 带作者一起查；记录不存在映射成业务错误，handler 转 404
+	post, err := s.posts.FindByID(ctx, postID)
+	if errors.Is(err, repository.ErrNotFound) {
+		return nil, ErrPostNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return post, nil
 }
 
 // Update 局部更新文章；判断顺序固定为 400 → 404 → 403。
-func (s *PostService) Update(userID, postID uint, title, content *string) (*models.Post, error) {
+func (s *PostService) Update(ctx context.Context, userID, postID uint, title, content *string) (*models.Post, error) {
 	// 1. 两个字段都没传视为参数错误；传了的字段必须合法
 	// *string 才能区分“没传”（nil）和“传了空串”
 	if title == nil && content == nil {
@@ -96,61 +93,70 @@ func (s *PostService) Update(userID, postID uint, title, content *string) (*mode
 		}
 	}
 
-	// 2. 先查文章：不存在返回 404，优先于作者判断
-	post := models.Post{}
-	err := s.db.Preload("User").First(&post, "id = ?", postID).Error
+	// 2. 先查文章：不存在返回 404，优先于作者判断。
+	//    FindForAuth 只取 id、user_id，权限判断不需要正文和作者详情。
+	existing, err := s.posts.FindForAuth(ctx, postID)
+	if errors.Is(err, repository.ErrNotFound) {
+		return nil, ErrPostNotFound
+	}
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrPostNotFound
-		}
 		return nil, err
 	}
 	// 3. 再判作者：不是作者返回 403
-	if post.UserID != userID {
+	if existing.UserID != userID {
 		return nil, ErrForbidden
 	}
-	// 4. 只覆盖传入的字段，nil 的保持原值
+	// 4. 只把本次传入的字段放进 map：Updates(map) 生成的 SQL 只包含这些列，
+	//    不会像 Save 那样整行写回，避免并发更新不同字段时互相覆盖。
+	updates := map[string]any{}
 	if title != nil {
-		post.Title = newTitle
+		updates["title"] = newTitle
 	}
 	if content != nil {
-		post.Content = *content
+		updates["content"] = content
 	}
-	// 5. 跳过 User 关联，避免 Save 连带写 users 表
-	if err := s.db.Omit("User").Save(&post).Error; err != nil {
+	// 5. WHERE 里再带一次 user_id，防止预查之后文章易主；
+	//    文章若已被并发删除，RowsAffected 为 0，按 404 处理。
+	rows, err := s.posts.UpdateFields(ctx, postID, userID, updates)
+	if err != nil {
 		return nil, err
 	}
-	// 6. 返回已带作者信息的文章
-	return &post, nil
-
+	if rows == 0 {
+		return nil, ErrPostNotFound
+	}
+	// 6. 重新查询，返回更新后的字段和作者信息
+	updated, err := s.posts.FindByID(ctx, postID)
+	if errors.Is(err, repository.ErrNotFound) {
+		return nil, ErrPostNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 // Delete 删除作者本人的文章；文章不存在或已被删除返回 ErrPostNotFound。
-func (s *PostService) Delete(userID, postID uint) error {
-	//1.检查postID -> 不存在 404、数据库错误 返回err
-	post := models.Post{}
-	//文章不存在
-	err := s.db.First(&post, "id = ?", postID).Error
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrPostNotFound
-		}
-		//数据库报错
-		return err
-	}
-	//3.检查文章作者和编辑者是否相同 -> 不同 无权限
-	if post.UserID != userID {
-		return ErrForbidden
-	}
-	//4.文章删除 -> 1.删除失败 返回err，
-	res := s.db.Where("id = ? AND user_id = ?", postID, userID).Delete(&post)
-	if res.Error != nil {
-		return res.Error
-	}
-	// 2.删除RowsAffected到底有没有,文章是空的
-	if res.RowsAffected == 0 {
+func (s *PostService) Delete(ctx context.Context, userID, postID uint) error {
+	// 1. 查文章：不存在 404，数据库错误原样返回
+	existing, err := s.posts.FindForAuth(ctx, postID)
+	if errors.Is(err, repository.ErrNotFound) {
 		return ErrPostNotFound
 	}
-	// 5.返回nil
+	if err != nil {
+		return err
+	}
+	// 2. 非作者 403
+	if existing.UserID != userID {
+		return ErrForbidden
+	}
+	// 3. 条件删除：WHERE 再带一次 user_id，防止判断之后文章易主；
+	//    并发删除导致 RowsAffected 为 0 时按 404 处理。
+	rows, err := s.posts.Delete(ctx, postID, userID)
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return ErrPostNotFound
+	}
 	return nil
 }

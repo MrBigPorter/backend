@@ -21,14 +21,14 @@
 ```
 HTTP 层    handlers/   参数绑定、校验、调 service、组装响应
 业务层     service/    业务规则、事务、作者/角色校验、密码哈希、JWT 签发
-模型层     models/     GORM 模型与关系
-数据层     GORM        SQL 生成与执行（不额外包 repository）
+数据层     repository/ SQL 收口：查询列投影、ErrNotFound 翻译、context 透传
+模型层     models/     GORM 模型与关系；User 含密码，UserPublic 只含公开列
 通用       pkg/        response、apperr、logqueue、counter、cache
 ```
 
-**为什么不做 repository**：GORM 本身就是数据访问层，再包一层在单体项目里通常只是转发，增加文件不理解。将来需要多存储或复杂查询封装时再抽象。
+**为什么有 repository**：迭代 2 之前 service 直接持有 `*gorm.DB`，`Preload("User")` 默认 `SELECT *` 会把 `password` 哈希读进内存，同类查询散落在文章 5 处、评论 2 处。现在 SQL 只出现在 `repository/`：展示查询统一用 `selectUserPublic` 只选 `id`、`username`；`gorm.ErrRecordNotFound` 翻译成 `repository.ErrNotFound`；所有方法接收 `context.Context`，请求取消/超时能传导到 SQL。service 只依赖接口，不感知 GORM。
 
-**依赖方向**：handler → service → models/GORM；pkg 不依赖上层。service 通过 `NewXxxService(db *gorm.DB)` 构造注入，`main` 负责组装。
+**依赖方向**：handler → service → repository → models/GORM；pkg 不依赖上层。service 通过 `NewXxxService(repo)` 构造注入，`main` 负责组装。
 
 ### 2.1 迭代 0 目录结构（子集）
 
@@ -210,7 +210,7 @@ compose up
 
 ```
 RequestID → AccessLog → Recovery → BodyLimit → CORS → RateLimit → [Auth] → Timeout
-          → Handler → Service → GORM → PostgreSQL
+          → Handler → Service → Repository → GORM → PostgreSQL
 ```
 
 | 中间件 | 迭代 | 作用 |
@@ -237,6 +237,7 @@ homework4/
 │   ├── cors.go  ratelimit.go  auth.go  timeout.go
 │   └── metrics.go
 ├── handlers/{auth,post,comment,tag}.go
+├── repository/{errors,user,post,comment}.go
 ├── service/{auth,post,comment,tag}.go
 ├── pkg/
 │   ├── apperr/errors.go  response/response.go

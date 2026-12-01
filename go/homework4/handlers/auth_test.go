@@ -8,6 +8,7 @@ import (
 	"blog/db"
 	"blog/handlers"
 	"blog/migrations"
+	"blog/repository"
 	"blog/router"
 	"blog/service"
 	"encoding/json"
@@ -91,9 +92,9 @@ func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 
 	gin.SetMode(gin.TestMode) // 关掉 debug 日志，测试输出干净
 
-	svc := service.NewAuthService(conn, "test-secret")
-	postSvc := service.NewPostService(conn)
-	commentSvc := service.NewCommentService(conn)
+	svc := service.NewAuthService(repository.NewUserRepository(conn), "test-secret")
+	postSvc := service.NewPostService(repository.NewPostRepository(conn))
+	commentSvc := service.NewCommentService(repository.NewCommentRepository(conn), repository.NewPostRepository(conn))
 	engine := router.New(
 		router.Handlers{
 			Auth:    handlers.NewAuthHandler(svc),

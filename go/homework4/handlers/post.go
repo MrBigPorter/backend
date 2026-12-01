@@ -45,7 +45,7 @@ func (h *PostHandler) Create(c *gin.Context) {
 		return
 	}
 	//创建文章
-	post, err := h.post.Create(userID, req.Title, req.Content)
+	post, err := h.post.Create(c.Request.Context(), userID, req.Title, req.Content)
 	//判断错误类型
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidInput) {
@@ -73,7 +73,7 @@ func (h *PostHandler) Get(c *gin.Context) {
 	}
 
 	//检查文章ID -> 不存在 -> 404，内部报错
-	post, err := h.post.Get(uint(id))
+	post, err := h.post.Get(c.Request.Context(), uint(id))
 	if err != nil {
 		//文章不存在
 		if errors.Is(err, service.ErrPostNotFound) {
@@ -91,7 +91,7 @@ func (h *PostHandler) Get(c *gin.Context) {
 // 获取列表
 func (h *PostHandler) List(c *gin.Context) {
 	//1.调用service
-	posts, err := h.post.List()
+	posts, err := h.post.List(c.Request.Context())
 	//2.只有数据库报错
 	if err != nil {
 		logger.FromContext(c.Request.Context()).Error("get post list failed", "err", err)
@@ -123,7 +123,7 @@ func (h *PostHandler) Update(c *gin.Context) {
 		return
 	}
 	//2.调用service，判断报错类型
-	post, err := h.post.Update(userID, uint(id), req.Title, req.Content)
+	post, err := h.post.Update(c.Request.Context(), userID, uint(id), req.Title, req.Content)
 	if err != nil {
 		//参数不合法
 		if errors.Is(err, service.ErrInvalidInput) {
@@ -163,7 +163,7 @@ func (h *PostHandler) Delete(c *gin.Context) {
 		return
 	}
 	//调用service：文章不存在，无权操作，系统报错
-	err = h.post.Delete(userID, uint(id))
+	err = h.post.Delete(c.Request.Context(), userID, uint(id))
 	if err != nil {
 		if errors.Is(err, service.ErrPostNotFound) {
 			response.NotFound(c, "资源不存在")

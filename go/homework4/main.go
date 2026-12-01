@@ -6,6 +6,7 @@ import (
 	"blog/handlers"
 	"blog/models"
 	"blog/pkg/logger"
+	"blog/repository"
 	"blog/router"
 	"blog/service"
 	"fmt"
@@ -60,14 +61,17 @@ func main() {
 	//    每一层都通过构造函数接收上一层的依赖，自己不负责创建。
 	//    这样测试时可以传入测试库，生产传入真实连接。
 	//登陆注册模块
-	authSvc := service.NewAuthService(dbConn, cfg.JWTSecret)
+	userRepo := repository.NewUserRepository(dbConn)
+	authSvc := service.NewAuthService(userRepo, cfg.JWTSecret)
 	authHandler := handlers.NewAuthHandler(authSvc)
 	//文章模块
-	postSvc := service.NewPostService(dbConn)
+	postRepo := repository.NewPostRepository(dbConn)
+	postSvc := service.NewPostService(postRepo)
 	postHandler := handlers.NewPostHandler(postSvc)
 
 	//评论模块
-	commentSvc := service.NewCommentService(dbConn)
+	commentRepo := repository.NewCommentRepository(dbConn)
+	commentSvc := service.NewCommentService(commentRepo, postRepo)
 	commentHandler := handlers.NewCommentHandler(commentSvc)
 
 	//连接handler
@@ -82,9 +86,8 @@ func main() {
 		router.WithLogger(appLog),
 	)
 
-	// 5. 启动 HTTP 服务。
-	//    r.Run 内部阻塞，直到进程被 Ctrl+C 或 SIGTERM 终止；
-	//    优雅关闭在迭代 1 用 http.Server + Shutdown 实现。
+	// 5. 启动 HTTP 服务（r.Run 内部阻塞）。
+	//    优雅关闭尚未实现，见 tasks 8.1；当前收到 SIGTERM 会直接结束进程。
 	if err := r.Run(fmt.Sprintf(":%d", cfg.Port)); err != nil {
 		appLog.Error("server 退出", "err", err)
 		os.Exit(1)

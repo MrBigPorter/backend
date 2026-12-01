@@ -23,7 +23,7 @@
   export TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable'
   ```
 
-- 必须是 URL 形式。`handlers`、`middleware`、`migrations` 的 helper 会解析它并追加 `search_path`；`host=... user=...` 形式无法解析。
+- 必须是 URL 形式。`handlers`、`repository`、`middleware`、`migrations` 的 helper 会解析它并追加 `search_path`；`host=... user=...` 形式无法解析。
 - **绝不能指向开发库 `blog`**：测试会 `TRUNCATE` 表、`DROP SCHEMA`。
 - 只有环境变量为空时才 `t.Skip`；DSN 写错会直接 `t.Fatalf`，不会静默跳过。`go test` 显示 `ok` 不代表数据库用例真的跑了，用 `-v` 看 `SKIP`。
 
@@ -35,6 +35,7 @@
 |---|---|---|---|---|
 | service | `newTestAuthService` / `newTestPostService` / `newTestCommentService` | `public` | `migrations.Up` | 用例前后 `TRUNCATE comments, posts, users ...` |
 | handlers | `newTestEngine` | `handlers_test` | 删/建 schema 后 `migrations.Up` | 同上 |
+| repository | `newTestEnv` | `repository_test` | 删/建 schema 后 `migrations.Up` | 同上 |
 | middleware | `newTestDB` | `middleware_test` | `CREATE SCHEMA IF NOT EXISTS` + `AutoMigrate(users)` | `TRUNCATE users ...` |
 | migrations | `setupMigrationSchema` | `migrations_test` | 删/建 schema 后 `Up → Down 1 → Up` | `DROP SCHEMA ... CASCADE` |
 
@@ -44,13 +45,13 @@
 
 ### 2.3 建表方式：以迁移为准
 
-- service / handlers / migrations 一律用 `migrations.Up`，和线上执行同一套 SQL；不要用 `AutoMigrate` 建 `users`、`posts`、`comments`，否则外键、索引、CHECK 会和迁移文件漂移。
-- handlers 和 migrations 每次先删/建 schema，避免旧的 AutoMigrate 结构混进迁移 SQL。
+- service / handlers / repository 一律用 `migrations.Up`，和线上执行同一套 SQL；不要用 `AutoMigrate` 建 `users`、`posts`、`comments`，否则外键、索引、CHECK 会和迁移文件漂移。
+- handlers、repository 和 migrations 每次先删/建 schema，避免旧的 AutoMigrate 结构混进迁移 SQL。
 - 唯一例外是 middleware：它只依赖 `users` 表，所以保留 `AutoMigrate(&models.User{})`。新测试如果用到 posts/comments，应改用 `migrations.Up` 并像 handlers 一样重建 schema，不要扩大这个例外。
 
 ### 2.4 清理策略
 
-- service / handlers：每个用例开始前 `TRUNCATE comments, posts, users RESTART IDENTITY CASCADE`，`t.Cleanup` 再清一次。`CASCADE` 处理外键，`RESTART IDENTITY` 让自增 ID 从 1 开始。
+- service / handlers / repository：每个用例开始前 `TRUNCATE comments, posts, users RESTART IDENTITY CASCADE`，`t.Cleanup` 再清一次。`CASCADE` 处理外键，`RESTART IDENTITY` 让自增 ID 从 1 开始。
 - middleware：只清 `users`。
 - migrations：不 `TRUNCATE`，直接删/建整个 schema，结束后 `DROP SCHEMA ... CASCADE`。
 - helper 里的 cleanup 错误是故意忽略的：故障注入用例会主动关掉连接池，这时清理失败是预期行为。
@@ -66,9 +67,16 @@
   - 旧 schema 残留：handlers/migrations 每次重建；middleware 的 `CREATE IF NOT EXISTS` 不会删旧结构，`public` 也一直保留。结构异常时手动 `DROP SCHEMA middleware_test CASCADE`，或重建 `blog_test`。
   - 修改已执行过的迁移不会自动重跑，需要重置对应 schema。
   - 迁移 `dirty=true`：后续 `up` 都会失败。先修 SQL，再用 `cmd/migrate force <version>` 修正（对测试库执行时加 `DATABASE_URL="$TEST_DATABASE_URL"`，scoped schema 要使用带 `search_path` 的 DSN），或者直接删/建 schema。
-- 手动查看：`\dt public.*`、`\dt handlers_test.*`、`\dt middleware_test.*`、`\dt migrations_test.*`，以及对应 schema 里的 `schema_migrations`。
+- 手动查看：`\dt public.*`、`\dt handlers_test.*`、`\dt repository_test.*`、`\dt middleware_test.*`、`\dt migrations_test.*`，以及对应 schema 里的 `schema_migrations`。
 
-### 2.6 其它测试约定
+### 2.6 repository 层测试
+
+- `repository/` 用独立 schema `repository_test`，由 `newTestEnv` 删/建 schema 后跑正式迁移；与 service 的 `public`、handlers 的 `handlers_test` 并行跑也不会互相清表。
+- 每个 repository 方法都要求传 `ctx`。`TestPostRepositoryContextCanceled`、`TestCommentRepositoryContextCanceled` 传入已取消的 context，断言返回 `context.Canceled` 且不返回业务数据。
+- `TestUserQueryOnlySelectsPublicColumns` 用 `db.WithSlogLogger` + `bytes.Buffer` 捕获 SQL：文章和评论的作者查询必须出现 `username`，不能出现 `password`、`email`、`*`。第三个子用例故意用未加投影的 `Preload("User")`，断言检查函数能识别出 `SELECT *`，防止测试本身失效。
+- 数据库故障用例主动关闭连接池，断言错误原样上抛，不被误判成 404/403/400；唯一约束冲突仍保留 `23505`，由 service 映射成业务错误。
+
+### 2.7 其它测试约定
 
 - service 覆盖率目标 ≥ 70%；不带 `TEST_DATABASE_URL` 时数据库用例会 skip，覆盖率会虚低。
 - Redis 不可用时必须走「降级直查 DB」分支，并有测试覆盖（迭代 3 引入 Redis 后生效）。
@@ -187,7 +195,7 @@ cases := []struct {
 }
 for _, tc := range cases {
 	t.Run(tc.name, func(t *testing.T) {
-		_, err := svc.Register(tc.username, "a@b.com", "123456")
+		_, err := svc.Register(context.Background(), tc.username, "a@b.com", "123456")
 		if !errors.Is(err, tc.wantErr) {
 			t.Fatalf("err = %v, want %v", err, tc.wantErr)
 		}
@@ -204,11 +212,12 @@ for _, tc := range cases {
 3. 建连接、执行 `migrations.Up`、`TRUNCATE`，让用例从空表开始（迁移失败用 `t.Fatalf`）；各包的 schema 与 middleware 的 AutoMigrate 例外见 2.2–2.4
 4. `t.Cleanup` 收尾，用例中途失败也能清
 
-参考 `newTestAuthService`（[service/auth_test.go:21](../service/auth_test.go#L21)）和 `newTestEngine`（[handlers/auth_test.go:40](../handlers/auth_test.go#L40)）。
+参考 `newTestAuthService`（[service/auth_test.go:31](../service/auth_test.go#L31)）和 `newTestEngine`（[handlers/auth_test.go:41](../handlers/auth_test.go#L41)）。
 
 ### 5.3 service 层：用真实数据库，不 mock
 
-- 直接 `db.New(TEST_DATABASE_URL)`，不 mock GORM：注册依赖唯一索引，mock 掉就测不到并发冲突
+- 直接 `db.New(TEST_DATABASE_URL)`，把 repository 注入 service，不 mock GORM：注册依赖唯一索引，mock 掉就测不到并发冲突
+- service 测试 helper 返回嵌入 service 的 fixture（如 `authTestEnv{*AuthService; db *gorm.DB}`），既保留 `svc.db` 造数据，也保留 `svc.Register(ctx, ...)` 这类调用点
 - 断言用 `errors.Is`，不比字符串
 - 并发用例：两个 goroutine 同时注册同名，`WaitGroup` 等齐后断言恰好 1 个成功、1 个 `ErrUsernameTaken`，再查 `COUNT(*)=1`；必须带 `-race`
 - 模拟数据库故障：从 `svc.db.DB()` 拿到 `*sql.DB` 后 `Close()`，断言返回错误而不是“可注册”
@@ -238,6 +247,7 @@ engine.ServeHTTP(w, req)
 
 ### 5.6 新增一个测试的步骤
 
+0. 先过 [adversarial-checklist.md](adversarial-checklist.md)：并发 100、数据 10 万、进程被 kill 三问，以及权限、坏输入、依赖故障等适用项；把结论写进对应 tasks，不适用项写明原因
 1. 选层：纯规则 → service；状态码/参数绑定/响应结构 → handler
 2. 复制最近的同类测试，按第四节改名
 3. 用 helper 拿依赖，表驱动列输入

@@ -1,0 +1,114 @@
+package repository
+
+import (
+	"context"
+	"errors"
+
+	"blog/models"
+
+	"gorm.io/gorm"
+)
+
+// PostRepository 收口 posts 表的读写。
+type PostRepository interface {
+	// Create 插入文章；成功后 GORM 会把自增 ID 回填到 post.ID。
+	Create(ctx context.Context, post *models.Post) error
+
+	// FindByID 查单篇文章并带作者（只含 id、username）。
+	// 文章不存在返回 ErrNotFound。
+	FindByID(ctx context.Context, id uint) (*models.Post, error)
+
+	// List 返回全部文章，最新在前，带作者（只含 id、username）。
+	List(ctx context.Context) ([]models.Post, error)
+
+	// FindForAuth 只查 id、user_id，用于 404 和 403 判断。
+	// 不加载作者，也不读正文，减少不必要的数据。
+	FindForAuth(ctx context.Context, id uint) (*models.Post, error)
+
+	// UpdateFields 只更新 updates 里出现的列，返回影响行数。
+	// WHERE 同时带 id 和 user_id，防止预查之后文章易主。
+	UpdateFields(ctx context.Context, id, userID uint, updates map[string]any) (int64, error)
+
+	// Delete 删除作者本人的文章，返回影响行数。
+	Delete(ctx context.Context, id, userID uint) (int64, error)
+}
+
+type postRepository struct {
+	db *gorm.DB
+}
+
+func NewPostRepository(db *gorm.DB) PostRepository {
+	return &postRepository{db: db}
+}
+
+func (r *postRepository) Create(ctx context.Context, post *models.Post) error {
+	return r.db.WithContext(ctx).Create(post).Error
+}
+
+// FindByID 查文章详情，并 Preload 作者。
+// 先给 post.ID 赋值，是为了兼容测试里按 Dest.ID 判断目标的 GORM 回调。
+func (r *postRepository) FindByID(ctx context.Context, id uint) (*models.Post, error) {
+	post := models.Post{ID: id}
+
+	err := r.db.WithContext(ctx).
+		Preload("User", selectUserPublic).
+		First(&post, "id = ?", id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &post, nil
+}
+
+// List 返回全部文章。作者和文章分两条 SQL 查询，迭代 0 不分页。
+func (r *postRepository) List(ctx context.Context) ([]models.Post, error) {
+	posts := []models.Post{}
+
+	// 初始化为非 nil 空切片，保证无数据时 JSON 是 [] 而不是 null。
+	// 排序：创建时间倒序，时间相同再按 ID 倒序。
+	err := r.db.WithContext(ctx).
+		Preload("User", selectUserPublic).
+		Order("created_at DESC, id DESC").
+		Find(&posts).Error
+	if err != nil {
+		return nil, err
+	}
+	return posts, nil
+}
+
+// FindForAuth 只取权限判断需要的两列。
+func (r *postRepository) FindForAuth(ctx context.Context, id uint) (*models.Post, error) {
+	post := models.Post{ID: id}
+
+	err := r.db.WithContext(ctx).
+		Select("id", "user_id").
+		First(&post, "id = ?", id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &post, nil
+}
+
+// UpdateFields 局部更新。updates 里没有的列不会被写回，
+// 避免并发更新不同字段时用旧值覆盖新值。
+func (r *postRepository) UpdateFields(ctx context.Context, id, userID uint, updates map[string]any) (int64, error) {
+	res := r.db.WithContext(ctx).
+		Model(&models.Post{}).
+		Where("id = ? AND user_id = ?", id, userID).
+		Updates(updates)
+	return res.RowsAffected, res.Error
+}
+
+// Delete 删除文章。调用前 service 已经判断过作者，WHERE 再带一次 user_id
+// 是为了防止判断之后文章易主。
+func (r *postRepository) Delete(ctx context.Context, id, userID uint) (int64, error) {
+	res := r.db.WithContext(ctx).
+		Where("id = ? AND user_id = ?", id, userID).
+		Delete(&models.Post{})
+	return res.RowsAffected, res.Error
+}

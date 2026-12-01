@@ -15,7 +15,6 @@ import (
 // RequireAuth 返回鉴权中间件：校验 Bearer token 和用户当前的 token_version。
 // 通过后把 user_id、username 写入上下文，供后续 handler 使用。
 // 失败统一 401「登录已失效，请重新登录」；数据库故障返回 503，不当作未登录。
-// 注意：本轮只实现并测试，尚未挂载到任何业务路由（任务 6.2）。
 func RequireAuth(db *gorm.DB, secret string) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		// 1. 取 Authorization，要求 "Bearer <token>"；缺头或格式不对都算无效。

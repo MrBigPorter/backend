@@ -1,21 +1,31 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"blog/db"
 	"blog/migrations"
 	"blog/models"
+	"blog/repository"
 
 	"gorm.io/gorm"
 )
 
-// newTestPostService 连接 blog_test、迁移、清空数据，返回可用的 PostService。
+// postTestEnv 把 service 和底层连接放在一起。
+// 测试既可以通过嵌入的 *PostService 调业务方法，也可以用 db 直接造数据、注册 GORM 回调。
+type postTestEnv struct {
+	*PostService
+	db *gorm.DB
+}
+
+// newTestPostService 连接 blog_test、迁移、清空数据，返回可用的测试环境。
 // 没有设置 TEST_DATABASE_URL 时跳过测试。
-func newTestPostService(t *testing.T) *PostService {
+func newTestPostService(t *testing.T) *postTestEnv {
 	t.Helper()
 
 	dsn := os.Getenv("TEST_DATABASE_URL")
@@ -37,11 +47,14 @@ func newTestPostService(t *testing.T) *PostService {
 		conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE")
 	})
 
-	return NewPostService(conn)
+	return &postTestEnv{
+		PostService: NewPostService(repository.NewPostRepository(conn)),
+		db:          conn,
+	}
 }
 
 // mustCreateUser 直接写库创建用户，省去走注册流程。
-func mustCreateUser(t *testing.T, svc *PostService, username string) *models.User {
+func mustCreateUser(t *testing.T, env *postTestEnv, username string) *models.User {
 	t.Helper()
 
 	user := models.User{
@@ -49,7 +62,7 @@ func mustCreateUser(t *testing.T, svc *PostService, username string) *models.Use
 		Email:    username + "@example.com",
 		Password: "test-hash",
 	}
-	if err := svc.db.Create(&user).Error; err != nil {
+	if err := env.db.Create(&user).Error; err != nil {
 		t.Fatalf("创建测试用户失败: %v", err)
 	}
 	return &user
@@ -60,10 +73,10 @@ func strPtr(s string) *string {
 }
 
 // mustCreatePost 走 Create 创建文章，失败直接终止测试。
-func mustCreatePost(t *testing.T, svc *PostService, userID uint, title, content string) *models.Post {
+func mustCreatePost(t *testing.T, env *postTestEnv, userID uint, title, content string) *models.Post {
 	t.Helper()
 
-	post, err := svc.Create(userID, title, content)
+	post, err := env.Create(context.Background(), userID, title, content)
 	if err != nil {
 		t.Fatalf("创建测试文章失败: %v", err)
 	}
@@ -75,7 +88,7 @@ func TestCreatePost(t *testing.T) {
 	user := mustCreateUser(t, svc, "porter")
 
 	// 标题带首尾空格、内容带空格和换行，验证 trim 只作用于标题。
-	post, err := svc.Create(user.ID, "  第一篇  ", "  第一行\n第二行  ")
+	post, err := svc.Create(context.Background(), user.ID, "  第一篇  ", "  第一行\n第二行  ")
 	if err != nil {
 		t.Fatalf("创建失败: %v", err)
 	}
@@ -98,7 +111,7 @@ func TestCreatePost(t *testing.T) {
 
 	// 边界：200 个字符的标题可以创建。
 	title200 := strings.Repeat("世", 200)
-	post2, err := svc.Create(user.ID, title200, "内容")
+	post2, err := svc.Create(context.Background(), user.ID, title200, "内容")
 	if err != nil {
 		t.Fatalf("200 字符标题创建失败: %v", err)
 	}
@@ -125,7 +138,7 @@ func TestCreatePostInvalid(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			post, err := svc.Create(user.ID, tt.title, tt.content)
+			post, err := svc.Create(context.Background(), user.ID, tt.title, tt.content)
 			if !errors.Is(err, ErrInvalidInput) {
 				t.Fatalf("err = %v, 期望 ErrInvalidInput", err)
 			}
@@ -149,7 +162,7 @@ func TestListPosts(t *testing.T) {
 	user := mustCreateUser(t, svc, "porter")
 
 	// 空表必须返回非 nil 空切片，序列化才是 []。
-	posts, err := svc.List()
+	posts, err := svc.List(context.Background())
 	if err != nil {
 		t.Fatalf("查询空列表失败: %v", err)
 	}
@@ -164,7 +177,7 @@ func TestListPosts(t *testing.T) {
 	p2 := mustCreatePost(t, svc, user.ID, "第二篇", "内容2")
 	p3 := mustCreatePost(t, svc, user.ID, "第三篇", "内容3")
 
-	posts, err = svc.List()
+	posts, err = svc.List(context.Background())
 	if err != nil {
 		t.Fatalf("查询列表失败: %v", err)
 	}
@@ -188,7 +201,7 @@ func TestGetPost(t *testing.T) {
 	user := mustCreateUser(t, svc, "porter")
 	created := mustCreatePost(t, svc, user.ID, "第一篇", "hello")
 
-	post, err := svc.Get(created.ID)
+	post, err := svc.Get(context.Background(), created.ID)
 	if err != nil {
 		t.Fatalf("查询失败: %v", err)
 	}
@@ -200,7 +213,7 @@ func TestGetPost(t *testing.T) {
 	}
 
 	// 不存在映射成业务错误，不是 404 之外的数据库错误。
-	_, err = svc.Get(99999)
+	_, err = svc.Get(context.Background(), 99999)
 	if !errors.Is(err, ErrPostNotFound) {
 		t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
 	}
@@ -226,7 +239,7 @@ func TestUpdatePostPartial(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			post := mustCreatePost(t, svc, user.ID, "旧标题", "旧内容")
 
-			updated, err := svc.Update(user.ID, post.ID, tt.title, tt.content)
+			updated, err := svc.Update(context.Background(), user.ID, post.ID, tt.title, tt.content)
 			if err != nil {
 				t.Fatalf("更新失败: %v", err)
 			}
@@ -251,6 +264,52 @@ func TestUpdatePostPartial(t *testing.T) {
 	}
 }
 
+func TestUpdatePostConcurrent(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "porter")
+
+	for i := 0; i < 50; i++ {
+		post := mustCreatePost(t, svc, user.ID, "旧标题", "旧内容")
+
+		var wg sync.WaitGroup
+		var errTitle, errContent error
+		start := make(chan struct{})
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errTitle = svc.Update(context.Background(), user.ID, post.ID, strPtr("新标题"), nil)
+		}()
+
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errContent = svc.Update(context.Background(), user.ID, post.ID, nil, strPtr("新内容"))
+		}()
+
+		// 两个 goroutine 都准备好后再同时放行，尽量缩小启动时间差。
+		close(start)
+		wg.Wait()
+
+		if errTitle != nil {
+			t.Fatalf("第 %d 轮更新 title 失败: %v", i, errTitle)
+		}
+		if errContent != nil {
+			t.Fatalf("第 %d 轮更新 content 失败: %v", i, errContent)
+		}
+
+		got, err := svc.Get(context.Background(), post.ID)
+		if err != nil {
+			t.Fatalf("第 %d 轮回查失败: %v", i, err)
+		}
+		if got.Title != "新标题" || got.Content != "新内容" {
+			t.Fatalf("第 %d 轮丢字段: title=%q content=%q, 期望 %q/%q",
+				i, got.Title, got.Content, "新标题", "新内容")
+		}
+	}
+}
+
 func TestUpdatePostInvalid(t *testing.T) {
 	svc := newTestPostService(t)
 	user := mustCreateUser(t, svc, "porter")
@@ -271,7 +330,7 @@ func TestUpdatePostInvalid(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			post := mustCreatePost(t, svc, user.ID, "原标题", "原内容")
 
-			_, err := svc.Update(user.ID, post.ID, tt.title, tt.content)
+			_, err := svc.Update(context.Background(), user.ID, post.ID, tt.title, tt.content)
 			if !errors.Is(err, ErrInvalidInput) {
 				t.Fatalf("err = %v, 期望 ErrInvalidInput", err)
 			}
@@ -293,7 +352,7 @@ func TestUpdatePostForbidden(t *testing.T) {
 	other := mustCreateUser(t, svc, "other")
 	post := mustCreatePost(t, svc, owner.ID, "原标题", "原内容")
 
-	_, err := svc.Update(other.ID, post.ID, strPtr("篡改"), nil)
+	_, err := svc.Update(context.Background(), other.ID, post.ID, strPtr("篡改"), nil)
 	if !errors.Is(err, ErrForbidden) {
 		t.Fatalf("err = %v, 期望 ErrForbidden", err)
 	}
@@ -312,7 +371,7 @@ func TestUpdatePostNotFound(t *testing.T) {
 	user := mustCreateUser(t, svc, "porter")
 
 	// 文章不存在时优先 404，即使请求者也不是作者。
-	_, err := svc.Update(user.ID, 99999, strPtr("新标题"), nil)
+	_, err := svc.Update(context.Background(), user.ID, 99999, strPtr("新标题"), nil)
 	if !errors.Is(err, ErrPostNotFound) {
 		t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
 	}
@@ -326,10 +385,10 @@ func TestDeletePost(t *testing.T) {
 	t.Run("作者删除", func(t *testing.T) {
 		post := mustCreatePost(t, svc, owner.ID, "待删除", "内容")
 
-		if err := svc.Delete(owner.ID, post.ID); err != nil {
+		if err := svc.Delete(context.Background(), owner.ID, post.ID); err != nil {
 			t.Fatalf("删除失败: %v", err)
 		}
-		if _, err := svc.Get(post.ID); !errors.Is(err, ErrPostNotFound) {
+		if _, err := svc.Get(context.Background(), post.ID); !errors.Is(err, ErrPostNotFound) {
 			t.Fatalf("删除后 Get err = %v, 期望 ErrPostNotFound", err)
 		}
 	})
@@ -337,17 +396,17 @@ func TestDeletePost(t *testing.T) {
 	t.Run("非作者删除", func(t *testing.T) {
 		post := mustCreatePost(t, svc, owner.ID, "别人的文章", "内容")
 
-		err := svc.Delete(other.ID, post.ID)
+		err := svc.Delete(context.Background(), other.ID, post.ID)
 		if !errors.Is(err, ErrForbidden) {
 			t.Fatalf("err = %v, 期望 ErrForbidden", err)
 		}
-		if _, err := svc.Get(post.ID); err != nil {
+		if _, err := svc.Get(context.Background(), post.ID); err != nil {
 			t.Fatalf("非作者删除后文章不应消失: %v", err)
 		}
 	})
 
 	t.Run("删除不存在的文章", func(t *testing.T) {
-		err := svc.Delete(owner.ID, 99999)
+		err := svc.Delete(context.Background(), owner.ID, 99999)
 		if !errors.Is(err, ErrPostNotFound) {
 			t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
 		}
@@ -356,10 +415,10 @@ func TestDeletePost(t *testing.T) {
 	t.Run("重复删除", func(t *testing.T) {
 		post := mustCreatePost(t, svc, owner.ID, "重复删除", "内容")
 
-		if err := svc.Delete(owner.ID, post.ID); err != nil {
+		if err := svc.Delete(context.Background(), owner.ID, post.ID); err != nil {
 			t.Fatalf("第一次删除失败: %v", err)
 		}
-		err := svc.Delete(owner.ID, post.ID)
+		err := svc.Delete(context.Background(), owner.ID, post.ID)
 		if !errors.Is(err, ErrPostNotFound) {
 			t.Fatalf("第二次删除 err = %v, 期望 ErrPostNotFound", err)
 		}
@@ -392,7 +451,7 @@ func TestDeletePostConcurrentDelete(t *testing.T) {
 	}
 
 	// 查到文章 → 作者校验通过 → 条件删除影响 0 行 → 兜底返回 404。
-	err = svc.Delete(owner.ID, post.ID)
+	err = svc.Delete(context.Background(), owner.ID, post.ID)
 	if !errors.Is(err, ErrPostNotFound) {
 		t.Fatalf("err = %v, 期望 ErrPostNotFound（RowsAffected == 0）", err)
 	}
@@ -415,7 +474,7 @@ func TestCreatePostRequeryError(t *testing.T) {
 		t.Fatalf("注册查询回调失败: %v", err)
 	}
 
-	post, err := svc.Create(user.ID, "标题", "内容")
+	post, err := svc.Create(context.Background(), user.ID, "标题", "内容")
 	if err == nil {
 		t.Fatal("回查失败却返回成功")
 	}
@@ -450,7 +509,7 @@ func TestUpdatePostSaveError(t *testing.T) {
 		t.Fatalf("注册更新回调失败: %v", err)
 	}
 
-	updated, err := svc.Update(user.ID, post.ID, strPtr("新标题"), nil)
+	updated, err := svc.Update(context.Background(), user.ID, post.ID, strPtr("新标题"), nil)
 	if err == nil {
 		t.Fatal("Save 失败却返回成功")
 	}
@@ -484,7 +543,7 @@ func TestDeletePostDeleteError(t *testing.T) {
 		t.Fatalf("注册删除回调失败: %v", err)
 	}
 
-	err := svc.Delete(owner.ID, post.ID)
+	err := svc.Delete(context.Background(), owner.ID, post.ID)
 	if err == nil {
 		t.Fatal("DELETE 失败却返回成功")
 	}
@@ -517,18 +576,18 @@ func TestPostDatabaseError(t *testing.T) {
 		}
 	}
 
-	_, err = svc.Create(user.ID, "标题", "内容")
+	_, err = svc.Create(context.Background(), user.ID, "标题", "内容")
 	assertDBError("Create", err)
 
-	_, err = svc.List()
+	_, err = svc.List(context.Background())
 	assertDBError("List", err)
 
-	_, err = svc.Get(post.ID)
+	_, err = svc.Get(context.Background(), post.ID)
 	assertDBError("Get", err)
 
-	_, err = svc.Update(user.ID, post.ID, strPtr("新标题"), nil)
+	_, err = svc.Update(context.Background(), user.ID, post.ID, strPtr("新标题"), nil)
 	assertDBError("Update", err)
 
-	err = svc.Delete(user.ID, post.ID)
+	err = svc.Delete(context.Background(), user.ID, post.ID)
 	assertDBError("Delete", err)
 }

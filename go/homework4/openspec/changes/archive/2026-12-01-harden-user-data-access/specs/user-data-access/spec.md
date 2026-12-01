@@ -1,0 +1,53 @@
+# Spec Delta
+
+## Purpose
+
+规定用户数据在展示与认证两条路径上的最小暴露边界：展示查询只拿公开字段，密码只在登录校验时读取，敏感字段不会进入响应。
+
+## ADDED Requirements
+
+### Requirement: 展示型用户数据最小暴露
+
+文章、评论等展示查询 MUST 只加载用户的公开字段（`id`、`username`），MUST NOT 加载 `password`、`token_version` 等内部字段。未来响应需要更多公开字段时，MUST 显式扩展公开投影，而不是退化为整行读取。
+
+#### Scenario: 文章列表只加载公开字段
+
+- **WHEN** 客户端请求文章列表或文章详情
+- **THEN** 响应中的作者只包含 `id` 与 `username`，用户表查询 MUST NOT 选择 `password` 或 `token_version`
+
+#### Scenario: 评论列表只加载公开字段
+
+- **WHEN** 客户端请求某篇文章的评论列表
+- **THEN** 响应中的评论作者只包含 `id` 与 `username`，用户表查询 MUST NOT 选择 `password` 或 `token_version`
+
+### Requirement: 密码仅登录路径可读
+
+只有登录凭据校验 MAY 读取 `password` 哈希；注册查重、文章与评论查询、鉴权 MUST NOT 读取 `password`。注册写入哈希不受此限制。
+
+#### Scenario: 注册查重不读取密码
+
+- **WHEN** 注册请求检查用户名或邮箱是否已存在
+- **THEN** 查询用户表时 MUST NOT 选择 `password` 列
+
+#### Scenario: 登录校验读取密码
+
+- **WHEN** 用户提交账号与密码登录
+- **THEN** 系统 MAY 读取该账号的 `password` 哈希用于 bcrypt 比对，且 MUST NOT 把哈希写入响应或日志
+
+### Requirement: 敏感用户字段不参与序列化
+
+`User` 的 `password` 与 `token_version` MUST NOT 出现在任何 JSON 响应中；即使未来某处直接序列化用户模型，JSON 也必须省略这两个字段。
+
+#### Scenario: 直接序列化用户模型
+
+- **WHEN** `models.User` 被 `json.Marshal` 序列化
+- **THEN** 结果 MUST NOT 包含 `password` 或 `token_version` 字段
+
+### Requirement: 数据库查询携带请求上下文
+
+service 与数据访问层的数据库查询 MUST 使用请求的 `context.Context`；请求被取消或超时 MUST 中止对应查询，而不是继续占用数据库连接。
+
+#### Scenario: 请求取消后查询中止
+
+- **WHEN** 调用方传入已取消的 context 发起文章查询
+- **THEN** 查询返回 context 取消错误，且不返回业务数据
