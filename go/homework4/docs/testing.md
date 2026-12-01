@@ -11,16 +11,68 @@
 | 基准 | `go test -bench` + `b.RunParallel` | 中间件附加开销、热点查询 | 性能相关改动 |
 | 冒烟 | `go test -tags smoke ./smoke`（需先起服务） / Postman | 端到端业务流 | 每轮结束 |
 
-## 二、测试环境
+## 二、测试环境与数据库约定
 
-- 独立库 `blog_test`，通过 `TEST_DATABASE_URL` 指定
-- `go test ./...` 会并行跑各包，因此每个测试包用独立 schema：service 用 `public`，handler 用 `handlers_test`，互不干扰；迁移测试临时建 `migrations_test`
-- 迭代 1 起测试建库改用 `migrations.Up`（真实 SQL），不再用 AutoMigrate；handler/service helper 在各自 schema 内执行迁移，`middleware` 只用到 `users` 表可继续 AutoMigrate
-- 每个测试前 `TRUNCATE comments, posts, users RESTART IDENTITY CASCADE`，`t.Cleanup` 清理；迁移测试清理时 `DROP SCHEMA`
-- 默认命令：`go test ./... -race`；带测试库的完整命令、跳过与排错见 [runbook.md](runbook.md) 测试节
-- 每轮实际执行结果（用例、请求、响应、结论）记录在 `docs/test-report.md`
-- service 覆盖率目标 ≥ 70%
-- Redis 不可用时必须走"降级直查 DB"分支，并有测试覆盖
+测试连真实 PostgreSQL（独立库 `blog_test`），不 mock。本节是数据库相关约定的权威说明；建库、跑测试等命令见 [runbook.md](runbook.md) 第二节。
+
+### 2.1 库与 DSN
+
+- 只连独立库 `blog_test`，用 `TEST_DATABASE_URL` 指定：
+
+  ```bash
+  export TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable'
+  ```
+
+- 必须是 URL 形式。`handlers`、`middleware`、`migrations` 的 helper 会解析它并追加 `search_path`；`host=... user=...` 形式无法解析。
+- **绝不能指向开发库 `blog`**：测试会 `TRUNCATE` 表、`DROP SCHEMA`。
+- 只有环境变量为空时才 `t.Skip`；DSN 写错会直接 `t.Fatalf`，不会静默跳过。`go test` 显示 `ok` 不代表数据库用例真的跑了，用 `-v` 看 `SKIP`。
+
+### 2.2 一个库，多个 schema
+
+`go test ./...` 默认并行跑不同包。service 用默认 `public`，其他包各自换 schema，避免同时 `TRUNCATE` 互相删数据。
+
+| 包 | 入口 helper | schema | 建表 | 清理 |
+|---|---|---|---|---|
+| service | `newTestAuthService` / `newTestPostService` / `newTestCommentService` | `public` | `migrations.Up` | 用例前后 `TRUNCATE comments, posts, users ...` |
+| handlers | `newTestEngine` | `handlers_test` | 删/建 schema 后 `migrations.Up` | 同上 |
+| middleware | `newTestDB` | `middleware_test` | `CREATE SCHEMA IF NOT EXISTS` + `AutoMigrate(users)` | `TRUNCATE users ...` |
+| migrations | `setupMigrationSchema` | `migrations_test` | 删/建 schema 后 `Up → Down 1 → Up` | `DROP SCHEMA ... CASCADE` |
+
+- `schema_migrations` 也在各自 schema 里，所以迁移测试不会改到 `public` 的版本记录；middleware 用 AutoMigrate，没有这张表。
+- `db` 包只连库执行 `pg_class` 查询，不建表也不写数据，不参与 schema 隔离。
+- 除 service 外，新测试包不要再占用 `public`。同一包内的数据库用例不要加 `t.Parallel()`，它们共享一个 schema，会互相清表。
+
+### 2.3 建表方式：以迁移为准
+
+- service / handlers / migrations 一律用 `migrations.Up`，和线上执行同一套 SQL；不要用 `AutoMigrate` 建 `users`、`posts`、`comments`，否则外键、索引、CHECK 会和迁移文件漂移。
+- handlers 和 migrations 每次先删/建 schema，避免旧的 AutoMigrate 结构混进迁移 SQL。
+- 唯一例外是 middleware：它只依赖 `users` 表，所以保留 `AutoMigrate(&models.User{})`。新测试如果用到 posts/comments，应改用 `migrations.Up` 并像 handlers 一样重建 schema，不要扩大这个例外。
+
+### 2.4 清理策略
+
+- service / handlers：每个用例开始前 `TRUNCATE comments, posts, users RESTART IDENTITY CASCADE`，`t.Cleanup` 再清一次。`CASCADE` 处理外键，`RESTART IDENTITY` 让自增 ID 从 1 开始。
+- middleware：只清 `users`。
+- migrations：不 `TRUNCATE`，直接删/建整个 schema，结束后 `DROP SCHEMA ... CASCADE`。
+- helper 里的 cleanup 错误是故意忽略的：故障注入用例会主动关掉连接池，这时清理失败是预期行为。
+- 同一个 schema 同时只能跑一组测试。不要并行执行两次 `go test ./service`，也不要在 service 测试期间手动 TRUNCATE/migrate `public`。
+- 进程被强杀时 cleanup 可能没执行，残留数据要手动清（命令见 [runbook.md](runbook.md) 2.5）。
+
+### 2.5 运行、跳过与排错
+
+- 完整命令：`TEST_DATABASE_URL='...' go test -race -count=1 ./...`。`-race` 必开，`-count=1` 避免使用缓存。
+- 包默认并行，正确性靠 schema 隔离，不靠串行。机器慢或日志太乱时可以加 `-p 1`，约定不变。
+- 没有数据库用例却显示 `ok`：检查环境变量是否为空，或加 `-v` 看是否 `SKIP`。`make test` 不带环境变量时同样会跳过。
+- 常见问题：
+  - 旧 schema 残留：handlers/migrations 每次重建；middleware 的 `CREATE IF NOT EXISTS` 不会删旧结构，`public` 也一直保留。结构异常时手动 `DROP SCHEMA middleware_test CASCADE`，或重建 `blog_test`。
+  - 修改已执行过的迁移不会自动重跑，需要重置对应 schema。
+  - 迁移 `dirty=true`：后续 `up` 都会失败。先修 SQL，再用 `cmd/migrate force <version>` 修正（对测试库执行时加 `DATABASE_URL="$TEST_DATABASE_URL"`，scoped schema 要使用带 `search_path` 的 DSN），或者直接删/建 schema。
+- 手动查看：`\dt public.*`、`\dt handlers_test.*`、`\dt middleware_test.*`、`\dt migrations_test.*`，以及对应 schema 里的 `schema_migrations`。
+
+### 2.6 其它测试约定
+
+- service 覆盖率目标 ≥ 70%；不带 `TEST_DATABASE_URL` 时数据库用例会 skip，覆盖率会虚低。
+- Redis 不可用时必须走「降级直查 DB」分支，并有测试覆盖（迭代 3 引入 Redis 后生效）。
+- 每轮实际执行结果（用例、请求、响应、结论）记录在 [test-report.md](test-report.md)。
 
 ## 三、各迭代测试用例
 
@@ -149,10 +201,10 @@ for _, tc := range cases {
 
 1. `t.Helper()`：失败行号指向调用处，而不是 helper 内部
 2. 读 `TEST_DATABASE_URL`，为空就 `t.Skip`，保证没配环境也能 `go test`
-3. 建连接、执行 `migrations.Up`、`TRUNCATE`，让用例从空表开始（迁移失败用 `t.Fatalf`）
+3. 建连接、执行 `migrations.Up`、`TRUNCATE`，让用例从空表开始（迁移失败用 `t.Fatalf`）；各包的 schema 与 middleware 的 AutoMigrate 例外见 2.2–2.4
 4. `t.Cleanup` 收尾，用例中途失败也能清
 
-参考 `newTestAuthService`（[service/auth_test.go:20](../service/auth_test.go#L20)）和 `newTestEngine`（[handlers/auth_test.go:39](../handlers/auth_test.go#L39)）。
+参考 `newTestAuthService`（[service/auth_test.go:21](../service/auth_test.go#L21)）和 `newTestEngine`（[handlers/auth_test.go:40](../handlers/auth_test.go#L40)）。
 
 ### 5.3 service 层：用真实数据库，不 mock
 

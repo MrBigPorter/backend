@@ -7,7 +7,7 @@ package handlers_test
 import (
 	"blog/db"
 	"blog/handlers"
-	"blog/models"
+	"blog/migrations"
 	"blog/router"
 	"blog/service"
 	"encoding/json"
@@ -34,8 +34,9 @@ type apiResponse struct {
 // 返回 *gin.Engine 和 *gorm.DB，后者给需要制造数据库故障的用例使用。
 //
 // 隔离说明：`go test ./...` 会并行跑不同包，service 包的集成测试也用同一个
-// blog_test 库并 TRUNCATE users 表，两个包同时跑会互相删数据。
-// 所以这里把 handler 测试的 users 表放进独立 schema，彼此看不见。
+// blog_test 库并 TRUNCATE comments/posts/users，两个包同时跑会互相删数据。
+// 所以这里把 handler 测试的表放进独立 schema，彼此看不见。
+// 建表走 migrations.Up，和线上用同一套 SQL。
 func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 	t.Helper()
 
@@ -51,7 +52,11 @@ func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 	if err != nil {
 		t.Fatalf("连接测试数据库失败: %v", err)
 	}
-	if err := admin.Exec("CREATE SCHEMA IF NOT EXISTS " + schema).Error; err != nil {
+	// 先删旧 schema：之前 AutoMigrate 可能留下旧结构，不能和迁移 SQL 混用。
+	if err := admin.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE").Error; err != nil {
+		t.Fatalf("清理测试 schema 失败: %v", err)
+	}
+	if err := admin.Exec("CREATE SCHEMA " + schema).Error; err != nil {
 		t.Fatalf("创建测试 schema 失败: %v", err)
 	}
 	if sqlDB, err := admin.DB(); err == nil {
@@ -66,12 +71,13 @@ func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
 
+	if err := migrations.Up(u.String()); err != nil {
+		t.Fatalf("执行迁移失败: %v", err)
+	}
+
 	conn, err := db.New(u.String())
 	if err != nil {
 		t.Fatalf("连接测试数据库失败: %v", err)
-	}
-	if err := conn.AutoMigrate(&models.User{}, &models.Post{}, &models.Comment{}); err != nil {
-		t.Fatalf("迁移测试表失败: %v", err)
 	}
 
 	// 每个用例从空表开始，避免互相污染。

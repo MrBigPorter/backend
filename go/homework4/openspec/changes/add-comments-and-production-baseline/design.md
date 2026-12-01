@@ -8,7 +8,7 @@
 - 现有 `users`、`posts` 由 AutoMigrate 建出：时间列可空；索引名为 `idx_users_username`、`idx_users_email`、`idx_posts_user_id`；外键 `fk_posts_user`；`users.token_version` 为 `bigint NOT NULL DEFAULT 0`。
 - `PostService.Delete` 是**硬删除**（`Delete(&post)`），因此评论表若不带级联，删除有评论的文章会触发外键错误并返回 500。
 - 鉴权中间件已挂到文章写路由；service 通过 `NewXxxService(db)` 注入，handler 只映射哨兵错误；统一响应在 `pkg/response`。
-- 测试用真实 PostgreSQL：service 测试在 `public` schema，handler 测试用独立 schema `handlers_test`（`search_path`），均以 `AutoMigrate + TRUNCATE` 起步。
+- 测试用真实 PostgreSQL：service 测试在 `public`，handlers/middleware/migrations 分别用 `handlers_test`/`middleware_test`/`migrations_test`（`search_path` 隔离）；service/handlers/migrations 用 `migrations.Up` 建表，middleware 只依赖 `users`、仍用 `AutoMigrate`。
 - `config.Load` 只校验 `JWT_SECRET` 非空；文档中「≥32 字节、prod 拒绝默认值」尚未实现（既有偏差，本变更不扩大）。
 
 ## Goals / Non-Goals

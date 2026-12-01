@@ -510,13 +510,16 @@ TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable
 ok  	blog/db	1.661s
 ok  	blog/handlers	35.167s
 ok  	blog/middleware	2.292s
+ok  	blog/migrations	1.564s
 ok  	blog/pkg/logger	1.446s
 ok  	blog/pkg/token	1.449s
 ok  	blog/router	1.624s
 ok  	blog/service	18.373s
 ```
 
-无 `DATA RACE`。本轮新增覆盖：
+无 `DATA RACE`。业务表测试建表统一走 `migrations.Up`：service 的 auth/post/comment helper 清空 `comments, posts, users`；handler 每次重建 `handlers_test` schema 后跑迁移；middleware 只依赖 `users`，仍在独立 schema 中用 `AutoMigrate`。
+
+本轮新增覆盖：
 
 | 层 | 测试 | 覆盖点 | 结果 |
 |---|---|---|---|
@@ -542,6 +545,7 @@ ok  	blog/service	18.373s
 | `service` | `TestMapCommentCreateError` | 文章外键 → `ErrPostNotFound`；用户外键、23505、非 PG 错误原样返回；包装错误可识别（6 个子用例） | PASS |
 | `service` | `TestMapCommentCreateErrorWithRealForeignKey` | 真实约束名验证文章/用户外键区分 | PASS |
 | `service` | `TestCreateCommentMapsForeignKeyRace` | GORM 回调模拟「查完文章后被删」，返回 `ErrPostNotFound` | PASS |
+| `migrations` | `TestMigrationUpDownUp` | 独立 schema `migrations_test`：表、级联外键、4 个索引、2 个 CHECK、`status` 默认值；up → down 1 → up | PASS |
 
 ### 12.2 手工验证
 
@@ -599,4 +603,4 @@ SMOKE_BASE_URL=http://localhost:8080 go test -tags smoke -count=1 -v ./smoke
 - SQL 日志暂不带 `request_id`：service 尚未接收 `context.Context`，列为迭代 2。
 - prod `LOG_LEVEL=warn` 会隐藏 2xx 访问日志；需要全量访问日志时临时设 `LOG_LEVEL=info`。
 - panic 的 HTTP 路径未放进 curl 冒烟（需要专门路由），由 `router`/`middleware` 自动化测试覆盖。
-- `/healthz`、优雅关闭、迁移测试与评论冒烟仍未实现，见 tasks.md 第 3、5、8、9 节。
+- `/healthz`、优雅关闭与评论冒烟仍未实现，见 tasks.md 第 5、8、9 节。

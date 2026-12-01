@@ -217,15 +217,7 @@ go run ./cmd/migrate -url "$TEST_DATABASE_URL" up
 
 ### 2.5 并行隔离说明
 
-`go test ./...` 会**并行跑不同包**。两个包都连 `blog_test`，靠 schema 分开：
-
-| 包 | schema | 表 |
-|---|---|---|
-| `service` | `public`（默认） | `users`、`posts`、`comments` |
-| `handlers` | `handlers_test` | `users`、`posts`、`comments` |
-| `migrations` | 临时 `migrations_test` | `users`、`posts`、`comments`、`schema_migrations` |
-
-每个用例开始前 `TRUNCATE comments, posts, users RESTART IDENTITY CASCADE`，结束再清一次，所以同包内、跨包都不会互相污染。迭代 1 起建表改由 `migrations.Up` 完成，不再使用 AutoMigrate（`middleware` 测试只用到 `users`，仍可单独 AutoMigrate）。
+`go test ./...` 会**并行跑不同包**，靠 schema 隔离：`service` 用 `public`，`handlers` 用 `handlers_test`，`middleware` 用 `middleware_test`，`migrations` 用 `migrations_test`。各包的建表方式、清理策略与排错约定以 [testing.md](testing.md) 2.2–2.5 为准。
 
 > ⚠️ 测试会清表。**绝对不要**把 `TEST_DATABASE_URL` 指向开发库 `blog`。
 > 测试残留数据可手动清：`docker exec blog-db psql -U blog -d blog_test -c 'TRUNCATE comments, posts, users RESTART IDENTITY CASCADE;'`
@@ -236,6 +228,8 @@ go run ./cmd/migrate -url "$TEST_DATABASE_URL" up
 docker exec -it blog-db psql -U blog -d blog_test
 \dt public.*          # service 测试的表
 \dt handlers_test.*   # handler 测试的表
+\dt middleware_test.* # 中间件测试的表
+\dt migrations_test.* # 迁移测试的表（测试结束后会被 DROP，通常看不到）
 ```
 
 ### 2.7 覆盖率

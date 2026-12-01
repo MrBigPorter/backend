@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"blog/db"
+	"blog/migrations"
 	"blog/models"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -29,15 +30,15 @@ func newTestAuthService(t *testing.T) *AuthService {
 	if err != nil {
 		t.Fatalf("连接测试库失败: %v", err)
 	}
-	if err := conn.AutoMigrate(&models.User{}); err != nil {
-		t.Fatalf("迁移失败: %v", err)
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行迁移失败: %v", err)
 	}
-	// posts 表有外键指向 users，用 CASCADE 一起清
-	if err := conn.Exec("TRUNCATE TABLE users RESTART IDENTITY CASCADE").Error; err != nil {
+	// 文章/评论表都有外键指向 users，用 CASCADE 一起清
+	if err := conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
 		t.Fatalf("清理测试数据失败: %v", err)
 	}
 	t.Cleanup(func() {
-		conn.Exec("TRUNCATE TABLE users RESTART IDENTITY CASCADE")
+		conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE")
 	})
 
 	return NewAuthService(conn, "test-secret")

@@ -1,6 +1,6 @@
 # Blog 后端 — 设计文档
 
-Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 1 评论与可观测基线已实现**（评论 CRUD、版本化迁移、Request-ID、slog 结构化日志、统一 404/405/panic）；健康检查、优雅关闭与迁移测试待完成。迭代 0（注册、登录、鉴权、文章 CRUD）已完成。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
+Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 1 评论与可观测基线已实现**（评论 CRUD、版本化迁移、Request-ID、slog 结构化日志、统一 404/405/panic）；健康检查、优雅关闭、部分 handler 用例与评论冒烟待完成。迭代 0（注册、登录、鉴权、文章 CRUD）已完成。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
 
 ## 文档
 
@@ -14,7 +14,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 | [docs/api.md](docs/api.md) | 接口清单、请求/响应、冒烟脚本 |
 | [docs/errors.md](docs/errors.md) | 全局错误码、401 两种语义、登录/鉴权错误矩阵 |
 | [docs/testing.md](docs/testing.md) | 测试分层与每轮测试用例 |
-| [docs/test-report.md](docs/test-report.md) | 迭代 0 注册、请求体上限、JWT、登录与文章 CRUD 测试报告（用例、实际响应、结果） |
+| [docs/test-report.md](docs/test-report.md) | 迭代 0–1 注册、登录、文章、评论与生产基线的测试报告（用例、实际响应、结果） |
 | [docs/roadmap.md](docs/roadmap.md) | 迭代路线与交付节点 |
 
 ## 快速开始
@@ -39,7 +39,7 @@ openspec show user-auth                      # 查看注册规格
 openspec list                                # 进行中的变更
 ```
 
-当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 已完成并归档（2026-11-29）。`add-post-crud` 已完成并归档（2026-11-30）：规格并入 `openspec/specs/posts/`，5 个文章接口、作者校验与端到端冒烟全部通过。迭代 1 的 `add-comments-and-production-baseline` 进行中：评论接口、版本化迁移、Request-ID、slog 结构化日志与统一 404/405/panic 已实现；健康检查、优雅关闭与迁移测试待完成。
+当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 已完成并归档（2026-11-29）。`add-post-crud` 已完成并归档（2026-11-30）：规格并入 `openspec/specs/posts/`，5 个文章接口、作者校验与端到端冒烟全部通过。迭代 1 的 `add-comments-and-production-baseline` 进行中：评论接口、版本化迁移、迁移测试、测试建库约定、Request-ID、slog 结构化日志与统一 404/405/panic 已实现；健康检查、优雅关闭、部分 handler 用例与评论冒烟待完成。
 
 ## 实施状态
 
@@ -52,7 +52,7 @@ openspec list                                # 进行中的变更
 - 已完成（2026-11-29，登录第 7 阶段·验收）：全量 `go test -race ./...` 通过；枚举时间中位数 51.134 ms vs 51.235 ms；`token_version` 注册后 0 → 失败登录 0 → 两次成功登录 1、2
 - **登录（已归档，2026-11-29）**：OpenSpec 变更 `add-user-login` 已并入 `openspec/specs/user-auth/`（15 条需求）；登录、单端 token、鉴权中间件与错误矩阵完成，生产代码按 tasks 分阶段实现，测试由你编写、助手 review
 - **文章 CRUD（已归档，2026-11-30）**：`service/post.go` 5 个方法 + 13 个 service 测试（`post.go` 覆盖率 100%）、`handlers/post*.go` 5 个 handler 与 DTO、`router` 公开/受保护分组、`main` 装配；handler 测试覆盖 201/200/400/401/403/404/500/503；冒烟第 8 条文章流程通过。详见 [docs/test-report.md](docs/test-report.md) 第十节
-- **迭代 1（评论与可观测基线，2026-12-01）**：`models.Comment` + 状态常量、`service/comment.go`（Create/ListByPost/Delete）、`handlers/comment*.go` 三个接口与 DTO、路由与 `main` 装配；`migrations/`（baseline + comments）、`cmd/migrate` 与 `Makefile` 迁移命令；`main` 去掉 AutoMigrate，启动时校验迁移。可观测：`pkg/logger`、`pkg/requestid`、Request-ID/AccessLog/Recovery 中间件、响应体 `request_id`、GORM `NewSlogLogger`、统一 404/405/panic 与 `40500`、评论 `23503` 映射。测试：logger/requestid/accesslog/recovery/router/db/23503 单测与全量回归全绿，冒烟新增 404/405 与 Request-ID 断言；详见 [docs/test-report.md](docs/test-report.md) 第十二节。剩余：迁移测试、handler 500/旧 token 用例、healthz、优雅关闭、评论冒烟。审核、评论分页、楼中楼、点赞、敏感词等非目标已登记在 [docs/roadmap.md](docs/roadmap.md)「评论后续项」
+- **迭代 1（评论与可观测基线，2026-12-01）**：`models.Comment` + 状态常量、`service/comment.go`（Create/ListByPost/Delete）、`handlers/comment*.go` 三个接口与 DTO、路由与 `main` 装配；`migrations/`（baseline + comments）、`cmd/migrate` 与 `Makefile` 迁移命令；`main` 去掉 AutoMigrate，启动时校验迁移。可观测：`pkg/logger`、`pkg/requestid`、Request-ID/AccessLog/Recovery 中间件、响应体 `request_id`、GORM `NewSlogLogger`、统一 404/405/panic 与 `40500`、评论 `23503` 映射。测试：logger/requestid/accesslog/recovery/router/db/23503 单测、迁移测试与全量回归全绿；测试建库约定见 [docs/testing.md](docs/testing.md) 第二节；冒烟新增 404/405 与 Request-ID 断言；详见 [docs/test-report.md](docs/test-report.md) 第十二节。剩余：handler 500/旧 token 用例、healthz、优雅关闭、评论冒烟。审核、评论分页、楼中楼、点赞、敏感词等非目标已登记在 [docs/roadmap.md](docs/roadmap.md)「评论后续项」
 - 运行说明见 [docs/runbook.md](docs/runbook.md)；测试结果见 [docs/test-report.md](docs/test-report.md)；每轮更新本文件
 
 ## 目录结构
@@ -101,4 +101,4 @@ homework4/
 9. [x] `main.go` 装配完成，冒烟通过（201/409/400，见 `docs/test-report.md`）
 10. [x] 按 `docs/api.md` 跑通完整冒烟（登录、文章依赖第 6、7 项）
 
-迭代 1 已把 AutoMigrate 换成版本化迁移，并完成评论与可观测基线；剩余健康检查、优雅关闭与迁移测试，见 `openspec/changes/add-comments-and-production-baseline/tasks.md`。
+迭代 1 已把 AutoMigrate 换成版本化迁移，并完成评论、可观测基线、迁移测试与测试建库约定；剩余健康检查、优雅关闭与评论冒烟等，见 `openspec/changes/add-comments-and-production-baseline/tasks.md`。

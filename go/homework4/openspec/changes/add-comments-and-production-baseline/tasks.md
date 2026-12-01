@@ -21,9 +21,9 @@
 
 ## 3. 迁移测试与测试建库
 
-- [ ] 3.1 新增 `migrations/migrate_test.go`：独立 schema 校验表/索引/外键/CHECK，执行 up → down 1 → up；验证方式：`TEST_DATABASE_URL=... go test -race -count=1 ./migrations` 通过
-- [ ] 3.2 service/handler 测试 helper 改用 `migrations.Up`，`TRUNCATE` 改为 `comments, posts, users`；验证方式：现有 auth/post 测试全绿
-- [ ] 3.3 记录测试建库约定到 `docs/testing.md`；验证方式：文档描述与 helper 实际行为一致
+- [x] 3.1 新增 `migrations/migrate_test.go`：独立 schema 校验表/索引/外键/CHECK，执行 up → down 1 → up；验证方式：`TEST_DATABASE_URL=... go test -race -count=1 ./migrations` 通过
+- [x] 3.2 service/handler 测试 helper 改用 `migrations.Up`，`TRUNCATE` 改为 `comments, posts, users`；验证方式：现有 auth/post 测试全绿
+- [x] 3.3 记录测试建库约定到 `docs/testing.md`（见 testing.md §二）；验证方式：文档描述与 helper 实际行为一致
 
 ## 4. Request-ID、结构化日志与统一错误出口
 
@@ -80,7 +80,7 @@
   - `make migrate-up` → `version=2 dirty=false`；`down 1 → version=1 → up → version=2` 往返通过；`\d comments` 与 design §4 一致。
   - `TEST_DATABASE_URL=... go test -race -p 1 ./service ./handlers` 全绿（service 18.3s，handlers 35.8s）。
   - 冒烟 8 条全 PASS；评论接口手动流程：401 / 201 / 列表 / 非作者 403 / 作者 200 / 软删除后列表 `[]`，数据库 `deleted_at` 已写入。
-- 待办：`migrations/migrate_test.go`、service/handler helper 全量切 `migrations.Up`、handler 500/坏 token/旧 token 用例、健康检查、优雅关闭、评论冒烟与测试报告剩余章节。
+- 待办：handler 500/坏 token/旧 token 用例、健康检查、优雅关闭、评论冒烟与测试报告剩余章节。
 
 ## 进度记录（2026-12-01，可观测基线）
 
@@ -88,6 +88,13 @@
 - 测试：`pkg/logger`、`middleware`（Request-ID/AccessLog/Recovery）、`router`（404/405/panic）、`db`（占位符/慢查询/错误）、`service`（`23503` 表驱动 + 真实外键 + 确定性竞态）、冒烟新增 404/405 与 Request-ID 断言。
 - 已验证：`TEST_DATABASE_URL=... go test -race -count=1 -p 1 ./...` 全绿；冒烟 10 个子用例全 PASS；curl 未知路由 404/`40400`、错误方法 405/`40500`；访问日志与响应头/响应体 `request_id` 一致；GORM 日志含 `component=gorm` 与 `$1` 占位符。
 - 已知边界：SQL 日志暂不带 `request_id`（service 未接收 context，迭代 2）；prod `LOG_LEVEL=warn` 会隐藏 2xx 访问日志，需要时临时调 info。
+
+## 进度记录（2026-12-01，迁移测试与测试建库）
+
+- 测试：新增 `migrations/migrate_test.go`，在独立 `migrations_test` schema 中执行 up → down 1 → up，断言表、级联外键、索引、CHECK 与默认值；service 的 auth/post/comment helper 与 handler helper 改用 `migrations.Up`，清表改为 `comments, posts, users`；handler 每次重建 `handlers_test` schema。
+- 文档：`docs/testing.md` 第二节重写为「测试环境与数据库约定」（四包 schema 表、建表/清理/排错），runbook §2.5 去重并链接，design 与 test-report 修正过时的 AutoMigrate 表述；3.3 完成。
+- 已验证：`TEST_DATABASE_URL=... go test -race -count=1 ./migrations` 通过；service/handlers 全绿；`openspec validate add-comments-and-production-baseline --strict` 通过。
+- 待办：handler 500/坏 token/旧 token 用例、健康检查、优雅关闭、评论冒烟与测试报告评论章节。
 
 ## Workflow follow-up
 
