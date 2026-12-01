@@ -1,0 +1,390 @@
+package service
+
+import (
+	"errors"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"blog/db"
+	"blog/migrations"
+	"blog/models"
+
+	"gorm.io/gorm"
+)
+
+// newTestCommentService 连接 blog_test，用正式迁移建表，清空数据。
+// 用 migrations.Up 而不是 AutoMigrate，才能拿到 comments.post_id 的 ON DELETE CASCADE。
+func newTestCommentService(t *testing.T) *CommentService {
+	t.Helper()
+
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("未设置 TEST_DATABASE_URL，跳过数据库测试")
+	}
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行迁移失败: %v", err)
+	}
+
+	conn, err := db.New(dsn)
+	if err != nil {
+		t.Fatalf("连接测试库失败: %v", err)
+	}
+	if err := conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
+		t.Fatalf("清理测试数据失败: %v", err)
+	}
+	t.Cleanup(func() {
+		conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE")
+	})
+
+	return NewCommentService(conn)
+}
+
+// mustCreateCommentUser 直接写库创建用户。
+func mustCreateCommentUser(t *testing.T, conn *gorm.DB, username string) *models.User {
+	t.Helper()
+
+	user := models.User{
+		Username: username,
+		Email:    username + "@example.com",
+		Password: "test-hash",
+	}
+	if err := conn.Create(&user).Error; err != nil {
+		t.Fatalf("创建测试用户失败: %v", err)
+	}
+	return &user
+}
+
+// mustCreateCommentPost 直接写库创建文章。
+func mustCreateCommentPost(t *testing.T, conn *gorm.DB, userID uint, title string) *models.Post {
+	t.Helper()
+
+	post := models.Post{
+		Title:   title,
+		Content: "test content",
+		UserID:  userID,
+	}
+	if err := conn.Create(&post).Error; err != nil {
+		t.Fatalf("创建测试文章失败: %v", err)
+	}
+	return &post
+}
+
+func countCommentRows(t *testing.T, conn *gorm.DB) int64 {
+	t.Helper()
+
+	var n int64
+	if err := conn.Unscoped().Model(&models.Comment{}).Count(&n).Error; err != nil {
+		t.Fatalf("统计 comments 失败: %v", err)
+	}
+	return n
+}
+
+func TestCreateComment(t *testing.T) {
+	svc := newTestCommentService(t)
+	author := mustCreateCommentUser(t, svc.db, "alice")
+	post := mustCreateCommentPost(t, svc.db, author.ID, "标题")
+
+	comment, err := svc.Create(author.ID, post.ID, "  你好，世界  ")
+	if err != nil {
+		t.Fatalf("创建评论失败: %v", err)
+	}
+
+	if comment.ID == 0 {
+		t.Fatal("评论 ID 没有被数据库回填")
+	}
+	if comment.Content != "你好，世界" {
+		t.Fatalf("content = %q, 期望 trim 后的 %q", comment.Content, "你好，世界")
+	}
+	if comment.Status != models.CommentStatusApproved {
+		t.Fatalf("status = %q, 阶段 1 应为 %q", comment.Status, models.CommentStatusApproved)
+	}
+	if comment.PostID != post.ID {
+		t.Fatalf("post_id = %d, 期望 %d", comment.PostID, post.ID)
+	}
+	if comment.UserID != author.ID {
+		t.Fatalf("user_id = %d, 期望 %d", comment.UserID, author.ID)
+	}
+	if comment.User.Username != "alice" {
+		t.Fatalf("username = %q, 期望 alice（Preload 未生效）", comment.User.Username)
+	}
+	if comment.CreatedAt.IsZero() {
+		t.Fatal("created_at 未回填")
+	}
+
+	// 落库后再查一次，确认 status 与 content 与返回值一致。
+	var stored models.Comment
+	if err := svc.db.First(&stored, comment.ID).Error; err != nil {
+		t.Fatalf("读取评论失败: %v", err)
+	}
+	if stored.Status != models.CommentStatusApproved || stored.Content != "你好，世界" {
+		t.Fatalf("落库内容不符: %+v", stored)
+	}
+}
+
+func TestCreateCommentInvalidContent(t *testing.T) {
+	svc := newTestCommentService(t)
+	author := mustCreateCommentUser(t, svc.db, "alice")
+	post := mustCreateCommentPost(t, svc.db, author.ID, "标题")
+
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"空字符串", ""},
+		{"只有空格", "    "},
+		{"换行和制表符", "\n\t  \r\n"},
+		{"超过 1000 字符", strings.Repeat("你", 1001)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.Create(author.ID, post.ID, tc.content)
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("err = %v, 期望 ErrInvalidInput", err)
+			}
+		})
+	}
+
+	if n := countCommentRows(t, svc.db); n != 0 {
+		t.Fatalf("非法内容不应落库，实际有 %d 条", n)
+	}
+}
+
+func TestCreateCommentLengthBoundary(t *testing.T) {
+	svc := newTestCommentService(t)
+	author := mustCreateCommentUser(t, svc.db, "alice")
+	post := mustCreateCommentPost(t, svc.db, author.ID, "标题")
+
+	// 1000 个字符正好是上限，应按字符（rune）计数而不是字节。
+	content := strings.Repeat("你", 1000)
+	comment, err := svc.Create(author.ID, post.ID, content)
+	if err != nil {
+		t.Fatalf("1000 字符应允许，实际错误: %v", err)
+	}
+	if comment.Content != content {
+		t.Fatalf("content 长度 = %d, 期望 1000", len([]rune(comment.Content)))
+	}
+}
+
+func TestCreateCommentPostNotFound(t *testing.T) {
+	svc := newTestCommentService(t)
+	author := mustCreateCommentUser(t, svc.db, "alice")
+
+	_, err := svc.Create(author.ID, 999999, "hello")
+	if !errors.Is(err, ErrPostNotFound) {
+		t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+	}
+	if n := countCommentRows(t, svc.db); n != 0 {
+		t.Fatalf("文章不存在时不应落库，实际有 %d 条", n)
+	}
+}
+
+func TestListCommentsByPost(t *testing.T) {
+	svc := newTestCommentService(t)
+	alice := mustCreateCommentUser(t, svc.db, "alice")
+	bob := mustCreateCommentUser(t, svc.db, "bob")
+	post := mustCreateCommentPost(t, svc.db, alice.ID, "目标文章")
+	otherPost := mustCreateCommentPost(t, svc.db, alice.ID, "其它文章")
+
+	base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+
+	// 直接用库写入，方便固定时间和状态。
+	rows := []models.Comment{
+		{PostID: post.ID, UserID: bob.ID, Content: "第二条", Status: models.CommentStatusApproved, CreatedAt: base.Add(2 * time.Minute)},
+		{PostID: post.ID, UserID: alice.ID, Content: "第一条", Status: models.CommentStatusApproved, CreatedAt: base.Add(time.Minute)},
+		{PostID: post.ID, UserID: alice.ID, Content: "待审核", Status: models.CommentStatusPending, CreatedAt: base},
+		{PostID: post.ID, UserID: alice.ID, Content: "已拒绝", Status: models.CommentStatusRejected, CreatedAt: base},
+		{PostID: otherPost.ID, UserID: alice.ID, Content: "别的文章", Status: models.CommentStatusApproved, CreatedAt: base},
+	}
+	for i := range rows {
+		if err := svc.db.Create(&rows[i]).Error; err != nil {
+			t.Fatalf("写入测试评论失败: %v", err)
+		}
+	}
+	// 软删除一条 approved，列表不应返回。
+	deleted := rows[0]
+	if err := svc.db.Delete(&deleted).Error; err != nil {
+		t.Fatalf("软删除测试评论失败: %v", err)
+	}
+
+	comments, err := svc.ListByPost(post.ID)
+	if err != nil {
+		t.Fatalf("查询评论失败: %v", err)
+	}
+
+	if len(comments) != 1 {
+		t.Fatalf("返回 %d 条评论, 期望 1 条（approved 且未删除）: %+v", len(comments), comments)
+	}
+	if comments[0].Content != "第一条" {
+		t.Fatalf("content = %q, 期望 第一条", comments[0].Content)
+	}
+	if comments[0].User.Username != "alice" {
+		t.Fatalf("username = %q, 期望 alice（Preload 未生效）", comments[0].User.Username)
+	}
+}
+
+func TestListCommentsOrder(t *testing.T) {
+	svc := newTestCommentService(t)
+	alice := mustCreateCommentUser(t, svc.db, "alice")
+	post := mustCreateCommentPost(t, svc.db, alice.ID, "排序文章")
+
+	base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	// 先写晚的，再写早的，验证返回按 created_at ASC。
+	late := models.Comment{PostID: post.ID, UserID: alice.ID, Content: "晚", Status: models.CommentStatusApproved, CreatedAt: base.Add(time.Minute)}
+	early := models.Comment{PostID: post.ID, UserID: alice.ID, Content: "早", Status: models.CommentStatusApproved, CreatedAt: base}
+	for _, c := range []*models.Comment{&late, &early} {
+		if err := svc.db.Create(c).Error; err != nil {
+			t.Fatalf("写入测试评论失败: %v", err)
+		}
+	}
+
+	comments, err := svc.ListByPost(post.ID)
+	if err != nil {
+		t.Fatalf("查询评论失败: %v", err)
+	}
+	if len(comments) != 2 {
+		t.Fatalf("返回 %d 条, 期望 2 条", len(comments))
+	}
+	if comments[0].Content != "早" || comments[1].Content != "晚" {
+		t.Fatalf("排序错误: %q, %q（期望 早, 晚）", comments[0].Content, comments[1].Content)
+	}
+}
+
+func TestListCommentsEmpty(t *testing.T) {
+	svc := newTestCommentService(t)
+	alice := mustCreateCommentUser(t, svc.db, "alice")
+	post := mustCreateCommentPost(t, svc.db, alice.ID, "没有评论")
+
+	comments, err := svc.ListByPost(post.ID)
+	if err != nil {
+		t.Fatalf("查询评论失败: %v", err)
+	}
+	if comments == nil {
+		t.Fatal("空结果应为非 nil 切片，否则 JSON 会输出 null")
+	}
+	if len(comments) != 0 {
+		t.Fatalf("返回 %d 条, 期望 0 条", len(comments))
+	}
+}
+
+func TestListCommentsPostNotFound(t *testing.T) {
+	svc := newTestCommentService(t)
+
+	_, err := svc.ListByPost(999999)
+	if !errors.Is(err, ErrPostNotFound) {
+		t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+	}
+}
+
+func TestDeleteComment(t *testing.T) {
+	svc := newTestCommentService(t)
+	author := mustCreateCommentUser(t, svc.db, "alice")
+	other := mustCreateCommentUser(t, svc.db, "bob")
+	post := mustCreateCommentPost(t, svc.db, author.ID, "标题")
+	comment := mustCreateComment(t, svc, author.ID, post.ID, "要删除的评论")
+
+	// 非作者不能删。
+	if err := svc.Delete(other.ID, comment.ID); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("非作者删除 err = %v, 期望 ErrForbidden", err)
+	}
+
+	// 作者软删除。
+	if err := svc.Delete(author.ID, comment.ID); err != nil {
+		t.Fatalf("作者删除失败: %v", err)
+	}
+
+	// API 不可见，但原始行仍在且 deleted_at 有值。
+	comments, err := svc.ListByPost(post.ID)
+	if err != nil {
+		t.Fatalf("查询评论失败: %v", err)
+	}
+	if len(comments) != 0 {
+		t.Fatalf("软删除后列表仍有 %d 条", len(comments))
+	}
+
+	var raw models.Comment
+	if err := svc.db.Unscoped().First(&raw, comment.ID).Error; err != nil {
+		t.Fatalf("原始行应保留，查询失败: %v", err)
+	}
+	if !raw.DeletedAt.Valid {
+		t.Fatal("deleted_at 未写入")
+	}
+
+	// 重复删除 / 不存在都返回 ErrCommentNotFound。
+	if err := svc.Delete(author.ID, comment.ID); !errors.Is(err, ErrCommentNotFound) {
+		t.Fatalf("重复删除 err = %v, 期望 ErrCommentNotFound", err)
+	}
+	if err := svc.Delete(author.ID, 999999); !errors.Is(err, ErrCommentNotFound) {
+		t.Fatalf("不存在的评论 err = %v, 期望 ErrCommentNotFound", err)
+	}
+}
+
+func TestDeleteCommentConcurrent(t *testing.T) {
+	svc := newTestCommentService(t)
+	author := mustCreateCommentUser(t, svc.db, "alice")
+	post := mustCreateCommentPost(t, svc.db, author.ID, "标题")
+	comment := mustCreateComment(t, svc, author.ID, post.ID, "并发删除")
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- svc.Delete(author.ID, comment.ID)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	var okCount, notFoundCount int
+	for err := range errs {
+		switch {
+		case err == nil:
+			okCount++
+		case errors.Is(err, ErrCommentNotFound):
+			notFoundCount++
+		default:
+			t.Fatalf("并发删除出现意外错误: %v", err)
+		}
+	}
+	if okCount != 1 || notFoundCount != 1 {
+		t.Fatalf("并发删除结果 = 成功 %d / 404 %d，期望各 1", okCount, notFoundCount)
+	}
+}
+
+func TestDeletePostCascadesComments(t *testing.T) {
+	svc := newTestCommentService(t)
+	author := mustCreateCommentUser(t, svc.db, "alice")
+	post := mustCreateCommentPost(t, svc.db, author.ID, "将被删除")
+	mustCreateComment(t, svc, author.ID, post.ID, "评论一")
+	mustCreateComment(t, svc, author.ID, post.ID, "评论二")
+
+	// 迭代 1 文章仍是硬删除，外键 ON DELETE CASCADE 应带走评论。
+	if err := svc.db.Delete(post).Error; err != nil {
+		t.Fatalf("删除文章失败: %v", err)
+	}
+
+	var n int64
+	if err := svc.db.Unscoped().Model(&models.Comment{}).Where("post_id = ?", post.ID).Count(&n).Error; err != nil {
+		t.Fatalf("统计评论失败: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("级联删除后仍有 %d 条评论", n)
+	}
+}
+
+// mustCreateComment 走 service 创建评论，失败直接终止测试。
+func mustCreateComment(t *testing.T, svc *CommentService, userID, postID uint, content string) *models.Comment {
+	t.Helper()
+
+	comment, err := svc.Create(userID, postID, content)
+	if err != nil {
+		t.Fatalf("创建测试评论失败: %v", err)
+	}
+	return comment
+}

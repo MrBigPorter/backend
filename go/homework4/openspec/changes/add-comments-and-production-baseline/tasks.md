@@ -14,10 +14,10 @@
 
 ## 2. 迁移工具与基线
 
-- [ ] 2.1 引入 `golang-migrate/v4`（pgx/v5、iofs）；实现 `migrations/embed.go`、`cmd/migrate`（`up/down/version/force`）与 `Makefile`；验证方式：`go build ./...` 通过，`go run ./cmd/migrate -url "$DATABASE_URL" version` 可执行
-- [ ] 2.2 编写 `000001_baseline.up/down.sql`，精确复刻现有 `users`/`posts`（可空时间列、索引名、外键），up 使用 `IF NOT EXISTS`；验证方式：在已有开发库执行后数据不丢、结构核对查询一致
-- [ ] 2.3 编写 `000002_comments.up/down.sql`：`post_id` 级联、status/内容 CHECK、四个索引；验证方式：`docker exec blog-db psql -U blog -d blog -c '\d comments'` 与 design §4 一致
-- [ ] 2.4 `main.go` 移除 AutoMigrate，增加 `HasTable(&models.Comment{})` 快速失败；验证方式：未迁移库启动即退出并提示，已迁移库正常启动
+- [x] 2.1 引入 `golang-migrate/v4`（pgx/v5、iofs）；实现 `migrations/embed.go`、`cmd/migrate`（`up/down/version/force`）与 `Makefile`；验证方式：`go build ./...` 通过，`make migrate-version` 可执行
+- [x] 2.2 编写 `000001_baseline.up/down.sql`，精确复刻现有 `users`/`posts`（可空时间列、索引名、外键），up 使用 `IF NOT EXISTS`；验证方式：在已有开发库执行后数据不丢、结构核对查询一致
+- [x] 2.3 编写 `000002_comments.up/down.sql`：`post_id` 级联、status/内容 CHECK、四个索引；验证方式：`docker exec blog-db psql -U blog -d blog -c '\d comments'` 与 design §4 一致（已验证，含 down 1 → up 往返）
+- [x] 2.4 `main.go` 移除 AutoMigrate，增加 `HasTable(&models.Comment{})` 快速失败；验证方式：未迁移库启动即退出并提示，已迁移库正常启动（已迁移库已验证；未迁移路径未单独演练）
 
 ## 3. 迁移测试与测试建库
 
@@ -38,20 +38,20 @@
 
 ## 6. 评论 service
 
-- [ ] 6.1 `models.Comment` 与状态常量；`validateCommentContent`（TrimSpace 后 1–1000 rune，返回 trim 值）；`service/errors.go` 增加 `ErrCommentNotFound`；验证方式：`go build ./...` 通过
-- [ ] 6.2 实现 `CommentService.Create`（校验 400 → 文章 404 → 写 `approved`，`23503` 映射 404）；验证方式：成功、1000/1001、空白、文章不存在、优先级、数据库故障测试通过
-- [ ] 6.3 实现 `ListByPost`（文章 404 → approved 且未删除、ASC、空 `[]`、`Preload("User")`）；验证方式：排序、状态过滤、软删除过滤、文章不存在测试通过
-- [ ] 6.4 实现 `Delete`（404 → 403 → 软删除，`RowsAffected=0` 按 404）；验证方式：作者/非作者/重复删除/竞态测试通过
-- [ ] 6.5 补「删除带评论的文章」回归测试；验证方式：文章删除成功，评论随之消失
-- [ ] 6.6 助手 review service 实现与测试；验证方式：`comment.go` 覆盖率 ≥ 70%，用例与 spec 场景对齐
+- [x] 6.1 `models.Comment` 与状态常量；内容校验（TrimSpace 后 1–1000 rune，返回 trim 值，当前内联在 `Create`）；`service/errors.go` 增加 `ErrCommentNotFound`；验证方式：`go build ./...` 通过
+- [ ] 6.2 实现 `CommentService.Create`（校验 400 → 文章 404 → 写 `approved`，`23503` 映射 404）；验证方式：成功、1000/1001、空白、文章不存在、优先级、数据库故障测试通过（主体完成，`23503` 外键竞态映射未做）
+- [x] 6.3 实现 `ListByPost`（文章 404 → approved 且未删除、ASC、空 `[]`、`Preload("User")`）；验证方式：排序、状态过滤、软删除过滤、文章不存在测试通过
+- [x] 6.4 实现 `Delete`（404 → 403 → 软删除，`RowsAffected=0` 按 404）；验证方式：作者/非作者/重复删除/竞态测试通过
+- [x] 6.5 补「删除带评论的文章」回归测试；验证方式：文章删除成功，评论随之消失
+- [x] 6.6 助手 review service 实现与测试；验证方式：`comment.go` 覆盖率 ≥ 70%，用例与 spec 场景对齐（实测 Create 80%、ListByPost 77.8%、Delete 76.9%，service 包总 93.3%）
 
 ## 7. 评论 handler 与装配
 
-- [ ] 7.1 `handlers/comment_dto.go`：`createCommentRequest`、`commentResponse`（6 字段，不含 status）、转换函数；验证方式：JSON tag 与 spec 响应契约一致
-- [ ] 7.2 `handlers/comment.go`：三个 handler、id 解析（0/负数/非数字 → 400）、错误映射（400/401/403/404/500）；验证方式：handler 测试覆盖完整状态码矩阵
-- [ ] 7.3 `CommentRoutes(public, protected)`、`router.Handlers.Comment`、`main.go` 装配；验证方式：启动日志出现 3 条评论路由，写路由在保护组内
-- [ ] 7.4 补 handler 测试：201/200/400/401/403/404/500、伪造 user_id/status 被忽略、公开读忽略坏 token、旧 token 401；验证方式：`go test -race -count=1 ./handlers` 全绿
-- [ ] 7.5 助手 review handler 测试与 spec 对照；验证方式：错误矩阵无遗漏
+- [x] 7.1 `handlers/comment_dto.go`：`createCommentRequest`、`commentResponse`（6 字段，不含 status）、转换函数；验证方式：JSON tag 与 spec 响应契约一致（实测命名 `commentRequest`/`commentResponse`）
+- [x] 7.2 `handlers/comment.go`：三个 handler、id 解析（0/负数/非数字 → 400）、错误映射（400/401/403/404/500）；验证方式：handler 测试覆盖完整状态码矩阵
+- [x] 7.3 `CommentRoutes(public, protected)`、`router.Handlers.Comment`、`main.go` 装配；验证方式：启动日志出现 3 条评论路由，写路由在保护组内
+- [ ] 7.4 补 handler 测试：201/200/400/401/403/404/500、伪造 user_id/status 被忽略、公开读忽略坏 token、旧 token 401；验证方式：`go test -race -count=1 ./handlers` 全绿（已覆盖 201/200/400/401/403/404 与 status 不暴露；500、伪造字段、坏 token、旧 token 未覆盖）
+- [ ] 7.5 助手 review handler 测试与 spec 对照；验证方式：错误矩阵无遗漏（缺 500 与旧 token 用例，待补）
 
 ## 8. 优雅关闭与 HTTP 超时
 
@@ -65,6 +65,16 @@
 - [ ] 9.3 全量回归：`TEST_DATABASE_URL=... go test -race -count=1 ./...`；验证方式：无失败、无 DATA RACE
 - [ ] 9.4 助手把评论与生产基线结果写入 `docs/test-report.md`；验证方式：用例、实际输出、结论齐全
 - [ ] 9.5 助手交叉检查 `docs/` 与 spec/design；验证方式：无矛盾、无“待定”
+
+## 进度记录（2026-12-01）
+
+- 代码：`models.Comment` + 状态常量、`service/comment.go`（Create/ListByPost/Delete）、`handlers/comment.go` + DTO、路由与 `main` 装配、迁移工具与两份迁移、`main.go` 去掉 AutoMigrate。
+- 测试：新增 `service/comment_test.go`（11 个）与 `handlers/comment_test.go`（11 个）；`handlers/auth_test.go` 的测试引擎补 Comment 装配与 `comments` 清表。
+- 已验证：
+  - `make migrate-up` → `version=2 dirty=false`；`down 1 → version=1 → up → version=2` 往返通过；`\d comments` 与 design §4 一致。
+  - `TEST_DATABASE_URL=... go test -race -p 1 ./service ./handlers` 全绿（service 18.3s，handlers 35.8s）。
+  - 冒烟 8 条全 PASS；评论接口手动流程：401 / 201 / 列表 / 非作者 403 / 作者 200 / 软删除后列表 `[]`，数据库 `deleted_at` 已写入。
+- 待办：`23503` 映射、500/坏 token/旧 token 用例、`migrations/migrate_test.go`、service/handler helper 全量切 `migrations.Up`、Request-ID、healthz、优雅关闭、评论冒烟与测试报告。
 
 ## Workflow follow-up
 

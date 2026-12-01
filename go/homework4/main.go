@@ -28,10 +28,9 @@ func main() {
 		log.Fatalf("连接数据库失败: %v", err)
 	}
 
-	// 3. 自动建表：迭代 0 先用 AutoMigrate 跑通；
-	//    迭代 1 换成 golang-migrate，避免线上改表靠猜。
-	if err := dbConn.AutoMigrate(&models.User{}, &models.Post{}); err != nil {
-		log.Fatalf("auto migrate: %v", err)
+	// 3. 表结构由迁移管理，启动时只做检查：没迁移就快速失败。
+	if !dbConn.Migrator().HasTable(&models.Comment{}) {
+		log.Fatal("数据库未迁移：请先执行 make migrate-up")
 	}
 
 	// 4. 装配：db → service → handler → router。
@@ -44,11 +43,16 @@ func main() {
 	postSvc := service.NewPostService(dbConn)
 	postHandler := handlers.NewPostHandler(postSvc)
 
+	//评论模块
+	commentSvc := service.NewCommentService(dbConn)
+	commentHandler := handlers.NewCommentHandler(commentSvc)
+
 	//连接handler
 	r := router.New(
 		router.Handlers{
-			Auth: authHandler,
-			Post: postHandler,
+			Auth:    authHandler,
+			Post:    postHandler,
+			Comment: commentHandler,
 		},
 		dbConn,
 		cfg.JWTSecret,

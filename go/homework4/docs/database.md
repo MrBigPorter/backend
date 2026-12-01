@@ -174,7 +174,7 @@ make migrate-down      # 回退一个版本（只允许对测试库）
 make migrate-force V=1 # dirty 状态下强制标记版本
 ```
 
-测试库验证 up/down/up 时直接对 `TEST_DATABASE_URL` 执行 `go run ./cmd/migrate -url "$TEST_DATABASE_URL" down 1`，再 `up`。
+测试库验证 up/down/up 时用环境变量覆盖 DSN，对 `TEST_DATABASE_URL` 执行 `DATABASE_URL="$TEST_DATABASE_URL" go run ./cmd/migrate down 1`，再 `up`。
 
 ## 五、迁移演练清单
 

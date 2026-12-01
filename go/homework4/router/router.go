@@ -20,11 +20,17 @@ type PostRouter interface {
 	PostRoutes(public, protected *gin.RouterGroup)
 }
 
+// 评论路由
+type CommentRouter interface {
+	CommentRoutes(public, protected *gin.RouterGroup)
+}
+
 // Handlers 汇总所有 HTTP handler。
 // 新增业务时加字段即可，New 的签名不用改。
 type Handlers struct {
-	Auth AuthRouter
-	Post PostRouter
+	Auth    AuthRouter
+	Post    PostRouter
+	Comment CommentRouter
 }
 
 // New 创建并配置 gin.Engine，供 main 启动，测试时也可以直接拿来起 httptest。
@@ -43,9 +49,11 @@ func New(h Handlers, db *gorm.DB, jwtSecret string) *gin.Engine {
 
 	// 受保护组：前缀还是 /api/v1，但额外挂上鉴权中间件
 	protected := v1.Group("", middleware.RequireAuth(db, jwtSecret))
+
 	// 路由由各 handler 自己声明，router 只负责分组和中间件。
 	h.Auth.AuthRoutes(v1)
 	h.Post.PostRoutes(public, protected)
+	h.Comment.CommentRoutes(public, protected)
 
 	return r
 }
