@@ -45,11 +45,15 @@
 - 评论级联：删除带评论的文章成功，评论随之删除
 - 评论 handler：发表 201 与六字段（无 `status`/`deleted_at`）、伪造 `user_id`/`status` 被忽略；400/401/403/404/500 全矩阵；公开列表无 token 200、带坏 token 仍 200；旧 token 401；删除 200/403/404
 - 迁移：空库 up 后三张表、外键、索引、CHECK 齐全；已有库接管不丢数据；down 1 可回退；再 up 一致；未迁移时应用启动快速失败
-- request-id：合法入站值原样回显（响应头、响应体、日志一致）；未带时生成且两次不同；非法/超长值被替换
+- request-id：合法入站值原样回显（响应头、响应体、日志一致）；未带时生成 32 位 hex 且两次不同；非法/超长/空格/尖括号/重复头被替换，响应头只有一个值
+- 结构化日志：`pkg/logger` 的级别/格式解析（非法值报错）、context 往返与回退、`Discard`、并发写 `-race`；访问日志 200 Info、4xx Warn、500 Error，字段含 method/path/status/latency/client_ip/size/request_id；handler 从 context 取到的 logger 带同一 rid；日志不含密码/token/Authorization/请求体
+- 统一错误出口：未知路由 404/40400、已知路径错误方法 405/40500、panic 500/50000，均为统一 JSON 且带 `request_id`；panic 前已写响应时不重复写 body，panic 后 handler 只执行一次（验证 `Abort`）
+- GORM 日志：同一 slog handler，SQL 含 `$1` 占位符不含参数值；dev Info 输出快查询、prod Warn 静默快查询，`pg_sleep(0.25)` 记 Warn，失败记 Error
+- `23503` 映射：表驱动覆盖文章外键、用户外键、非 PG 错误；确定性 FK 竞态用例（临时 callback/trigger，不用 sleep）返回 404 而不是 500
 - 探针：DB 正常时 healthz 200；关闭 DB 后 healthz 503/50301；免鉴权，带坏 token 仍按探针处理
 - 优雅关闭：SIGTERM 后停止接收新请求、在途请求完成、进程 10s 内退出；`ErrServerClosed` 不记为错误
-- 冒烟：评论流程（发表、公开列表顺序、401、400、404、非作者 403、作者软删除、重复删除 404、删带评论文章 200）、healthz、Request-ID 回显
-- 回归：迭代 0 全部用例
+- 冒烟：评论流程（发表、公开列表顺序、401、400、404、非作者 403、作者软删除、重复删除 404、删带评论文章 200）、healthz、Request-ID 回显、未知路由 404、错误方法 405
+- 回归：迭代 0 全部用例；登录枚举与冒烟使用固定 `X-Request-ID`，避免响应体随生成值变化
 
 ### 迭代 2 — 文章生命周期
 

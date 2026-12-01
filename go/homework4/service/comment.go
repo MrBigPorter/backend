@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 )
 
@@ -46,7 +47,7 @@ func (s *CommentService) Create(userID uint, postID uint, content string) (*mode
 	}
 	//保存评论
 	if err := s.db.Create(comment).Error; err != nil {
-		return nil, err
+		return nil, mapCommentCreateError(err)
 	}
 	//查找评论和用户信息
 	if err := s.db.Preload("User").First(comment, comment.ID).Error; err != nil {
@@ -55,6 +56,20 @@ func (s *CommentService) Create(userID uint, postID uint, content string) (*mode
 
 	return comment, nil
 
+}
+
+// mapCommentCreateError 把评论创建的数据库错误翻译成领域错误。
+// 只处理文章外键失败：插入前查过文章，但文章可能在两步之间被删除（竞态）。
+// 用户外键失败说明 token 对应的用户已不存在，属于服务端异常，不能伪装成 404。
+func mapCommentCreateError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+		if pgErr.ConstraintName == "comments_post_id_fkey" ||
+			strings.Contains(pgErr.ConstraintName, "post_id") {
+			return ErrPostNotFound
+		}
+	}
+	return err
 }
 
 // 返回文章下已通过的评论

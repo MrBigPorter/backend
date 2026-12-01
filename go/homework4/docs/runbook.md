@@ -91,21 +91,23 @@ curl -s -X POST http://localhost:8080/api/v1/login \
 
 成功响应带 `Cache-Control: no-store`，用 `curl -si` 可看到；token 用 `jq -r .data.token` 取出。错误码见 [errors.md](errors.md)。
 
-> `/healthz` 迭代 1 已提供（含数据库 ping）：`curl -si localhost:8080/healthz` 返回 200；数据库断开时返回 503/`50301`。响应头与响应体都带同一个 `X-Request-ID`/`request_id`，可用 `curl -si -H 'X-Request-ID: trace-123' ...` 验证回显。
+> `/healthz` 计划在迭代 1 提供（tasks 5.1，含数据库 ping）：`curl -si localhost:8080/healthz` 返回 200；数据库断开时返回 503/`50301`。实现后响应头与响应体都带同一个 `X-Request-ID`/`request_id`，可用 `curl -si -H 'X-Request-ID: trace-123' ...` 验证回显。
 
 ### 1.5 看日志
 
-日志全部写 stdout，没有日志文件。用 `air` 时就在它的终端里滚；前台 `go run .` 同样。
+日志全部写 stdout，不落文件、不进数据库；由 `log/slog` 统一输出。用 `air` 时就在它的终端里滚；前台 `go run .` 同样。
 
 | 来源 | 样子 | 看什么 |
 |---|---|---|
-| Gin | `[GIN] 2026/11/29 - 10:00:00 \| 201 \| 1.2ms \| ::1 \| POST "/api/v1/register"` | 状态码、耗时；迭代 1 起日志行带 `rid=`，与响应头 `X-Request-ID` 一致 |
-| GORM | `[2.1ms] [rows:1] INSERT INTO "users" ... VALUES ($1,$2,...)` | 执行了哪些 SQL，参数是 `$1` 占位符 |
-| handler | `register failed: ...` | 只有 500 才打，带内部错误 |
+| AccessLog | `time=... level=INFO msg=http_request method=POST path=/api/v1/register status=201 latency=1.2ms client_ip=::1 size=123 request_id=trace-123` | 状态码、耗时；2xx/3xx info、4xx warn、5xx error；`request_id` 与响应头一致 |
+| GORM | `time=... level=INFO msg="[2.1ms] [rows:1] INSERT INTO \"users\" ... VALUES ($1,$2,...)" component=gorm` | 执行了哪些 SQL，参数是 `$1` 占位符 |
+| handler | `level=ERROR msg="register failed" err=... request_id=...` | 只有 500 才打，带内部错误 |
 
-- GORM 当前 `LogLevel=Info`，**每条 SQL 都打**，本地开发够用；生产要调回 `Warn`（见 [db/db.go](../db/db.go)）。
-- 超过 200ms 的查询会被标成慢查询。
-- 想后台跑并存文件：
+- dev 默认 `text` + `info`，每条 SQL 都打；prod 默认 `json` + `warn`，快查询静默，只留慢查询、错误与 4xx/5xx 访问日志。
+- 临时看全量请求日志：`LOG_LEVEL=info go run .`；临时切 JSON：`LOG_FORMAT=json go run .`。非法值启动失败。
+- 超过 200ms 的查询记为 warn；`IgnoreRecordNotFoundError` 让「查不到」不刷屏。
+- 按请求追踪：把响应头 `X-Request-ID` 交给 `grep`，或 `jq` 过滤 JSON 日志里的 `request_id`。
+- 想后台跑并存文件（仅本地排障，正式方案是平台采集）：
 
 ```bash
 go run . > /tmp/blog.log 2>&1 &
@@ -335,7 +337,7 @@ JWT_SECRET="$(openssl rand -base64 32)" \
 | 没有 `/readyz` | `/healthz` 暂时兼做就绪检查；liveness/readiness 拆分留到迭代 6 |
 | 没有 Dockerfile / compose app 服务 | 只能本机二进制模拟生产 |
 | 明文 HTTP | 必须由 Nginx 等反向代理终止 TLS |
-| 日志只有 stdout | 需要平台采集；Request-ID 已带 `rid`，结构化日志迭代 2 |
+| 日志只有 stdout | 需要平台采集；Request-ID 与 slog 结构化日志在迭代 1 实现，采集/存储/告警见 [roadmap.md](roadmap.md)「日志与可观测链路」 |
 | `JWT_SECRET` 无轮换机制 | 更换密钥会使全部 token 失效，用户需重新登录 |
 | 时区 | 容器默认 UTC，接口 `created_at` 是 `...Z`；本机开发可能是 `+08:00`，对比时注意 |
 
@@ -354,9 +356,9 @@ JWT_SECRET="$(openssl rand -base64 32)" \
 | 镜像 | 多阶段 Dockerfile，builder 编译 → 运行镜像非 root | 后续迭代 |
 | 容器编排 | compose 增加 `app` 服务，`depends_on: db healthy`，`docker compose logs -f app` | 后续迭代 |
 | 迁移 | golang-migrate 独立步骤：备份 → migrate up → 启 app；不再用 AutoMigrate | 迭代 1 已实现（`make migrate-*` / `cmd/migrate`） |
-| 探针 | `/healthz` 含 DB ping（迭代 1）；`/readyz` 拆分（迭代 6，与指标一起） | healthz 迭代 1 已实现 |
-| 关闭 | `signal.NotifyContext` + `http.Server.Shutdown`，在途请求上限 10s | 迭代 1 已实现 |
-| 可观测 | Request-ID（迭代 1）、结构化日志（迭代 2）、指标（迭代 6） | Request-ID 迭代 1 已实现 |
+| 探针 | `/healthz` 含 DB ping（迭代 1）；`/readyz` 拆分（迭代 6，与指标一起） | 计划：tasks 5.1 |
+| 关闭 | `signal.NotifyContext` + `http.Server.Shutdown`，在途请求上限 10s | 计划：tasks 8.1（当前仍 `r.Run`） |
+| 可观测 | Request-ID、结构化日志（迭代 1 已实现）、指标（迭代 6） | 指标计划：迭代 6 |
 | 密钥 | 来自平台 Secret，不进镜像、不进仓库 | 后续迭代 |
 
 这部分设计与理由见 [architecture.md](architecture.md) 第 3 节，落地后本文再补操作命令。
@@ -371,7 +373,7 @@ JWT_SECRET="$(openssl rand -base64 32)" \
 | 数据库 | 容器 `localhost:5433/blog` | 容器 `localhost:5433/blog_test` | 托管 PG，`DATABASE_URL` 注入 |
 | 配置来源 | `config.dev.yaml` | `TEST_DATABASE_URL` | `config.prod.yaml` + 环境变量 |
 | 密钥 | yaml 里的开发值 | 测试代码里的 `test-secret` | `JWT_SECRET`（Secret） |
-| 日志 | Gin + GORM Info，stdout | 测试输出，`-v` 才详细 | stdout 采集（目标态结构化） |
+| 日志 | slog text/info，stdout | 测试输出，`-v` 才详细 | slog json/warn，stdout 由平台采集 |
 | 迁移 | `make migrate-up`（独立步骤） | 测试 helper 内 `migrations.Up` | 独立迁移步骤：备份 → migrate up → 启 app |
 | 探针 | `/healthz` | 测试内直接调用 handler | `/healthz`（`/readyz` 迭代 6） |
 | TLS | 无 | 无 | 反向代理终止 |

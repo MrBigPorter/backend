@@ -3,7 +3,10 @@
 package router
 
 import (
+	"log/slog"
+
 	"blog/middleware"
+	"blog/pkg/response"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -33,12 +36,42 @@ type Handlers struct {
 	Comment CommentRouter
 }
 
+// Option 配置 router 的行为。
+type Option func(*options)
+
+type options struct {
+	logger *slog.Logger
+}
+
+// WithLogger 指定访问日志和 panic 日志使用的 logger。
+// 不传时用 slog.Default()；测试可传 logger.Discard() 关掉输出。
+func WithLogger(l *slog.Logger) Option {
+	return func(o *options) {
+		o.logger = l
+	}
+}
+
 // New 创建并配置 gin.Engine，供 main 启动，测试时也可以直接拿来起 httptest。
-func New(h Handlers, db *gorm.DB, jwtSecret string) *gin.Engine {
+func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine {
+	o := options{logger: slog.Default()}
+	for _, opt := range opts {
+		opt(&o)
+	}
+
 	// gin.New 创建空引擎，中间件显式注册，顺序一目了然。
 	r := gin.New()
-	// Logger 记录请求；Recovery 把 panic 转成 500，避免整个进程退出。
-	r.Use(gin.Logger(), gin.Recovery())
+	// 打开后 Gin 才会对「路径存在、方法不对」返回 405；默认是 404。
+	r.HandleMethodNotAllowed = true
+	// 未知路由和错误方法也走统一 JSON，而不是 Gin 默认的纯文本。
+	r.NoRoute(func(c *gin.Context) { response.NotFound(c, "资源不存在") })
+	r.NoMethod(func(c *gin.Context) { response.MethodNotAllowed(c, "方法不允许") })
+	// 全局请求 ID：每个请求生成一个唯一 ID，写入响应头，日志里也带上。
+	//RequestID 必须是第一个,BodyLimit 遇到超大请求体会直接中断
+	r.Use(middleware.RequestID())
+	// AccessLog 记录结构化访问日志；Recovery 把 panic 转成 500，避免进程退出。
+	// AccessLog 必须在 Recovery 外层，才能记录 panic 后的 500。
+	r.Use(middleware.AccessLog(o.logger))
+	r.Use(middleware.Recovery())
 	// 全局限制请求体为 1MB（1 << 20 字节），登录/注册共用。
 	r.Use(middleware.BodyLimit(1 << 20))
 

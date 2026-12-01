@@ -25,11 +25,16 @@
 - [ ] 3.2 service/handler 测试 helper 改用 `migrations.Up`，`TRUNCATE` 改为 `comments, posts, users`；验证方式：现有 auth/post 测试全绿
 - [ ] 3.3 记录测试建库约定到 `docs/testing.md`；验证方式：文档描述与 helper 实际行为一致
 
-## 4. Request-ID
+## 4. Request-ID、结构化日志与统一错误出口
 
-- [ ] 4.1 新增 `middleware/requestid.go`：合法入站值沿用，否则 `crypto/rand` 生成；写上下文与响应头；验证方式：middleware 测试覆盖合法、缺失、非法三类入站值
-- [ ] 4.2 `pkg/response` 增加 `request_id,omitempty`，`write` 从上下文读取；日志 formatter 输出同一 `rid`；验证方式：响应头、响应体、日志三处值一致
-- [ ] 4.3 修正受影响的字节级响应断言（登录枚举防护、冒烟）；验证方式：`go test -race ./handlers` 与冒烟全绿
+- [x] 4.1 新增 `middleware/requestid.go`：只接受恰好一个匹配 `^[A-Za-z0-9._-]{1,64}$` 的 `X-Request-ID`，否则 `crypto/rand` 生成 16 字节 hex；写上下文与响应头；验证方式：合法、缺失、非法、重复头四类 middleware 测试通过
+- [x] 4.2 新增 `pkg/requestid` 共享上下文键；`pkg/response` 增加 `request_id,omitempty`，`write` 从上下文读取；验证方式：响应头与响应体一致，未挂中间件的孤立测试响应不变
+- [x] 4.3 新增 `pkg/logger` 与 `middleware/accesslog.go`：slog 结构化、dev text/prod JSON、`LOG_LEVEL`/`LOG_FORMAT` 可覆盖、统一 stdout；访问日志记录 method/path/status/latency/client_ip/size/request_id，2xx Info、4xx Warn、5xx Error；验证方式：logger/accesslog 单测通过，日志不含密码/token/请求体
+- [x] 4.4 替换运行日志：handler 与鉴权中间件的 `log.Printf` 改为 `logger.FromContext(...)`；GORM 改用 `gormlogger.NewSlogLogger`，保留参数化 SQL、200ms 慢查询与 `IgnoreRecordNotFoundError`，dev Info/prod Warn；验证方式：访问/错误日志带 `request_id`（SQL 日志本轮不带），GORM 输出 `$1` 占位符，prod Warn 静默快 SQL
+- [x] 4.5 修正受影响的字节级断言：登录枚举测试与冒烟使用同一个固定 `X-Request-ID`；验证方式：`go test -race ./handlers` 与冒烟全绿
+- [x] 4.6 统一错误出口：新增 `response.MethodNotAllowed`（405/40500）；`router` 设置 `HandleMethodNotAllowed`、`NoRoute` 404、`NoMethod` 405；自定义 `Recovery` 把 panic 转 500 JSON，已写响应不重复写，且必须 `Abort`；验证方式：router/middleware 测试覆盖 404/405/panic 与「handler 只执行一次」
+- [x] 4.7 `service/comment.go` 的 `23503` 只把文章外键（`comments_post_id_fkey`）映射为 `ErrPostNotFound`，用户外键仍返回 500；验证方式：表驱动单测 + 确定性 FK 竞态测试
+- [x] 4.8 助手 review 与文档同步：architecture/runbook/errors/api/testing/environment/roadmap/README；验证方式：文档无矛盾，`openspec validate add-comments-and-production-baseline --strict` 通过
 
 ## 5. 健康检查
 
@@ -39,7 +44,7 @@
 ## 6. 评论 service
 
 - [x] 6.1 `models.Comment` 与状态常量；内容校验（TrimSpace 后 1–1000 rune，返回 trim 值，当前内联在 `Create`）；`service/errors.go` 增加 `ErrCommentNotFound`；验证方式：`go build ./...` 通过
-- [ ] 6.2 实现 `CommentService.Create`（校验 400 → 文章 404 → 写 `approved`，`23503` 映射 404）；验证方式：成功、1000/1001、空白、文章不存在、优先级、数据库故障测试通过（主体完成，`23503` 外键竞态映射未做）
+- [x] 6.2 实现 `CommentService.Create`（校验 400 → 文章 404 → 写 `approved`，`23503` 映射 404）；验证方式：成功、1000/1001、空白、文章不存在、优先级、数据库故障测试通过（含 `23503` 映射，见 4.7）
 - [x] 6.3 实现 `ListByPost`（文章 404 → approved 且未删除、ASC、空 `[]`、`Preload("User")`）；验证方式：排序、状态过滤、软删除过滤、文章不存在测试通过
 - [x] 6.4 实现 `Delete`（404 → 403 → 软删除，`RowsAffected=0` 按 404）；验证方式：作者/非作者/重复删除/竞态测试通过
 - [x] 6.5 补「删除带评论的文章」回归测试；验证方式：文章删除成功，评论随之消失
@@ -61,10 +66,11 @@
 ## 9. 冒烟与回归
 
 - [ ] 9.1 `smoke/smoke_test.go` 新增评论流程：两用户、发表/公开列表顺序、无 token 401、空/1001 字符 400、文章不存在 404、非作者 403、作者删除后列表不可见、重复删除 404、删带评论文章 200；验证方式：`go test -tags smoke -count=1 -v ./smoke` 全 PASS
-- [ ] 9.2 冒烟补 `GET /healthz` 与 `X-Request-ID` 回显/响应体一致；验证方式：断言通过
-- [ ] 9.3 全量回归：`TEST_DATABASE_URL=... go test -race -count=1 ./...`；验证方式：无失败、无 DATA RACE
-- [ ] 9.4 助手把评论与生产基线结果写入 `docs/test-report.md`；验证方式：用例、实际输出、结论齐全
-- [ ] 9.5 助手交叉检查 `docs/` 与 spec/design；验证方式：无矛盾、无“待定”
+- [x] 9.2 冒烟补 `X-Request-ID` 回显/响应体一致、未知路由 404、错误方法 405；验证方式：断言通过
+- [ ] 9.3 冒烟补 `GET /healthz`（200/503）；验证方式：断言通过
+- [x] 9.4 全量回归：`TEST_DATABASE_URL=... go test -race -count=1 ./...`；验证方式：无失败、无 DATA RACE
+- [ ] 9.5 助手把评论与生产基线结果写入 `docs/test-report.md`；验证方式：用例、实际输出、结论齐全（生产基线已写入第十二节；评论章节待补）
+- [x] 9.6 助手交叉检查 `docs/` 与 spec/design；验证方式：无矛盾、无“待定”
 
 ## 进度记录（2026-12-01）
 
@@ -74,7 +80,14 @@
   - `make migrate-up` → `version=2 dirty=false`；`down 1 → version=1 → up → version=2` 往返通过；`\d comments` 与 design §4 一致。
   - `TEST_DATABASE_URL=... go test -race -p 1 ./service ./handlers` 全绿（service 18.3s，handlers 35.8s）。
   - 冒烟 8 条全 PASS；评论接口手动流程：401 / 201 / 列表 / 非作者 403 / 作者 200 / 软删除后列表 `[]`，数据库 `deleted_at` 已写入。
-- 待办：`23503` 映射、500/坏 token/旧 token 用例、`migrations/migrate_test.go`、service/handler helper 全量切 `migrations.Up`、Request-ID、healthz、优雅关闭、评论冒烟与测试报告。
+- 待办：`migrations/migrate_test.go`、service/handler helper 全量切 `migrations.Up`、handler 500/坏 token/旧 token 用例、健康检查、优雅关闭、评论冒烟与测试报告剩余章节。
+
+## 进度记录（2026-12-01，可观测基线）
+
+- 代码：`pkg/logger`、`pkg/requestid`、`middleware/requestid.go`、`middleware/accesslog.go`、`middleware/recovery.go`、`pkg/response` 的 `request_id`/`MethodNotAllowed`、`router` 统一 404/405/panic、`db.WithSlogLogger` + `gormlogger.NewSlogLogger`、handler/鉴权日志改用 `logger.FromContext`、评论 `23503` 映射。
+- 测试：`pkg/logger`、`middleware`（Request-ID/AccessLog/Recovery）、`router`（404/405/panic）、`db`（占位符/慢查询/错误）、`service`（`23503` 表驱动 + 真实外键 + 确定性竞态）、冒烟新增 404/405 与 Request-ID 断言。
+- 已验证：`TEST_DATABASE_URL=... go test -race -count=1 -p 1 ./...` 全绿；冒烟 10 个子用例全 PASS；curl 未知路由 404/`40400`、错误方法 405/`40500`；访问日志与响应头/响应体 `request_id` 一致；GORM 日志含 `component=gorm` 与 `$1` 占位符。
+- 已知边界：SQL 日志暂不带 `request_id`（service 未接收 context，迭代 2）；prod `LOG_LEVEL=warn` 会隐藏 2xx 访问日志，需要时临时调 info。
 
 ## Workflow follow-up
 

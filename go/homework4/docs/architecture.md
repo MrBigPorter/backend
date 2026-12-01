@@ -56,7 +56,7 @@ homework4/
 职责：根目录只放启动入口和部署文件；每个 Go 包只负责一层；`main` 只做装配，路由集中在 `router/`；`pkg/` 不反向依赖上层；`docs/` 只放文档。
 
 后续迭代增加：
-- 迭代 1（本次）：`migrations/`（`//go:embed` SQL）、`cmd/migrate/`、`Makefile`、`middleware/requestid.go`、`handlers/comment*.go`、`service/comment.go`、`models.Comment`；`/healthz` 与优雅关闭落进 `router`/`main`
+- 迭代 1（本次）：`migrations/`（`//go:embed` SQL）、`cmd/migrate/`、`Makefile`、`middleware/{requestid,accesslog,recovery}.go`、`pkg/logger/`、`pkg/requestid/`、`handlers/comment*.go`、`service/comment.go`、`models.Comment`；`/healthz` 与优雅关闭落进 `router`/`main`
 - 迭代 2：`pkg/apperr`、`pkg/logqueue`、`pkg/counter`
 - 迭代 3：`pkg/cache`（Redis）
 
@@ -147,7 +147,7 @@ compose up
 
 要点：迁移先于 app；未就绪不接流量；关闭必须有超时兜底，不能无限等待。
 
-迭代 1 已实现「停止接收 → 等待在途请求（10s）→ 关闭数据库 → 退出」；异步日志与浏览量 flush 随对应功能（迭代 2）加入，`/readyz` 拆分与指标留到迭代 6。
+迭代 1 的目标是「停止接收 → 等待在途请求（10s）→ 关闭数据库 → 退出」，由 tasks 8.1 实现；当前代码仍用 `r.Run`，尚未接入 `http.Server` 与信号处理。异步日志与浏览量 flush 随对应功能（迭代 2）加入，`/readyz` 拆分与指标留到迭代 6。
 
 ### 3.7 配置与密钥
 
@@ -157,6 +157,8 @@ compose up
 | `REDIS_ADDR` | `redis:6379` | Secret / ConfigMap |
 | `JWT_SECRET` | 签名密钥，≥32 字节；prod 拒绝开发默认值，轮换会使全部 token 失效 | Secret |
 | `PORT` | 8080 | ConfigMap |
+| `LOG_LEVEL` | `debug` / `info` / `warn` / `error`；dev 默认 info，prod 默认 warn | ConfigMap |
+| `LOG_FORMAT` | `text` / `json`；dev 默认 text，prod 默认 json | ConfigMap |
 | `CONFIG_ENV` | dev / prod | 环境变量 |
 
 原则：配置与镜像分离（12-factor）；密钥不进仓库、不进镜像；不同环境只改配置不改代码。
@@ -187,7 +189,7 @@ compose up
 | Redis | 容器 | 托管 Redis / 集群 |
 | 编排 | compose | K8s 或云平台 |
 | 探针 | `/healthz`、`/readyz` | liveness / readiness 分开配置 |
-| 日志 | stdout | 采集到 Loki / ELK |
+| 日志 | stdout，slog 结构化（dev text / prod JSON） | 采集到 Loki / ELK；高吞吐时经 Kafka 缓冲，见 [roadmap.md](roadmap.md)「日志与可观测链路」 |
 | 指标 | `/metrics` | Prometheus 抓取 + 告警 |
 | 资源 | 不限制 | CPU/内存 requests + limits |
 | 密钥 | .env | Secret 管理（Vault / KMS） |
@@ -207,15 +209,15 @@ compose up
 ## 四、请求处理链路
 
 ```
-RequestID → Logger → Recovery → BodyLimit → CORS → RateLimit → [Auth] → Timeout
+RequestID → AccessLog → Recovery → BodyLimit → CORS → RateLimit → [Auth] → Timeout
           → Handler → Service → GORM → PostgreSQL
 ```
 
 | 中间件 | 迭代 | 作用 |
 |---|---|---|
-| RequestID | 1（已实现） | 生成或沿用 `X-Request-ID`，写入上下文、响应头、响应体与日志 |
-| Logger | 1/2 | 记录方法、路径、状态、耗时，日志带 `rid`；迭代 2 起异步投递 |
-| Recovery | 0 | panic 转 500，避免进程退出 |
+| RequestID | 1（本轮实现） | 生成或沿用 `X-Request-ID`，写入上下文、响应头、响应体与日志 |
+| AccessLog | 1（本轮实现） | 记录方法、路径、状态、耗时、client_ip、size 与 `request_id`；2xx/3xx info、4xx warn、5xx error，必须位于 Recovery 外层；迭代 2 起异步投递 |
+| Recovery | 1（本轮实现） | 自定义 Recovery：记录 panic 与堆栈，未写响应时转 500 统一 JSON，已写响应不重复写，并 `Abort` |
 | BodyLimit | 0（本次） | 全局请求体上限 1MB，超限按 400 处理 |
 | CORS | 6 | 跨域 |
 | RateLimit | 3 | 令牌桶，超限 429 |
@@ -231,13 +233,14 @@ homework4/
 ├── config/{config.go,config.dev.yaml,config.prod.yaml}
 ├── models/models.go             # User / Post / Comment / Tag
 ├── middleware/
-│   ├── requestid.go  logger.go  recovery.go
+│   ├── requestid.go  accesslog.go  recovery.go
 │   ├── cors.go  ratelimit.go  auth.go  timeout.go
 │   └── metrics.go
 ├── handlers/{auth,post,comment,tag}.go
 ├── service/{auth,post,comment,tag}.go
 ├── pkg/
 │   ├── apperr/errors.go  response/response.go
+│   ├── logger/logger.go  requestid/requestid.go
 │   ├── logqueue/logqueue.go  counter/counter.go  cache/redis.go
 │   └── lru/lru.go
 ├── migrations/000001..000006_*.sql

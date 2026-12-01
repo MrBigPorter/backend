@@ -24,6 +24,8 @@
 
 **请求追踪**：响应头带 `X-Request-ID`，响应体带同值的 `request_id`。客户端可自带 `X-Request-ID`（1–64 位字母、数字、`.`、`_`、`-`）；不符合规则时服务端会重新生成，日志使用同一个值。
 
+**全局兜底**：未知路由返回 404/`40400`，已知路径使用不支持的方法返回 405/`40500`，panic 返回 500/`50000`；均为统一 JSON，带 `request_id`。
+
 **健康检查**：`GET /healthz`，不在 `/api/v1` 下，免鉴权。数据库可连接返回 200；不可用返回 503/`50301`。
 
 ## 二、接口清单
@@ -294,4 +296,4 @@ curl -s -X DELETE $BASE/posts/1 -H "Authorization: Bearer $TOKEN"
 SMOKE_BASE_URL=http://localhost:8080 go test -tags smoke -count=1 -v ./smoke
 ```
 
-覆盖注册、重复注册、username/email 登录、枚举防护、缺字段、1MB 请求体上限；第 8 条覆盖文章全流程与受保护接口 401/旧 token/403/404；第 9 条覆盖评论流程（发表、公开列表、非作者 403、作者软删除、重复删除 404、删除带评论的文章）以及 `/healthz` 与 `X-Request-ID` 回显。默认 `go test ./...` 不会运行冒烟。
+覆盖注册、重复注册、username/email 登录、枚举防护、缺字段、1MB 请求体上限；第 8 条覆盖文章全流程与受保护接口 401/旧 token/403/404；第 9、10 条覆盖未知路由 404、错误方法 405 与 `X-Request-ID`/`request_id` 回显。评论流程、`/healthz` 冒烟待实现后补入。默认 `go test ./...` 不会运行冒烟。

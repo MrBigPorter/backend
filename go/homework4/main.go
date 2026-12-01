@@ -5,32 +5,55 @@ import (
 	"blog/db"
 	"blog/handlers"
 	"blog/models"
+	"blog/pkg/logger"
 	"blog/router"
 	"blog/service"
 	"fmt"
-	"log"
+	"log/slog"
+	"os"
 )
 
 // main 是整个程序的组装根（composition root）。
 // 只做三件事：读配置、创建对象、按依赖顺序把它们串起来。
 // 业务逻辑不写在这里，写进 service；HTTP 细节写进 handler。
 func main() {
-	// 1. 读配置：数据库地址、端口、JWT 密钥。
-	//    用 Fatalf 而不是 panic：启动阶段失败直接退出，日志里能看到原因。
+	// 1. 读配置：数据库地址、端口、JWT 密钥、日志级别与格式。
+	//    logger 还没建好，配置错误只能先写 stderr。
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("load config: %v", err)
+		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		os.Exit(1)
 	}
 
-	// 2. 连库：返回 *gorm.DB，内部带连接池，整个进程共用这一份。
-	dbConn, err := db.New(cfg.DatabaseURL)
+	// 1.1 初始化全局日志：解析失败直接退出，避免带着错误配置上线。
+	level, err := logger.ParseLevel(cfg.LogLevel)
 	if err != nil {
-		log.Fatalf("连接数据库失败: %v", err)
+		fmt.Fprintf(os.Stderr, "解析 LOG_LEVEL 失败: %v\n", err)
+		os.Exit(1)
+	}
+	format, err := logger.ParseFormat(cfg.LogFormat)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "解析 LOG_FORMAT 失败: %v\n", err)
+		os.Exit(1)
+	}
+	appLog, err := logger.New(logger.Options{Level: level, Format: format})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "初始化日志失败: %v\n", err)
+		os.Exit(1)
+	}
+	slog.SetDefault(appLog)
+
+	// 2. 连库：返回 *gorm.DB，内部带连接池，整个进程共用这一份。
+	dbConn, err := db.New(cfg.DatabaseURL, db.WithSlogLogger(appLog, level))
+	if err != nil {
+		appLog.Error("连接数据库失败", "err", err)
+		os.Exit(1)
 	}
 
 	// 3. 表结构由迁移管理，启动时只做检查：没迁移就快速失败。
 	if !dbConn.Migrator().HasTable(&models.Comment{}) {
-		log.Fatal("数据库未迁移：请先执行 make migrate-up")
+		appLog.Error("数据库未迁移：请先执行 make migrate-up")
+		os.Exit(1)
 	}
 
 	// 4. 装配：db → service → handler → router。
@@ -56,12 +79,14 @@ func main() {
 		},
 		dbConn,
 		cfg.JWTSecret,
+		router.WithLogger(appLog),
 	)
 
 	// 5. 启动 HTTP 服务。
 	//    r.Run 内部阻塞，直到进程被 Ctrl+C 或 SIGTERM 终止；
 	//    优雅关闭在迭代 1 用 http.Server + Shutdown 实现。
 	if err := r.Run(fmt.Sprintf(":%d", cfg.Port)); err != nil {
-		log.Fatalf("server: %v", err)
+		appLog.Error("server 退出", "err", err)
+		os.Exit(1)
 	}
 }

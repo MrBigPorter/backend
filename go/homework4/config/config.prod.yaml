@@ -1,3 +1,5 @@
 port: 8080
 database_url: ""
 jwt_secret: ""
+log_level: warn
+log_format: json

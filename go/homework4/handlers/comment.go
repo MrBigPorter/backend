@@ -1,10 +1,10 @@
 package handlers
 
 import (
+	"blog/pkg/logger"
 	"blog/pkg/response"
 	"blog/service"
 	"errors"
-	"log"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -58,7 +58,7 @@ func (h *CommentHandler) Create(c *gin.Context) {
 			response.NotFound(c, "文章不存在")
 			return
 		}
-		log.Printf("create comment: %v", err)
+		logger.FromContext(c.Request.Context()).Error("create comment failed", "err", err)
 		response.Internal(c, "系统出错，请稍后再试")
 		return
 	}
@@ -81,7 +81,7 @@ func (h *CommentHandler) List(c *gin.Context) {
 			response.NotFound(c, "文章不存在")
 			return
 		}
-		log.Printf("list comments: %v", err)
+		logger.FromContext(c.Request.Context()).Error("list comments failed", "err", err)
 		response.Internal(c, "系统出错，请稍后再试")
 		return
 	}
@@ -114,7 +114,7 @@ func (h *CommentHandler) Delete(c *gin.Context) {
 			response.Forbidden(c, "没有权限删除该评论")
 			return
 		}
-		log.Printf("delete comment: %v", err)
+		logger.FromContext(c.Request.Context()).Error("delete comment failed", "err", err)
 		response.Internal(c, "系统出错，请稍后再试")
 		return
 	}

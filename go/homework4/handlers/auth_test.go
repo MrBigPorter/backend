@@ -204,6 +204,8 @@ func postJSON(t *testing.T, engine *gin.Engine, path, body string) *httptest.Res
 
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	// 固定 request_id，保证同一组请求的响应体可以逐字节比较。
+	req.Header.Set("X-Request-ID", "test-request-id")
 
 	rec := httptest.NewRecorder()
 	engine.ServeHTTP(rec, req)

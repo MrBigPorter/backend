@@ -3,10 +3,10 @@
 package handlers
 
 import (
+	"blog/pkg/logger"
 	"blog/pkg/response"
 	"blog/service"
 	"errors"
-	"log"
 
 	"github.com/gin-gonic/gin"
 )
@@ -56,7 +56,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		}
 
 		//  兜底：未知错误只记日志，响应里不暴露内部细节。
-		log.Printf("register failed: %v", err)
+		logger.FromContext(c.Request.Context()).Error("register failed", "err", err)
 		response.Internal(c, "服务器内部错误")
 		return
 	}
@@ -90,7 +90,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 			return
 		}
 
-		log.Printf("login failed: %v", err)
+		logger.FromContext(c.Request.Context()).Error("login failed", "err", err)
 		response.Internal(c, "服务器内部错误")
 		return
 	}

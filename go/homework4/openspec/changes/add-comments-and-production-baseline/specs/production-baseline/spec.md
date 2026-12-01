@@ -2,7 +2,7 @@
 
 ## Purpose
 
-为应用提供可重复、可回退的数据库迁移，以及健康检查、请求追踪与优雅关闭，使每次部署都能安全上线并快速排障。
+为应用提供可重复、可回退的数据库迁移，以及健康检查、请求追踪、结构化日志与优雅关闭，使每次部署都能安全上线并快速排障。
 
 ## ADDED Requirements
 
@@ -72,6 +72,54 @@
 
 - **WHEN** 连续发起两个未带 ID 的请求
 - **THEN** 两次返回的 `request_id` 不相同
+
+### Requirement: 结构化日志
+
+运行日志 MUST 使用 `log/slog` 输出到 stdout，包含级别、时间、消息与结构化字段；开发环境 MUST 使用文本格式与 info 级别，生产环境 MUST 使用 JSON 格式与 warn 级别，且 MUST 可通过 `LOG_LEVEL`、`LOG_FORMAT` 覆盖。每个请求 MUST 产生一条访问日志，包含 `request_id`、method、path、status、latency；2xx/3xx 记为 info，4xx 记为 warn，5xx 记为 error。日志 MUST NOT 包含密码、token、Authorization 头或请求体。GORM SQL 日志 MUST 使用同一 logger，保留参数化占位符与 200ms 慢查询阈值。
+
+#### Scenario: 访问日志字段与级别
+
+- **WHEN** 一个请求经过完整中间件链
+- **THEN** 输出一条访问日志，含 `request_id`、method、path、status、latency；2xx 为 info，4xx 为 warn，5xx 为 error
+
+#### Scenario: 日志与响应使用同一 ID
+
+- **WHEN** 请求带 `X-Request-ID: trace-123`
+- **THEN** 响应头、响应体 `request_id` 与访问日志中的值均为 `trace-123`
+
+#### Scenario: 环境格式与级别
+
+- **WHEN** 以生产配置启动
+- **THEN** 日志为 JSON 格式、默认 warn 级别；非法的 `LOG_LEVEL`/`LOG_FORMAT` 使启动失败
+
+#### Scenario: GORM 日志
+
+- **WHEN** 执行一条 SQL
+- **THEN** 日志使用参数占位符，不出现参数值；超过 200ms 的查询记为 warn；执行失败记为 error
+
+#### Scenario: 不记录敏感信息
+
+- **WHEN** 请求携带密码、token 或 Authorization 头
+- **THEN** 访问日志与错误日志均不包含这些值，也不包含请求体
+
+### Requirement: 统一错误出口
+
+未知路由 MUST 返回 404 与 `code=40400`；已知路径使用不支持的方法 MUST 返回 405 与 `code=40500`；panic MUST 被恢复为 500 与 `code=50000`，进程不退出。上述响应 MUST 使用统一 JSON 结构，并在请求经过追踪中间件时包含 `request_id`。若 panic 发生时响应已写出，服务 MUST NOT 再次写响应体，但仍 MUST 记录 error 日志，且 MUST 中止后续 handler 执行。
+
+#### Scenario: 未知路由与错误方法
+
+- **WHEN** 请求不存在的路径，或对已知路径使用不支持的方法
+- **THEN** 分别返回 404/`40400` 与 405/`40500` 的统一 JSON，且包含 `request_id`
+
+#### Scenario: panic 被统一处理
+
+- **WHEN** handler 发生 panic 且尚未写出响应
+- **THEN** 返回 500/`50000` 的统一 JSON，记录含堆栈的 error 日志与 `request_id`，进程继续运行
+
+#### Scenario: panic 时响应已写出
+
+- **WHEN** handler 写出部分响应后 panic
+- **THEN** 不重复写响应体，仍记录 error 日志，访问日志记录 500
 
 ### Requirement: HTTP 服务超时与优雅关闭
 
