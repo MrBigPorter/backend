@@ -21,7 +21,7 @@
      │           comments              │
      │ id / content                    │
      │ user_id FK / post_id FK idx     │
-     │ deleted_at                      │
+     │ status / deleted_at / updated_at│
      └────────────────────────────────┘
 
      posts N:M tags  ──►  post_tags (post_id, tag_id)
@@ -74,13 +74,28 @@
 | 字段 | 类型 | 约束 |
 |---|---|---|
 | id | bigserial | PK |
-| content | text | NOT NULL |
+| content | text | NOT NULL；trim 后 1–1000 字符（CHECK `char_length`） |
 | user_id | bigint | NOT NULL, FK users(id) |
-| post_id | bigint | NOT NULL, FK posts(id), index |
-| deleted_at | timestamptz | 软删除 |
-| created_at | timestamptz | NOT NULL |
+| post_id | bigint | NOT NULL, FK posts(id) ON DELETE CASCADE |
+| status | varchar(20) | NOT NULL DEFAULT 'pending'；CHECK 只能是 pending/approved/rejected |
+| deleted_at | timestamptz | 软删除，index |
+| created_at / updated_at | timestamptz | NOT NULL DEFAULT now() |
 
-索引：`idx_comments_post_id (post_id)`。
+索引：
+- `idx_comments_post_id (post_id)`
+- `idx_comments_user_id (user_id)`
+- `idx_comments_status (status)`
+- `idx_comments_deleted_at (deleted_at)`
+
+阶段 1 没有审核流程：service 创建时直接写 `approved`，公开列表只返回 `approved AND deleted_at IS NULL`。数据库默认值仍是 `pending`，为后续人工审核保留安全默认。`post_id` 使用 `ON DELETE CASCADE`，因为迭代 2 之前文章仍是硬删除；文章的 `DELETE` 不能因存在评论而失败。
+
+### 迭代 1 基线说明
+
+`000001_baseline` 镜像的是**当前 AutoMigrate 实际建出的表**，不是上文的最终态：
+
+- `users`/`posts` 的 `created_at`、`updated_at` 为**可空**时间列；`docs` 最终态写的 `NOT NULL` 留到后续迁移收紧
+- `users` 唯一性由 `idx_users_username`、`idx_users_email` 唯一索引保证；`posts.user_id` 索引为 `idx_posts_user_id`，外键为 `fk_posts_user`
+- up 使用 `IF NOT EXISTS`，已有开发库可原地接管；迁移前后需用 `\d` 或 `information_schema` 核对，防止漂移被掩盖
 
 ### tags / post_tags
 
@@ -104,7 +119,7 @@ CREATE INDEX idx_post_tags_tag_id ON post_tags (tag_id);
 |---|---|---|
 | 0 | AutoMigrate 建 users、posts | 无（技术债） |
 | 0（登录） | users 加 `token_version`；迭代 1 并入基线 | 无（AutoMigrate） |
-| 1 | 基线化；新建 comments + 外键 + 索引 | `000001_baseline`、`000002_comments` |
+| 1 | 基线化（golang-migrate 库方式：`cmd/migrate` + Makefile）；新建 comments + 外键 + 索引 | `000001_baseline`、`000002_comments` |
 | 2 | posts 加 status / view_count / deleted_at；建索引；老数据回填 published | `000003_post_lifecycle` |
 | 3 | pg_trgm 扩展 + 标题 GIN 索引 | `000004_search_index` |
 | 4 | users 加 nickname / avatar_url / role / password_updated_at；回填；lower(email) 唯一索引 | `000005_user_profile` |
@@ -149,6 +164,17 @@ DROP INDEX IF EXISTS idx_users_email;
 6. 失败进入 dirty 状态：定位失败语句，`migrate force <version>` 恢复后再修
 7. 生产回滚优先"向前修复"（新写一个迁移），而不是 down
 8. 改动已有表（如给 `users` 加列）前先备份，并验证备份可读；具体命令与恢复演练见 [runbook.md](runbook.md) 3.1
+
+本地命令统一走 Makefile（内部调用 `go run ./cmd/migrate`，SQL 通过 `//go:embed` 打包）：
+
+```bash
+make migrate-up        # 升到最新版本
+make migrate-version   # 查看当前版本与 dirty 状态
+make migrate-down      # 回退一个版本（只允许对测试库）
+make migrate-force V=1 # dirty 状态下强制标记版本
+```
+
+测试库验证 up/down/up 时用环境变量覆盖 DSN，对 `TEST_DATABASE_URL` 执行 `DATABASE_URL="$TEST_DATABASE_URL" go run ./cmd/migrate down 1`，再 `up`。
 
 ## 五、迁移演练清单
 

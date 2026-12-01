@@ -2,10 +2,10 @@ package middleware
 
 import (
 	"blog/models"
+	"blog/pkg/logger"
 	"blog/pkg/response"
 	"blog/pkg/token"
 	"errors"
-	"log"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -44,7 +44,7 @@ func RequireAuth(db *gorm.DB, secret string) gin.HandlerFunc {
 			return
 		} else if err != nil {
 			// 数据库不可用：返回 503，不能伪装成 401，否则客户端会误清登录态。
-			log.Printf("auth middleware: %v", err)
+			logger.FromContext(ctx.Request.Context()).Error("auth middleware failed", "err", err)
 			response.Unavailable(ctx, "服务暂时不可用，请稍后重试")
 			ctx.Abort()
 			return

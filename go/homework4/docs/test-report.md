@@ -493,3 +493,114 @@ ok  	blog/smoke	0.918s
 - 500 分支没有放进 curl 冒烟：需要停掉数据库才能触发，属于破坏性操作；由 `TestRegisterHandlerInternalError`、`TestPostHandlerReadInternalError` 自动化覆盖。
 - 注册限流不在迭代 0 范围（见 `openspec/changes/add-user-registration/proposal.md` 的 Non-Goals）；请求体上限已在登录迭代落地，见第四节。
 - 受保护文章接口在数据库故障时返回 503（中间件行为），由 `TestPostHandlerAuthDBUnavailable` 覆盖；公开读接口的 500 由 `TestPostHandlerReadInternalError` 覆盖。
+
+## 十二、错误处理与日志记录（2026-12-01）
+
+### 12.1 自动化测试
+
+```bash
+cd go/homework4
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race -count=1 -p 1 ./...
+```
+
+结果：
+
+```text
+ok  	blog/db	1.661s
+ok  	blog/handlers	35.167s
+ok  	blog/middleware	2.292s
+ok  	blog/migrations	1.564s
+ok  	blog/pkg/logger	1.446s
+ok  	blog/pkg/token	1.449s
+ok  	blog/router	1.624s
+ok  	blog/service	18.373s
+```
+
+无 `DATA RACE`。业务表测试建表统一走 `migrations.Up`：service 的 auth/post/comment helper 清空 `comments, posts, users`；handler 每次重建 `handlers_test` schema 后跑迁移；middleware 只依赖 `users`，仍在独立 schema 中用 `AutoMigrate`。
+
+本轮新增覆盖：
+
+| 层 | 测试 | 覆盖点 | 结果 |
+|---|---|---|---|
+| `pkg/logger` | `TestParseFormat` / `TestParseLevel` | text/json、debug/info/warn/error，非法值返回错误 | PASS |
+| `pkg/logger` | `TestNewText` / `TestNewJSON` / `TestNewInvalidFormat` | 两种 handler 输出格式、非法格式报错 | PASS |
+| `pkg/logger` | `TestNewLevelFilter` | 低于级别的日志被丢弃 | PASS |
+| `pkg/logger` | `TestContextRoundTrip` / `TestFromContextFallback` / `TestDiscard` | context 往返、无 logger 回退 `slog.Default()`、Discard 静默 | PASS |
+| `middleware` | `TestRequestIDUsesValidHeader` | 合法 `X-Request-ID` 原样沿用 | PASS |
+| `middleware` | `TestRequestIDGeneratesWhenMissing` | 缺失时生成 32 位 hex，两次不同 | PASS |
+| `middleware` | `TestRequestIDReplacesInvalid` | 空格、尖括号、65 字符、空值都替换 | PASS |
+| `middleware` | `TestRequestIDReplacesDuplicateHeaders` | 重复头视为非法，只回一个值 | PASS |
+| `middleware` | `TestAccessLogLevels` | 200 Info、404 Warn、500 Error，字段齐全 | PASS |
+| `middleware` | `TestAccessLogHandlerUsesSameLogger` | handler 从 context 取到的 logger 带同一 `request_id` | PASS |
+| `middleware` | `TestRecoveryReturnsUnifiedJSON` | panic → 500/`50000`，日志含 panic 与 stack，请求 ID 三处一致 | PASS |
+| `middleware` | `TestRecoveryAfterResponseWritten` | 已写响应不重复写 body，访问日志记 500 | PASS |
+| `middleware` | `TestRecoveryAbortsFollowingHandlers` | panic 后的 handler 执行 0 次（`Abort` 生效） | PASS |
+| `router` | `TestRouterNoRoute` | 未知路由 404/`40400`，带 `request_id` | PASS |
+| `router` | `TestRouterMethodNotAllowed` | 路径存在、方法错误 405/`40500` | PASS |
+| `router` | `TestRouterPanicIsUnifiedJSON` | panic 500/`50000` | PASS |
+| `db` | `TestWithSlogLoggerParameterizedSQL` | 日志含 `component=gorm` 与 `$1`，不含真实参数值 | PASS |
+| `db` | `TestWithSlogLoggerSlowQuery` | Warn 级别快查询静默，`pg_sleep(0.25)` 记 WARN | PASS |
+| `db` | `TestWithSlogLoggerError` | SQL 错误记 ERROR | PASS |
+| `service` | `TestMapCommentCreateError` | 文章外键 → `ErrPostNotFound`；用户外键、23505、非 PG 错误原样返回；包装错误可识别（6 个子用例） | PASS |
+| `service` | `TestMapCommentCreateErrorWithRealForeignKey` | 真实约束名验证文章/用户外键区分 | PASS |
+| `service` | `TestCreateCommentMapsForeignKeyRace` | GORM 回调模拟「查完文章后被删」，返回 `ErrPostNotFound` | PASS |
+| `migrations` | `TestMigrationUpDownUp` | 独立 schema `migrations_test`：表、级联外键、4 个索引、2 个 CHECK、`status` 默认值；up → down 1 → up | PASS |
+
+### 12.2 手工验证
+
+未知路由与错误方法：
+
+```bash
+curl -si -H 'X-Request-ID: trace-404' localhost:8080/api/v1/nope
+curl -si -H 'X-Request-ID: trace-405' -X DELETE localhost:8080/api/v1/login
+```
+
+```http
+HTTP/1.1 404 Not Found
+X-Request-Id: trace-404
+{"code":40400,"message":"资源不存在","request_id":"trace-404"}
+
+HTTP/1.1 405 Method Not Allowed
+Allow: POST
+X-Request-Id: trace-405
+{"code":40500,"message":"方法不允许","request_id":"trace-405"}
+```
+
+对应访问日志（同一个请求 ID）：
+
+```text
+level=WARN msg=http_request request_id=trace-404 component=http method=GET path=/api/v1/nope status=404 ...
+level=WARN msg=http_request request_id=trace-405 component=http method=DELETE path=/api/v1/login status=405 ...
+```
+
+GORM 同 logger：
+
+```text
+level=INFO msg="SQL executed" component=gorm trace.duration=1.121ms trace.sql="SELECT * FROM \"users\" WHERE \"users\".\"id\" = $1$" trace.rows=1
+```
+
+慢查询超过 200ms 记 WARN；dev 为 text/info，prod 为 JSON/warn，可通过 `LOG_LEVEL`/`LOG_FORMAT` 覆盖。
+
+### 12.3 冒烟测试
+
+```bash
+SMOKE_BASE_URL=http://localhost:8080 go test -tags smoke -count=1 -v ./smoke
+```
+
+结果：
+
+```text
+--- PASS: TestSmoke (0.49s)
+    --- PASS: TestSmoke/未知路由统一_404 (0.00s)
+    --- PASS: TestSmoke/错误方法统一_405 (0.00s)
+```
+
+冒烟所有请求现在固定携带 `X-Request-ID: smoke-request-id`，新增两条断言：404/405 的响应头 `X-Request-Id` 与响应体 `request_id` 均等于入站值。
+
+### 12.4 已知边界
+
+- SQL 日志暂不带 `request_id`：service 尚未接收 `context.Context`，列为迭代 2。
+- prod `LOG_LEVEL=warn` 会隐藏 2xx 访问日志；需要全量访问日志时临时设 `LOG_LEVEL=info`。
+- panic 的 HTTP 路径未放进 curl 冒烟（需要专门路由），由 `router`/`middleware` 自动化测试覆盖。
+- `/healthz`、优雅关闭与评论冒烟仍未实现，见 tasks.md 第 5、8、9 节。

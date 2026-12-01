@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"blog/db"
+	"blog/migrations"
 	"blog/models"
 
 	"gorm.io/gorm"
@@ -26,14 +27,14 @@ func newTestPostService(t *testing.T) *PostService {
 	if err != nil {
 		t.Fatalf("连接测试库失败: %v", err)
 	}
-	if err := conn.AutoMigrate(&models.User{}, &models.Post{}); err != nil {
-		t.Fatalf("迁移失败: %v", err)
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行迁移失败: %v", err)
 	}
-	if err := conn.Exec("TRUNCATE TABLE posts, users RESTART IDENTITY CASCADE").Error; err != nil {
+	if err := conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
 		t.Fatalf("清理测试数据失败: %v", err)
 	}
 	t.Cleanup(func() {
-		conn.Exec("TRUNCATE TABLE posts, users RESTART IDENTITY CASCADE")
+		conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE")
 	})
 
 	return NewPostService(conn)

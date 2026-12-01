@@ -13,6 +13,8 @@ type Config struct {
 	Port        int    `mapstructure:"port"`
 	DatabaseURL string `mapstructure:"database_url"`
 	JWTSecret   string `mapstructure:"jwt_secret"`
+	LogLevel    string `mapstructure:"log_level"`
+	LogFormat   string `mapstructure:"log_format"`
 }
 
 func Load() (*Config, error) {
@@ -32,6 +34,8 @@ func Load() (*Config, error) {
 	v.SetDefault("port", 8080)
 	v.SetDefault("database_url", "host=localhost port=5433 user=blog password=blog dbname=blog sslmode=disable")
 	v.SetDefault("jwt_secret", "dev-secret-change-me-at-least-32-bytes")
+	v.SetDefault("log_level", "info")
+	v.SetDefault("log_format", "text")
 	// 3. 环境变量覆盖：DATABASE_URL 对应 database_url
 	v.AutomaticEnv()
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))

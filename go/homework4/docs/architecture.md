@@ -56,7 +56,7 @@ homework4/
 职责：根目录只放启动入口和部署文件；每个 Go 包只负责一层；`main` 只做装配，路由集中在 `router/`；`pkg/` 不反向依赖上层；`docs/` 只放文档。
 
 后续迭代增加：
-- 迭代 1：`middleware/`、`migrations/`、`Dockerfile`、`Makefile`
+- 迭代 1（本次）：`migrations/`（`//go:embed` SQL）、`cmd/migrate/`、`Makefile`、`middleware/{requestid,accesslog,recovery}.go`、`pkg/logger/`、`pkg/requestid/`、`handlers/comment*.go`、`service/comment.go`、`models.Comment`；`/healthz` 与优雅关闭落进 `router`/`main`
 - 迭代 2：`pkg/apperr`、`pkg/logqueue`、`pkg/counter`
 - 迭代 3：`pkg/cache`（Redis）
 
@@ -147,6 +147,8 @@ compose up
 
 要点：迁移先于 app；未就绪不接流量；关闭必须有超时兜底，不能无限等待。
 
+迭代 1 的目标是「停止接收 → 等待在途请求（10s）→ 关闭数据库 → 退出」，由 tasks 8.1 实现；当前代码仍用 `r.Run`，尚未接入 `http.Server` 与信号处理。异步日志与浏览量 flush 随对应功能（迭代 2）加入，`/readyz` 拆分与指标留到迭代 6。
+
 ### 3.7 配置与密钥
 
 | 变量 | 说明 | 生产来源 |
@@ -155,6 +157,8 @@ compose up
 | `REDIS_ADDR` | `redis:6379` | Secret / ConfigMap |
 | `JWT_SECRET` | 签名密钥，≥32 字节；prod 拒绝开发默认值，轮换会使全部 token 失效 | Secret |
 | `PORT` | 8080 | ConfigMap |
+| `LOG_LEVEL` | `debug` / `info` / `warn` / `error`；dev 默认 info，prod 默认 warn | ConfigMap |
+| `LOG_FORMAT` | `text` / `json`；dev 默认 text，prod 默认 json | ConfigMap |
 | `CONFIG_ENV` | dev / prod | 环境变量 |
 
 原则：配置与镜像分离（12-factor）；密钥不进仓库、不进镜像；不同环境只改配置不改代码。
@@ -185,7 +189,7 @@ compose up
 | Redis | 容器 | 托管 Redis / 集群 |
 | 编排 | compose | K8s 或云平台 |
 | 探针 | `/healthz`、`/readyz` | liveness / readiness 分开配置 |
-| 日志 | stdout | 采集到 Loki / ELK |
+| 日志 | stdout，slog 结构化（dev text / prod JSON） | 采集到 Loki / ELK；高吞吐时经 Kafka 缓冲，见 [roadmap.md](roadmap.md)「日志与可观测链路」 |
 | 指标 | `/metrics` | Prometheus 抓取 + 告警 |
 | 资源 | 不限制 | CPU/内存 requests + limits |
 | 密钥 | .env | Secret 管理（Vault / KMS） |
@@ -205,19 +209,19 @@ compose up
 ## 四、请求处理链路
 
 ```
-RequestID → Logger → Recovery → BodyLimit → CORS → RateLimit → [Auth] → Timeout
+RequestID → AccessLog → Recovery → BodyLimit → CORS → RateLimit → [Auth] → Timeout
           → Handler → Service → GORM → PostgreSQL
 ```
 
 | 中间件 | 迭代 | 作用 |
 |---|---|---|
-| RequestID | 1 | 生成 `X-Request-ID`，写入 ctx 和日志 |
-| Logger | 1/2 | 记录方法、路径、状态、耗时；迭代 2 起异步投递 |
-| Recovery | 0 | panic 转 500，避免进程退出 |
+| RequestID | 1（本轮实现） | 生成或沿用 `X-Request-ID`，写入上下文、响应头、响应体与日志 |
+| AccessLog | 1（本轮实现） | 记录方法、路径、状态、耗时、client_ip、size 与 `request_id`；2xx/3xx info、4xx warn、5xx error，必须位于 Recovery 外层；迭代 2 起异步投递 |
+| Recovery | 1（本轮实现） | 自定义 Recovery：记录 panic 与堆栈，未写响应时转 500 统一 JSON，已写响应不重复写，并 `Abort` |
 | BodyLimit | 0（本次） | 全局请求体上限 1MB，超限按 400 处理 |
 | CORS | 6 | 跨域 |
 | RateLimit | 3 | 令牌桶，超限 429 |
-| Auth | 0（本次） | 解析 Bearer JWT，校验 `ver`，注入 user_id/username；失效 401，数据库故障 503。已挂到 `/api/v1/posts` 的写路由 |
+| Auth | 0（本次） | 解析 Bearer JWT，校验 `ver`，注入 user_id/username；失效 401，数据库故障 503。已挂到 `/api/v1/posts` 与 `/api/v1/comments` 的写路由，以及 `POST /api/v1/posts/:id/comments` |
 | Timeout | 2 | 每请求 3s，超时 504，并把 ctx 传给 GORM |
 
 ## 五、目录结构（最终态）
@@ -229,13 +233,14 @@ homework4/
 ├── config/{config.go,config.dev.yaml,config.prod.yaml}
 ├── models/models.go             # User / Post / Comment / Tag
 ├── middleware/
-│   ├── requestid.go  logger.go  recovery.go
+│   ├── requestid.go  accesslog.go  recovery.go
 │   ├── cors.go  ratelimit.go  auth.go  timeout.go
 │   └── metrics.go
 ├── handlers/{auth,post,comment,tag}.go
 ├── service/{auth,post,comment,tag}.go
 ├── pkg/
 │   ├── apperr/errors.go  response/response.go
+│   ├── logger/logger.go  requestid/requestid.go
 │   ├── logqueue/logqueue.go  counter/counter.go  cache/redis.go
 │   └── lru/lru.go
 ├── migrations/000001..000006_*.sql
@@ -250,7 +255,7 @@ homework4/
 响应结构与 code 总表见 **[errors.md](errors.md)**，此处不重复维护。
 
 - 请求绑定失败：handler 直接 `response.BadRequest`
-- service 哨兵错误：`ErrInvalidInput`、`ErrUsernameTaken`、`ErrEmailTaken`、`ErrInvalidCredentials`、`ErrPostNotFound`、`ErrForbidden` 集中在 `service/errors.go`，handler 用 `errors.Is` 映射
+- service 哨兵错误：`ErrInvalidInput`、`ErrUsernameTaken`、`ErrEmailTaken`、`ErrInvalidCredentials`、`ErrPostNotFound`、`ErrCommentNotFound`、`ErrForbidden` 集中在 `service/errors.go`，handler 用 `errors.Is` 映射
 - 401 分两种文案：登录凭据错误「用户名或密码错误」；token 失效「登录已失效，请重新登录」
 - 鉴权时数据库故障返回 503 / `50301`，不能当成 401
 - 未知错误只记日志，响应固定「服务器内部错误」，不泄露 SQL 或内部细节
@@ -263,7 +268,7 @@ homework4/
 - 签发与解析集中在 `pkg/token`；解析强制 HMAC 算法、issuer、`exp`、`iat`，并拒绝 `user_id=0`
 - 单端登录：登录成功使 `users.token_version + 1`，token 带 `ver`；中间件只查该列与 `ver` 比对，旧 token 立即失效
 - 数据库只存版本号，不存 token；无登出接口，退出登录靠再次登录或等待过期
-- 中间件已挂到文章受保护路由组（`POST/PUT/DELETE /api/v1/posts`）；公开读接口不经过鉴权
+- 中间件已挂到文章与评论的写路由：`POST/PUT/DELETE /api/v1/posts`、`POST /api/v1/posts/:id/comments`、`DELETE /api/v1/comments/:id`；公开读接口不经过鉴权
 - 压测（2026-11-29）：中间件附加开销约 0.23ms（一次主键查询），串行 P99 0.43ms，低于 1ms 目标；暂不加缓存，详见 [test-report.md](test-report.md) 第八节
 - `role` 不在本轮 claims 中，迭代 4 加入；解析侧需兼容没有 `role` 的旧 token
 
@@ -277,8 +282,15 @@ homework4/
 | 优雅关闭 | signal.NotifyContext + Server.Shutdown + WaitGroup | context、WaitGroup |
 | 限流（迭代 3） | x/time/rate 令牌桶 | 并发限速 |
 | LRU（可选） | map + container/list + RWMutex | 算法 #18 |
+| 详情页聚合（迭代 7） | errgroup.WithContext + 超时 + 可选依赖降级 | context 取消、并发收集 |
+| 缓存击穿（迭代 7） | singleflight + 本地 LRU/RWMutex + TTL 抖动 + 双失效 | 去重、读写锁、缓存一致性 |
+| 审核/通知队列（迭代 7） | 有界 channel + worker pool + WaitGroup + 重试 + 幂等 + drain | 背压、重试、优雅退出 |
+| 计数分片（迭代 7） | 分片 atomic.Uint64 + Ticker 批量落库 + 关闭 flush | 分片、批量写 |
+| 压测与泄漏检测（迭代 7） | testing.B、pprof、goleak、连接池参数 | 性能观测 |
 
 原则：并发代码必须有 `-race` 测试；关闭路径必须能排出所有 worker。
+
+迭代 7 的场景细节、依赖顺序与验收标准见 `docs/roadmap.md` 的「迭代 7 — 并发与高负载」，此处只保留实现要点，避免两处维护两份清单。
 
 ## 九、已知安全风险
 

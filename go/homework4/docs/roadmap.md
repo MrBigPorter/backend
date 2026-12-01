@@ -7,12 +7,75 @@
 | 迭代 | 主题 | 新需求 | 技术/架构升级 | 迁移演练 | 可交付 |
 |---|---|---|---|---|---|
 | 0 | MVP | 注册/登录、文章 CRUD | 项目骨架、Viper 配置、handler/service、统一返回、Compose 起 PG、AutoMigrate | 无（故意留技术债） | 可演示 |
-| 1 | 评论 + 生产基线 | 评论 | golang-migrate、优雅关闭、Request-ID、healthz、Makefile、首批测试 | 基线迁移、建表+外键+索引、down | **作业交付点** |
+| 1 | 评论 + 生产基线 | 评论 | golang-migrate、优雅关闭、Request-ID、healthz、slog 结构化日志、统一错误出口、Makefile、首批测试 | 基线迁移、建表+外键+索引、down | **作业交付点** |
 | 2 | 文章生命周期 | 草稿/发布、软删除、浏览量 | 状态机、GORM 软删除、atomic 计数+Ticker、异步日志、超时中间件 | 加列+默认值+回填、数据迁移、索引 | 可交付 |
-| 3 | 规模与查询 | 分页、标题搜索、热门文章 | 分页、Preload 防 N+1、EXPLAIN、Redis 缓存、限流 | 索引、pg_trgm、并发建索引的坑 | 可交付 |
-| 4 | 用户体系 | 昵称/头像、角色、改密码 | RBAC、JWT claims 兼容旧 token | 加列回填、大小写不敏感唯一索引 | 可交付 |
+| 3 | 规模与查询 | 分页、评论分页、标题搜索、热门文章 | 分页、Preload 防 N+1、EXPLAIN、Redis 缓存、限流 | 索引、pg_trgm、并发建索引的坑 | 可交付 |
+| 4 | 用户体系 | 昵称/头像、角色、改密码、评论审核/管理员 | RBAC、JWT claims 兼容旧 token、评论审核状态机 | 加列回填、大小写不敏感唯一索引 | 可交付 |
 | 5 | 标签系统 | 标签、按标签筛选 | GORM many2many | 关联表、复合主键、唯一约束 | 可交付 |
-| 6 | 生产化收尾 | 无新业务 | Prometheus、Swagger、CORS、CI、lint、全量测试、发布演练 | 版本升级演练、兼容旧代码发布 | 可交付 |
+| 6 | 生产化收尾 | 无新业务 | Prometheus、Swagger、CORS、CI、lint、全量测试、日志采集（Vector/Alloy → Loki → Grafana）、发布演练 | 版本升级演练、兼容旧代码发布 | 可交付 |
+| 7 | 并发与高负载专项 | 详情聚合、缓存击穿防护、审核/通知队列、计数分片 | errgroup、singleflight、worker pool、atomic 分片、pprof/goleak、连接池调优、Kafka 日志缓冲演练 | 无新增结构（点赞分片依赖点赞功能） | 压测报告 + 并发测试 |
+
+## 评论后续项（迭代 1 非目标）
+
+迭代 1 只交付评论核心（发表、公开列表、作者软删除）。以下项目从 `add-comments-and-production-baseline` 的 proposal 中登记到这里，归档后以本表为准：
+
+| 项目 | 安排 | 依赖 / 说明 |
+|---|---|---|
+| 评论审核接口（approve/reject） | 迭代 4 | 复用 `status` 列：`pending → approved/rejected`，终态不可再改，重复审核 409 |
+| 管理员身份 | 迭代 4 | `users.role` 或配置白名单，随审核接口一起定；复用 `RequireAuth` |
+| 审核队列 | 迭代 4 | 管理员分页查看 pending 评论；与评论分页共用分页方案 |
+| 评论分页 | 迭代 3 | 与文章分页一起定参数、响应结构；列表当前全量返回 |
+| 敏感词过滤 | 迭代 4 | 审核配套；命中可转 `pending` 或直接 `rejected` |
+| 楼中楼回复 | 未排期（候选「互动增强」） | 需迁移加 `parent_id`，先定层级上限与父评论删除策略 |
+| 点赞 | 未排期（候选「互动增强」） | 需新表与计数，注意并发与幂等 |
+| 文章草稿/发布状态 | 迭代 2（已排期） | 迭代 2 起评论只允许已发布且未删除的文章；迭代 1 所有存在的文章都视为可评论 |
+
+迭代 1 的表结构已为审核预留：`comments.status`（默认 `pending`，阶段 1 写入 `approved`）、`deleted_at`、`updated_at`、内容与状态 CHECK。后续审核迭代只加接口、权限和查询，不重建表；切换人工审核只需把创建时的写入值从 `approved` 改为 `pending` 并补审核接口。
+
+## 日志与可观测链路
+
+日志分四段演进，每段可独立验收；迭代 1 只交付第一段，后三段按迭代推进。
+
+| 阶段 | 迭代 | 内容 | 验收 |
+|---|---|---|---|
+| 应用侧 | 1（本变更） | `log/slog` 结构化、`LOG_LEVEL`/`LOG_FORMAT`、访问日志、`request_id` 贯穿响应与日志、GORM 同 logger、统一 404/405/panic | 日志为单行 JSON/text，可按 `request_id` 串起一次请求；无敏感信息 |
+| 异步与上下文 | 2 | service 接收 `context.Context`，SQL 日志带 `request_id`；异步日志队列与满队列策略 | 慢请求可同时看到 HTTP、SQL 日志；队列满可观测 |
+| 采集、存储与告警 | 6 | Docker 日志驱动 → Vector/Alloy/Fluent Bit → Loki（标签索引，chunk 落 S3/MinIO）→ Grafana LogQL；Prometheus 指标与日志告警联动 | 应用无需改代码即可集中查询；5xx 比例、panic、日志断流有告警 |
+| 高吞吐缓冲 | 7（演练） | 应用 → Kafka（`key=request_id` 保序）→ Vector → Loki；观察积压与恢复 | 见下方「迭代 7 演练」 |
+
+企业环境里常见的选择：小规模直接 Docker 日志驱动 + Alloy/Vector 推 Loki；规模大或下游易抖动时在中间加 Kafka 做缓冲和削峰，Loki 只负责存储与查询。NATS/JetStream 是更轻的备选，功能近似但生态与运维经验不如 Kafka 普遍。
+
+### 迭代 7 演练：Kafka 日志缓冲
+
+目标是在本机把「高并发下日志不丢、可回放」跑通，不做生产级集群。
+
+- **拓扑**：单节点 KRaft（无 ZooKeeper），应用 → topic `app-logs` → Vector consumer → Loki → Grafana。
+- **资源约束**：本机 M3/16GB、磁盘约 31GB 可用。Docker Desktop 当前 4GB 内存，演练前调到 6GB；Kafka 设 `KAFKA_HEAP_OPTS=-Xmx512m -Xms256m`，整套（Kafka + Vector + Loki + Grafana）约 2.5–3GB。
+- **保留策略**：topic `retention.ms=1h`、`retention.bytes=1GB`；Loki 保留 24–48h；演练结束 `docker compose down -v` 清理卷。
+- **演练项**：
+  1. 生产者用 `request_id` 作消息 key，验证同一请求日志落在同一分区、消费端顺序一致。
+  2. 关掉 Vector，用压测产生积压，观察 consumer lag；恢复后确认积压追平、无丢失。
+  3. 对比 `acks=0/1/all` 下的吞吐与模拟 broker 故障时的丢失情况。
+  4. Vector 从 Kafka 读出后写 Loki，用 `{job="blog"} | json | request_id="trace-123"` 还原一次请求链路。
+- **不在本轮做**：多副本、跨机房、日志加密与脱敏流水线、长期归档。
+
+## 迭代 7 — 并发与高负载（迭代 0–6 完成后）
+
+**前置**：迭代 2 的浏览量计数与异步日志、迭代 3 的 Redis 缓存与限流、迭代 4 的审核状态机已落地。迭代 7 不新增业务功能，只把已有场景从「能跑」加固到「并发正确、可观测、扛得住压测」；点赞分片依赖点赞功能先排期，未排期则跳过。
+
+| # | 场景 | 核心问题 | Go 原语 | 验收 |
+|---|---|---|---|---|
+| 0 | 压测与观测基线 | 没有基线无法证明改动有效；先暴露连接池/goroutine 泄漏 | `testing.B`、`-race`、goleak、pprof（CPU/mem/block/mutex）、连接池参数 | p50/p99、QPS、连接池占用有记录；goleak 无泄漏；压测脚本入库 |
+| 1 | 热帖阅读计数 | 每请求 UPDATE 会锁行、写放大 | `atomic.Uint64`、按文章分片、`time.Ticker` 批量落库、关闭时 flush、`WaitGroup` | 1 万 goroutine 并发 +1 最终精确；落库次数远小于请求数；停机不丢计数 |
+| 2 | 详情页并发聚合 | 文章/作者/评论数/标签/浏览量串行查询，延迟叠加 | `errgroup.WithContext`、`context.WithTimeout`、可选依赖降级 | 4 个 100ms 依赖总耗时接近 100ms；单依赖卡住时 300ms 内返回；ctx 取消可传导 |
+| 3 | 缓存击穿与一致性 | 热点 key 过期瞬间打穿 DB；更新后旧缓存 | `singleflight.Group`、`sync.RWMutex` + LRU、TTL 抖动、更新/删除双失效 | 1000 并发请求过期 key 只回源 1 次；更新后下次读是新值；Redis 故障降级 DB 仍 200 |
+| 4 | 接口限流加固 | 限流器 map 的并发安全与生命周期易错 | `x/time/rate`、`sync.Map` 或 RWMutex + 清理 ticker、`429 + Retry-After` | 突发 N 次放行、第 N+1 次 429；并发打点无 race；空闲 limiter 被回收，map 不无限增长 |
+| 5 | 异步事件与审核队列 | 审核/通知不该阻塞请求；要背压、重试、幂等、优雅退出 | 有界 `chan`、`select`、worker pool、`WaitGroup`、退避重试、事件幂等键、关闭 drain | 入队成功的事件不丢；队列满有明确策略且可观测；重复事件只处理一次；停机 10s 内排空 |
+| 6 | 点赞/计数分片（可选） | 热帖计数分片的进阶案例 | 唯一索引幂等 + 分片 atomic + 批量落库 | 重复点赞不重复计数；并发点赞无丢失；分片 flush 正确 |
+
+**实施顺序**：0 压测基线 → 1/3/4 加固 → 2 聚合 → 5 队列 → 6 可选 → 日志链路 Kafka 缓冲演练 → 最终压测报告与并发测试归档（可作为迭代 7 的验收材料，不进 CI 的压测单独存放）。
+
+**非目标**：分布式锁、MQ、多实例任务协调、跨实例计数一致性——这些留到迭代 7 之后的「企业级后续」再评估。
 
 ## 每轮固定动作
 
@@ -30,4 +93,4 @@
 
 ## 企业级后续（不在本作业范围）
 
-MQ（RabbitMQ/NATS：评论通知、异步任务）→ OpenTelemetry 链路追踪 → CI/CD 与灰度 → K8s/服务网格 → 分库分表/多机房容灾。每项注明"解决什么问题"，不堆名词。
+MQ（RabbitMQ/NATS：评论通知、异步任务）→ OpenTelemetry 链路追踪 → CI/CD 与灰度 → K8s/服务网格 → 分库分表/多机房容灾。每项注明"解决什么问题"，不堆名词。跨实例一致性、分布式锁与 MQ 在迭代 7 完成并明确单实例边界后再评估。

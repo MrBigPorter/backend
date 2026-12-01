@@ -1,4 +1,4 @@
-# 环境配置（迭代 0）
+# 环境配置
 
 本文讲配置项与工具清单；启动、测试、模拟生产的具体命令见 [runbook.md](runbook.md)。
 
@@ -44,17 +44,22 @@
 port: 8080
 database_url: "host=localhost port=5433 user=blog password=blog dbname=blog sslmode=disable"
 jwt_secret: "dev-secret-change-me-at-least-32-bytes"
+log_level: info       # dev 默认 info
+log_format: text      # dev 默认 text；prod 用 json
 ```
 
 - 优先级：环境变量 > 配置文件（Viper `AutomaticEnv` + `SetEnvKeyReplacer(".", "_")`）
-- 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT` 覆盖 yaml，不把密钥写进文件
-- 启动校验：`JWT_SECRET` 至少 32 字节；`CONFIG_ENV=prod` 时拒绝开发默认值，避免默认密钥上线
+- 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT` 覆盖 yaml，不把密钥写进文件
+- 日志只写 stdout，不落文件、不进数据库；`LOG_LEVEL` 支持 `debug/info/warn/error`，`LOG_FORMAT` 支持 `text/json`，非法值启动失败
+- prod 默认 `warn`：2xx 访问日志不出，排障时临时 `LOG_LEVEL=info`；采集、存储与告警链路见 [roadmap.md](roadmap.md)「日志与可观测链路」
+- 启动校验：当前代码只检查 `JWT_SECRET` 非空；文档目标（≥32 字节、prod 拒绝开发默认值）尚未实现，属既有偏差，迭代 1 不扩大范围
 - `.env` 可选：本地临时覆盖时 `set -a; source .env; set +a`；不加载也能跑，yaml 已有默认值
 
 ## 4. Go 模块与依赖
 
 - `go mod init blog`
 - 依赖：gin、gorm.io/gorm、gorm.io/driver/postgres、golang-jwt/jwt/v5、golang.org/x/crypto（bcrypt）、spf13/viper
+- 迭代 1 新增：`github.com/golang-migrate/migrate/v4`（含 `database/pgx/v5`、`source/iofs`）；不需要单独安装 migrate CLI，统一走 `go run ./cmd/migrate` / `make migrate-*`
 - 国内网络可设 `GOPROXY=https://goproxy.cn,direct`
 - 验证：`go mod tidy && go build ./...`
 
@@ -63,9 +68,9 @@ jwt_secret: "dev-secret-change-me-at-least-32-bytes"
 | 迭代 | 工具 | 用途 |
 |---|---|---|
 | 0 | curl、jq、Postman（可选）、Viper、air（热重载） | 冒烟测试、配置加载、改代码自动重启 |
-| 1 | golang-migrate CLI、golangci-lint、make | 迁移、静态检查、命令入口 |
+| 1 | make、golang-migrate（Go 库 + `cmd/migrate`，不装 CLI） | 迁移、命令入口 |
 | 3 | redis-cli（容器内） | 查缓存 key |
-| 6 | swag CLI | 生成 Swagger |
+| 6 | swag CLI、golangci-lint | 生成 Swagger、静态检查 |
 
 ## 6. 环境文件与忽略
 
@@ -84,8 +89,11 @@ docker compose up -d --wait db            # 拉起并等 healthy
 psql "host=localhost port=5433 user=blog password=blog dbname=blog sslmode=disable" -c 'select 1'
 set -a; source .env; set +a            # 可选：用 .env 覆盖 yaml 默认值
 go build ./...
-go run .                                  # 代码阶段再执行
-curl -s localhost:8080/healthz            # 迭代 1 后可用；当前返回 404
+make migrate-up                           # 迭代 1 实现后：先迁移
+go run .
+curl -s localhost:8080/healthz            # 迭代 1 实现后可用；未实现前返回 404
+curl -si -H 'X-Request-ID: trace-123' localhost:8080/api/v1/posts | head -1
+LOG_LEVEL=debug LOG_FORMAT=json go run .  # 临时看调试日志（JSON 输出）
 ```
 
 ## 8. 常见坑
@@ -103,4 +111,4 @@ curl -s localhost:8080/healthz            # 迭代 1 后可用；当前返回 40
 
 ## 9. 阶段 1 不需要
 
-Redis（迭代 3）、Prometheus/Swagger（迭代 6）、golang-migrate/测试库（迭代 1）、K8s/CI（迭代 6）。
+Redis（迭代 3）、Prometheus/Swagger（迭代 6）、K8s/CI（迭代 6）；`migrate` CLI 也不需要——迁移以 Go 库方式编译进 `cmd/migrate`。测试库 `blog_test` 是迭代 1 的必备项。

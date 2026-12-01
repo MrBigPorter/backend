@@ -1,10 +1,10 @@
 package handlers
 
 import (
+	"blog/pkg/logger"
 	"blog/pkg/response"
 	"blog/service"
 	"errors"
-	"log"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -52,7 +52,7 @@ func (h *PostHandler) Create(c *gin.Context) {
 			response.BadRequest(c, err.Error())
 			return
 		}
-		log.Printf("create post: %v", err)
+		logger.FromContext(c.Request.Context()).Error("create post failed", "err", err)
 		//内部报错
 		response.Internal(c, "系统出错，请稍后再试")
 		return
@@ -80,7 +80,7 @@ func (h *PostHandler) Get(c *gin.Context) {
 			response.NotFound(c, "资源不存在")
 			return
 		}
-		log.Printf("get post: %v", err)
+		logger.FromContext(c.Request.Context()).Error("get post failed", "err", err)
 		response.Internal(c, "系统出错，请稍后再试")
 		return
 	}
@@ -94,7 +94,7 @@ func (h *PostHandler) List(c *gin.Context) {
 	posts, err := h.post.List()
 	//2.只有数据库报错
 	if err != nil {
-		log.Printf("get post list: %v", err)
+		logger.FromContext(c.Request.Context()).Error("get post list failed", "err", err)
 		response.Internal(c, "系统出错，请稍后再试")
 		return
 	}
@@ -140,7 +140,7 @@ func (h *PostHandler) Update(c *gin.Context) {
 			response.Forbidden(c, "无权限")
 			return
 		}
-		log.Printf("update post: %v", err)
+		logger.FromContext(c.Request.Context()).Error("update post failed", "err", err)
 		response.Internal(c, "系统出错，请稍后再试")
 		return
 	}
@@ -173,7 +173,7 @@ func (h *PostHandler) Delete(c *gin.Context) {
 			response.Forbidden(c, "无权限")
 			return
 		}
-		log.Printf("delete post: %v", err)
+		logger.FromContext(c.Request.Context()).Error("delete post failed", "err", err)
 		response.Internal(c, "系统出错，请稍后再试")
 		return
 	}

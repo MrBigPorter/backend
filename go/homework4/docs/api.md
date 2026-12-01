@@ -20,7 +20,13 @@
 {"code":40100,"message":"用户名或密码错误"}
 ```
 
-错误码含义、401 的两种文案、503 与 401 的区别见 **[errors.md](errors.md)**，本文不重复。`request_id` 是迭代 1 的目标字段，当前尚未输出。
+错误码含义、401 的两种文案、503 与 401 的区别见 **[errors.md](errors.md)**，本文不重复。
+
+**请求追踪**：响应头带 `X-Request-ID`，响应体带同值的 `request_id`。客户端可自带 `X-Request-ID`（1–64 位字母、数字、`.`、`_`、`-`）；不符合规则时服务端会重新生成，日志使用同一个值。
+
+**全局兜底**：未知路由返回 404/`40400`，已知路径使用不支持的方法返回 405/`40500`，panic 返回 500/`50000`；均为统一 JSON，带 `request_id`。
+
+**健康检查**：`GET /healthz`，不在 `/api/v1` 下，免鉴权。数据库可连接返回 200；不可用返回 503/`50301`。
 
 ## 二、接口清单
 
@@ -35,6 +41,7 @@
 | 0 | DELETE | /api/v1/posts/:id | 是 | 删除，仅作者（迭代 4 起 admin 可操作） |
 | 1 | GET | /api/v1/posts/:id/comments | 否 | 某文章评论列表 |
 | 1 | POST | /api/v1/posts/:id/comments | 是 | 发表评论 |
+| 1 | DELETE | /api/v1/comments/:id | 是 | 删除评论，仅评论作者 |
 | 2 | PATCH | /api/v1/posts/:id/publish | 是 | 草稿发布 |
 | 3 | GET | /api/v1/posts?page=&size=&q=&tag= | 否 | 分页/搜索/标签筛选 |
 | 4 | GET | /api/v1/users/me | 是 | 当前用户资料 |
@@ -187,6 +194,67 @@ Authorization: Bearer <token>
 - 404 文章不存在或已删除（`code=40400`）
 - 500 数据库错误（`code=50000`）
 
+### 评论列表（迭代 1，公开）
+
+```http
+GET /api/v1/posts/1/comments
+```
+
+成功返回 200，data 为数组，按 `created_at` 升序、同一时间按 `id` 升序；无评论时是 `[]`。只返回已通过（`status=approved`）且未删除的评论。
+
+```json
+{"code":0,"message":"ok","data":[
+  {"id":1,"post_id":1,"user_id":2,"username":"alice","content":"写得不错","created_at":"2026-11-30T10:00:00Z"}
+]}
+```
+
+- 200：公开接口，不读取 `Authorization`；带无效或旧 token 仍返回 200
+- 400：`:id` 为 `0`、负数或非数字（`code=40000`），不查库
+- 404：文章不存在（`code=40400`，「资源不存在」）
+- 500：数据库错误（`code=50000`）
+
+### 发表评论（迭代 1，需登录）
+
+```http
+POST /api/v1/posts/1/comments
+Authorization: Bearer <token>
+
+{"content":"写得不错"}
+```
+
+| 字段 | 规则 |
+|---|---|
+| content | 必填；trim 后按字符（rune）计 1–1000；存 trim 后的值 |
+| user_id / status | 不接受，传了也忽略；作者取自 token，状态由服务端决定 |
+
+阶段 1 没有审核流程，创建即记为 `approved`，立即出现在公开列表。成功返回 201：
+
+```json
+{"code":0,"message":"ok","data":{"id":1,"post_id":1,"user_id":2,"username":"alice","content":"写得不错","created_at":"2026-11-30T10:00:00Z"}}
+```
+
+- 400 内容为空/超长/非法 JSON / `:id` 非法 / body 超过 1MB（`code=40000`）；内容校验先于文章存在性
+- 401 无 token / token 无效、过期、版本失效（`code=40100`）
+- 404 文章不存在（`code=40400`）
+- 503 鉴权时数据库不可用（`code=50301`）
+- 500 数据库错误（`code=50000`）
+
+### 删除评论（迭代 1，需登录，仅评论作者）
+
+```http
+DELETE /api/v1/comments/1
+Authorization: Bearer <token>
+```
+
+软删除：接口返回后评论从公开列表消失，数据库保留该行并写入 `deleted_at`。
+
+- 200：`{"code":0,"message":"ok"}`，统一结构，不使用 204
+- 400 `:id` 非法（`code=40000`）
+- 401 未登录或 token 失效（`code=40100`）
+- 403 评论存在但不是作者（`code=40300`，「无权限」）
+- 404 评论不存在或已删除（`code=40400`）
+- 500 数据库错误（`code=50000`）
+
 ### 分页（迭代 3）
 
 ```http
@@ -228,4 +296,4 @@ curl -s -X DELETE $BASE/posts/1 -H "Authorization: Bearer $TOKEN"
 SMOKE_BASE_URL=http://localhost:8080 go test -tags smoke -count=1 -v ./smoke
 ```
 
-覆盖注册、重复注册、username/email 登录、枚举防护、缺字段、1MB 请求体上限；文章接口实现后由冒烟第 8 条补受保护接口 401、旧 token、403/404 与文章全流程。默认 `go test ./...` 不会运行冒烟。
+覆盖注册、重复注册、username/email 登录、枚举防护、缺字段、1MB 请求体上限；第 8 条覆盖文章全流程与受保护接口 401/旧 token/403/404；第 9、10 条覆盖未知路由 404、错误方法 405 与 `X-Request-ID`/`request_id` 回显。评论流程、`/healthz` 冒烟待实现后补入。默认 `go test ./...` 不会运行冒烟。

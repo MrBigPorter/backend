@@ -16,11 +16,15 @@ import (
 
 const defaultBaseURL = "http://localhost:8080"
 
+// smokeRequestID 由客户端固定传入，用来断言响应头、响应体和日志里的 ID 一致。
+const smokeRequestID = "smoke-request-id"
+
 // apiResponse 对应 pkg/response 的统一返回结构。
 type apiResponse struct {
-	Code    int            `json:"code"`
-	Message string         `json:"message"`
-	Data    map[string]any `json:"data"`
+	Code      int            `json:"code"`
+	Message   string         `json:"message"`
+	Data      map[string]any `json:"data"`
+	RequestID string         `json:"request_id"`
 }
 
 // state 是各子用例共享的数据。
@@ -69,6 +73,8 @@ func request(t *testing.T, method, path, body, token string) (*http.Response, []
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	// 固定 request_id：失败响应里也会回显，枚举类断言才能逐字节比较。
+	req.Header.Set("X-Request-ID", smokeRequestID)
 
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
@@ -423,5 +429,30 @@ func TestSmoke(t *testing.T) {
 
 		resp, raw = request(t, http.MethodDelete, postPath, "", tokenA)
 		wantStatus(t, resp, raw, http.StatusNotFound)
+	})
+
+	t.Run("未知路由统一 404", func(t *testing.T) {
+		resp, raw := request(t, http.MethodGet, "/nope", "", "")
+		wantStatus(t, resp, raw, http.StatusNotFound)
+
+		got := decode(t, raw)
+		wantCode(t, got, 40400)
+		if got.RequestID != smokeRequestID {
+			t.Fatalf("响应体 request_id = %q, 期望 %q", got.RequestID, smokeRequestID)
+		}
+		if id := resp.Header.Get("X-Request-Id"); id != smokeRequestID {
+			t.Fatalf("响应头 X-Request-Id = %q, 期望 %q", id, smokeRequestID)
+		}
+	})
+
+	t.Run("错误方法统一 405", func(t *testing.T) {
+		resp, raw := request(t, http.MethodDelete, "/login", "", "")
+		wantStatus(t, resp, raw, http.StatusMethodNotAllowed)
+
+		got := decode(t, raw)
+		wantCode(t, got, 40500)
+		if got.RequestID != smokeRequestID {
+			t.Fatalf("响应体 request_id = %q, 期望 %q", got.RequestID, smokeRequestID)
+		}
 	})
 }
