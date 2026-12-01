@@ -27,6 +27,13 @@ make migrate-up                   # 执行迁移建表（首次或拉取新迁�
 go run .                          # 起应用（或 air 热重载）
 ```
 
+需要覆盖默认配置时，先复制模板再导入（`.env` 不入库）：
+
+```bash
+cp .env.example .env
+set -a; source .env; set +a
+```
+
 测试、生产模拟与排错见 [docs/runbook.md](docs/runbook.md)。
 
 热重载（可选）：`go install github.com/air-verse/air@latest` 安装一次，之后在项目根目录运行 `~/go/bin/air` 代替 `go run .`；详见 runbook 1.3。

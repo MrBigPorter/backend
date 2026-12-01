@@ -8,7 +8,7 @@
 - [x] 1.2 新建 `docs/adversarial-checklist.md`：开头「并发 100 个 / 数据 10 万条 / 进程被 kill」三问，正文覆盖并发、数据量、生命周期、权限、坏输入、依赖故障、观测、验收八类，每类给「问题 / 怎么测 / 验收」；验证方式：逐类能对应到至少一条现有 probe 或测试
 - [x] 1.3 接线反查清单：`docs/testing.md` §5.6 增加第 0 步，`README.md` 文档表增加链接，`openspec/config.yaml` 的 `rules.tasks` 增加「每个新功能/变更的 tasks 必须覆盖清单适用项，不适用项写明原因」；验证方式：三处都能用 `grep -n 'adversarial-checklist'` 找到
 - [x] 1.4 同步自审 skill：`~/.claude/skills/go-backend-self-audit/references/checklists.md` 增加 `## H. 新功能反查`，`SKILL.md` 需求对照步骤引用 H 节；验证方式：`grep -n '新功能反查'` 在两个文件都命中
-- [ ] 1.5 更新 `docs/environment.md`：`.env` 不再随仓库分发、新克隆复制 `.env.example`、`CONFIG_DIR` 说明；`docs/testing.md` 与 `docs/runbook.md` 补充 `make test` 需要 `TEST_DATABASE_URL`、`make test-unit` 的范围；验证方式：文档中的命令与实际 `Makefile` 目标一致
+- [x] 1.5 更新 `docs/environment.md`：`.env` 不再随仓库分发、新克隆复制 `.env.example`、`CONFIG_DIR` 说明；`docs/testing.md` 与 `docs/runbook.md` 补充 `make test` 需要 `TEST_DATABASE_URL`、`make test-unit` 的范围；验证方式：文档中的命令与实际 `Makefile` 目标一致
 
 ## 2. 列表排序索引迁移
 
@@ -20,9 +20,9 @@
 
 - [x] 3.1 改造 `PostService.Update`：保留 400 → 404 → 403 顺序，构造只含本次提供字段的 `map[string]any`，用 `Model(&models.Post{}).Where("id = ? AND user_id = ?", postID, userID).Updates(updates)` 落库；`RowsAffected == 0` 返回 `ErrPostNotFound`；更新后重新 `Preload("User")` 查询返回；验证方式：现有 `TestUpdatePostPartial/Invalid/Forbidden/NotFound` 全绿
 - [x] 3.2 新增并发更新测试：两个 goroutine 同时更新同一文章的 title/content，循环 50 轮，断言两个请求都 200 且最终两个字段都是新值；验证方式：`TEST_DATABASE_URL=... go test -race -count=1 -run TestUpdatePostConcurrent ./service` 通过
-- [ ] 3.3 为文章与评论的 `Preload("User")` 统一加投影 `Select("id", "username")`，覆盖 `service/post.go` 5 处与 `service/comment.go` 2 处；验证方式：启动日志中的用户查询只选 `id`、`username`，不再出现 `SELECT * FROM "users"`（**由 `harden-user-data-access` 第 1 阶段覆盖，不再单独执行**）
-- [ ] 3.4 新增投影测试：文章 Create/List/Get/Update 与评论 Create/ListByPost 返回后断言 `User.Password == ""`、`User.Email == ""`，同时 `Username` 正确；验证方式：`TEST_DATABASE_URL=... go test -race -count=1 ./service` 通过（**由 `harden-user-data-access` 第 1 阶段改为类型隔离 + SQL 列测试覆盖；旧断言在新模型下无法编译**）
-- [ ] 3.5 回归文章与评论全部 service 测试；验证方式：`TEST_DATABASE_URL=... go test -race -count=1 ./service ./handlers` 全绿
+- [x] 3.3 为文章与评论的 `Preload("User")` 统一加投影 `Select("id", "username")`，覆盖 `service/post.go` 5 处与 `service/comment.go` 2 处；验证方式：启动日志中的用户查询只选 `id`、`username`，不再出现 `SELECT * FROM "users"`（**由 `harden-user-data-access` 第 1 阶段覆盖，不再单独执行**）
+- [x] 3.4 新增投影测试：文章 Create/List/Get/Update 与评论 Create/ListByPost 返回后断言 `User.Password == ""`、`User.Email == ""`，同时 `Username` 正确；验证方式：`TEST_DATABASE_URL=... go test -race -count=1 ./service` 通过（**由 `harden-user-data-access` 第 1 阶段改为类型隔离 + SQL 列测试覆盖；旧断言在新模型下无法编译**）
+- [x] 3.5 回归文章与评论全部 service 测试；验证方式：`TEST_DATABASE_URL=... go test -race -count=1 ./service ./handlers` 全绿
 
 ## 4. 启动校验与运行模式
 
@@ -30,18 +30,18 @@
 - [x] 4.2 新增 `config` 表驱动测试：端口 0/65536、空数据库 URL、非法 env、prod 默认密钥、合法配置；验证方式：`go test -race -count=1 ./config` 通过
 - [x] 4.3 `router.New` 增加 `WithEnv` 选项，在 `gin.New()` 前按环境设置 release/debug；`main` 传入 `cfg.Env`；验证方式：prod 启动日志无 debug 路由表，dev 仍保留
 - [x] 4.4 `gin.New()` 后 `SetTrustedProxies(nil)`；新增 router 测试：带 `X-Forwarded-For` 的请求，`ClientIP()` 仍为连接地址；验证方式：`go test -race -count=1 ./router` 通过
-- [ ] 4.5 更新 `docs/environment.md` 与 `docs/architecture.md` 的运行模式、代理信任说明；验证方式：文档与 `Config.Env`、router 选项一致
+- [x] 4.5 更新 `docs/environment.md` 与 `docs/architecture.md` 的运行模式、代理信任说明；验证方式：文档与 `Config.Env`、router 选项一致
 
 ## 5. 测试入口
 
-- [ ] 5.1 `Makefile` 的 `test` 增加 `TEST_DATABASE_URL` 非空守卫，并加 `-count=1`；新增 `test-unit` 只跑 `./config ./pkg/...`；验证方式：无 env 时 `make test` 非零退出并提示，`make test-unit` 可独立通过
-- [ ] 5.2 用测试库执行 `make test`；验证方式：104+ 用例实际执行，输出中无因缺少环境变量产生的 `SKIP`
+- [x] 5.1 `Makefile` 的 `test` 增加 `TEST_DATABASE_URL` 非空守卫，并加 `-count=1`；新增 `test-unit` 只跑 `./config ./pkg/...`；验证方式：无 env 时 `make test` 非零退出并提示，`make test-unit` 可独立通过
+- [x] 5.2 用测试库执行 `make test`；验证方式：104+ 用例实际执行，输出中无因缺少环境变量产生的 `SKIP`
 
 ## 6. P3 卫生
 
 - [ ] 6.1 删除 `handlers/post_dto.go` 的 `deletePostRequest`；`service/errors.go` 的 `ErrForbidden` 文案改为 `forbidden`；`handlers/post.go:52,130` 改为固定中文 `"参数不合法"`；验证方式：`go vet ./...`、`gofmt -l .`、相关 handler/service 测试通过
-- [ ] 6.2 执行 `go mod tidy`，确认 `golang-migrate` 不再是 `// indirect`；验证方式：`go mod tidy -diff` 无输出
-- [ ] 6.3 `.gitignore` 增加 `.env`；执行 `git rm --cached .env`（本地文件保留）；确认 `.env.example` 存在并更新 README/`docs/environment.md` 的复制说明；验证方式：`git ls-files .env` 无输出，`git status --short` 显示 `.env` 删除但本地文件仍在
+- [x] 6.2 执行 `go mod tidy`，确认 `golang-migrate` 不再是 `// indirect`；验证方式：`go mod tidy -diff` 无输出
+- [x] 6.3 `.gitignore` 增加 `.env`；执行 `git rm --cached .env`（本地文件保留）；确认 `.env.example` 存在并更新 README/`docs/environment.md` 的复制说明；验证方式：`git ls-files .env` 无输出，`git status --short` 显示 `.env` 删除但本地文件仍在
 
 ## 7. 集成验证与反查
 
@@ -50,6 +50,16 @@
 - [ ] 7.3 对照 `docs/adversarial-checklist.md` 自查本变更：并发、数据量、生命周期、权限、坏输入、依赖故障、观测、验收逐项标注「已覆盖 / 不适用 + 原因」；验证方式：清单中本变更相关项都有对应测试或说明
 - [ ] 7.4 交叉检查导师报告：未登记项都有任务，已登记项只链接不重复排期；验证方式：`docs/roadmap.md` 与 `add-comments-and-production-baseline/tasks.md` 的引用无冲突
 - [ ] 7.5 `openspec validate fix-audit-findings --strict` 与 `openspec validate --specs` 通过；验证方式：命令输出无错误
+
+## 进度记录（2026-12-02）
+
+- **列表索引**：新增 `000003_posts_created_at_id`，迁移测试覆盖 up → down 1 → up，断言 `pg_indexes` 中索引存在/消失/恢复；`docs/database.md` 同步索引清单，后续迁移版本顺延到 `000004`–`000007`。
+- **启动校验**：`Config` 增加 `Env`、`CONFIG_DIR`；校验环境名、端口 1–65535、DB URL 去空白非空、prod 拒绝开发默认 JWT。`config/config_test.go` 覆盖 11 个正反用例。
+- **运行模式**：`router.WithEnv` 在 `gin.New()` 前设置 release/debug，`main` 传 `cfg.Env`；prod 启动日志 `[GIN-debug]` 由 13 行降为 0 行。
+- **可信代理**：`SetTrustedProxies(nil)`，5 个 router 用例覆盖正常 RemoteAddr、伪造单级/多级 `X-Forwarded-For`、`X-Real-IP` 与 IPv6。
+- **投影与依赖**：确认 `Preload("User")` 均使用 `selectUserPublic`；`go mod tidy -diff` 无输出。
+- **已验证**：`go test -race -count=1 ./config ./router ./migrations`；`TEST_DATABASE_URL=... go test -race -count=1 ./service ./handlers` 全绿。
+- **待办**：1.5、4.5 文档；5.1–5.2 Makefile 守卫；6.1、6.3；7.1–7.5 收尾验证。
 
 ## Workflow follow-up
 

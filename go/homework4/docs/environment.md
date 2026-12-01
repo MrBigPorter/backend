@@ -31,7 +31,7 @@
 
 ## 3. 应用配置（Viper，迭代 0 起）
 
-配置文件在 `config/`，`CONFIG_ENV` 选择环境（默认 dev）：
+配置文件在 `config/`，`CONFIG_ENV` 选择环境（默认 dev，只允许 `dev/test/prod`），`CONFIG_DIR` 可改配置目录（默认 `config`）：
 
 | 文件 | 用途 |
 |---|---|
@@ -52,7 +52,9 @@ log_format: text      # dev 默认 text；prod 用 json
 - 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT` 覆盖 yaml，不把密钥写进文件
 - 日志只写 stdout，不落文件、不进数据库；`LOG_LEVEL` 支持 `debug/info/warn/error`，`LOG_FORMAT` 支持 `text/json`，非法值启动失败
 - prod 默认 `warn`：2xx 访问日志不出，排障时临时 `LOG_LEVEL=info`；采集、存储与告警链路见 [roadmap.md](roadmap.md)「日志与可观测链路」
-- 启动校验：当前代码只检查 `JWT_SECRET` 非空；文档目标（≥32 字节、prod 拒绝开发默认值）尚未实现，属既有偏差，迭代 1 不扩大范围
+- 启动校验：`env` 只能是 `dev/test/prod`；端口 1–65535；`DATABASE_URL` 去空白后非空；`JWT_SECRET` 非空，且 prod 拒绝开发默认值。任一不满足都在连库、监听前退出
+- 运行模式：prod 时 `router.New` 在创建 engine 前设 `gin.ReleaseMode`，日志不再打印路由表；dev/test 为 debug
+- 可信代理：默认 `SetTrustedProxies(nil)`，不信任任何代理；`ClientIP()` 取 TCP 对端地址，`X-Forwarded-For` / `X-Real-IP` 不会被采信。接入 Nginx 等反代后再配置可信 CIDR
 - `.env` 可选：本地临时覆盖时 `set -a; source .env; set +a`；不加载也能跑，yaml 已有默认值
 
 ## 4. Go 模块与依赖
@@ -74,9 +76,9 @@ log_format: text      # dev 默认 text；prod 用 json
 
 ## 6. 环境文件与忽略
 
-- `.env`（已提交；课程项目，无真实密钥）
-- `.env.example`（同内容模板）
-- `.gitignore`：`*.log`、`.DS_Store`、`tmp/`（air 产物）、`/blog`（构建产物）、`*.test`
+- `.env`：本地文件，**不随仓库分发**（`.gitignore` 已忽略）；新克隆先 `cp .env.example .env`，需要时再 `set -a; source .env; set +a` 导入
+- `.env.example`：随仓库分发的完整模板，包含 `CONFIG_ENV`、`CONFIG_DIR`、`DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT`，只放开发默认值
+- `.gitignore`：`.env`、`*.log`、`.DS_Store`、`tmp/`（air 产物）、`/blog`（构建产物）、`*.test`
 - 不使用 SQLite，不产生 blog.db
 
 ## 7. 验证清单
@@ -87,7 +89,7 @@ docker compose version                    # v5.x
 colima status                             # running
 docker compose up -d --wait db            # 拉起并等 healthy
 psql "host=localhost port=5433 user=blog password=blog dbname=blog sslmode=disable" -c 'select 1'
-set -a; source .env; set +a            # 可选：用 .env 覆盖 yaml 默认值
+set -a; source .env; set +a            # 可选：先 cp .env.example .env，再用它覆盖 yaml 默认值
 go build ./...
 make migrate-up                           # 迭代 1 实现后：先迁移
 go run .

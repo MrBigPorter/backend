@@ -174,8 +174,10 @@ docker exec blog-db psql -U blog -d postgres -c "CREATE DATABASE blog_test;"
 
 ```bash
 TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
-  go test -race -count=1 ./...
+  make test
 ```
+
+`make test` 内部是 `go test -race -count=1 ./...`；缺少 `TEST_DATABASE_URL` 时会直接失败并提示，不会假全绿。不依赖数据库的用例用 `make test-unit`。
 
 预期：
 
@@ -189,15 +191,21 @@ ok  blog/handlers
 - `-count=1`：不用上次的缓存结果
 - DSN 必须是 **URL 形式**（handler 测试要解析它并追加 `search_path`），不要用 `host=... port=...` 那种
 
-### 2.3 没设置环境变量会怎样
+### 2.3 缺少环境变量会怎样
 
-不设 `TEST_DATABASE_URL` 时，测试不会失败，而是 **skip**：
+- 走 `make test`：缺少 `TEST_DATABASE_URL` 时直接失败并提示，不会执行测试：
 
-```
---- SKIP: TestRegister_Success (未设置 TEST_DATABASE_URL，跳过数据库测试)
-```
+  ```
+  TEST_DATABASE_URL 未设置，数据库用例会全部 skip；请指向独立测试库 blog_test
+  ```
 
-看到一片 SKIP 就是命令里漏了环境变量。
+- 直接执行 `go test ./...`：数据库用例仍会 **skip**，终端显示 `ok` 但没测数据库：
+
+  ```
+  --- SKIP: TestRegister_Success (未设置 TEST_DATABASE_URL，跳过数据库测试)
+  ```
+
+  看到一片 SKIP 就是命令里漏了环境变量；不依赖数据库的部分可以单独跑 `make test-unit`。
 
 ### 2.4 只跑某类用例
 

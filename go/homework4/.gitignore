@@ -1,6 +1,9 @@
 *.log
 .DS_Store
 
+# 本地环境变量，模板见 .env.example
+.env
+
 # air 热重载产物、go build 生成的二进制
 tmp/
 /blog

@@ -60,9 +60,10 @@
 
 ### 2.5 运行、跳过与排错
 
-- 完整命令：`TEST_DATABASE_URL='...' go test -race -count=1 ./...`。`-race` 必开，`-count=1` 避免使用缓存。
+- 完整命令：`TEST_DATABASE_URL='...' make test`（内部是 `go test -race -count=1 ./...`）。`-race` 必开，`-count=1` 避免使用缓存。
 - 包默认并行，正确性靠 schema 隔离，不靠串行。机器慢或日志太乱时可以加 `-p 1`，约定不变。
-- 没有数据库用例却显示 `ok`：检查环境变量是否为空，或加 `-v` 看是否 `SKIP`。`make test` 不带环境变量时同样会跳过。
+- `make test` 在缺少 `TEST_DATABASE_URL` 时**直接失败**并提示，不会假全绿；不依赖数据库的用例用 `make test-unit`（只跑 `./config ./pkg/...`）。
+- 直接执行 `go test ./...` 时数据库用例仍会 `t.Skip`，看到 `ok` 不代表跑了数据库用例；加 `-v` 查 `SKIP`。
 - 常见问题：
   - 旧 schema 残留：handlers/migrations 每次重建；middleware 的 `CREATE IF NOT EXISTS` 不会删旧结构，`public` 也一直保留。结构异常时手动 `DROP SCHEMA middleware_test CASCADE`，或重建 `blog_test`。
   - 修改已执行过的迁移不会自动重跑，需要重置对应 schema。

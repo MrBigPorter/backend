@@ -159,7 +159,10 @@ compose up
 | `PORT` | 8080 | ConfigMap |
 | `LOG_LEVEL` | `debug` / `info` / `warn` / `error`；dev 默认 info，prod 默认 warn | ConfigMap |
 | `LOG_FORMAT` | `text` / `json`；dev 默认 text，prod 默认 json | ConfigMap |
-| `CONFIG_ENV` | dev / prod | 环境变量 |
+| `CONFIG_ENV` | dev / test / prod；决定加载哪个 yaml 与 gin 模式 | 环境变量 |
+| `CONFIG_DIR` | 配置目录，默认 `config` | 环境变量 / ConfigMap |
+
+运行模式与代理边界：`Env=prod` 时 `router.New` 在 `gin.New()` 之前调用 `gin.SetMode(gin.ReleaseMode)`，启动日志不再打印 `[GIN-debug]` 路由表；dev/test 保持 debug。`gin.New()` 之后调用 `SetTrustedProxies(nil)`，默认不信任任何代理，`ClientIP()` 使用 TCP 对端地址，客户端伪造 `X-Forwarded-For` / `X-Real-IP` 不会影响访问日志；接入反向代理后再配置可信 CIDR。
 
 原则：配置与镜像分离（12-factor）；密钥不进仓库、不进镜像；不同环境只改配置不改代码。
 
