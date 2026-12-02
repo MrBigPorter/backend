@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"blog/models"
 	"blog/repository"
@@ -235,6 +236,150 @@ func TestPostRepositoryFindPublishedByID(t *testing.T) {
 	})
 }
 
+// createPostAt 显式指定 created_at，用来构造「同一时间」的排序场景。
+func createPostAt(t *testing.T, conn *gorm.DB, userID uint, title, status string, createdAt time.Time) *models.Post {
+	t.Helper()
+
+	post := models.Post{
+		Title:     title,
+		Content:   "content-" + title,
+		UserID:    userID,
+		Status:    status,
+		CreatedAt: createdAt,
+	}
+	if err := conn.Create(&post).Error; err != nil {
+		t.Fatalf("创建测试文章失败: %v", err)
+	}
+	return &post
+}
+
+func TestPostRepositoryListByAuthor(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewPostRepository(conn)
+	alice := createUser(t, conn, "alice")
+	bob := createUser(t, conn, "bob")
+
+	t.Run("空结果返回 []", func(t *testing.T) {
+		posts, err := repo.ListByAuthor(context.Background(), alice.ID)
+		if err != nil {
+			t.Fatalf("查询失败: %v", err)
+		}
+		if posts == nil || len(posts) != 0 {
+			t.Fatalf("空结果应为 []，得到 %#v", posts)
+		}
+	})
+
+	aliceDraft := createPostWithStatus(t, conn, alice.ID, "alice 草稿", models.PostStatusDraft)
+	alicePublished := createPostWithStatus(t, conn, alice.ID, "alice 已发布", models.PostStatusPublished)
+	createPostWithStatus(t, conn, bob.ID, "bob 已发布", models.PostStatusPublished)
+	createPostWithStatus(t, conn, bob.ID, "bob 草稿", models.PostStatusDraft)
+	deleted := createPostWithStatus(t, conn, alice.ID, "alice 已删除", models.PostStatusPublished)
+	softDeletePost(t, conn, deleted)
+
+	t.Run("只返回本人的草稿与已发布", func(t *testing.T) {
+		posts, err := repo.ListByAuthor(context.Background(), alice.ID)
+		if err != nil {
+			t.Fatalf("查询失败: %v", err)
+		}
+		if len(posts) != 2 {
+			t.Fatalf("返回 %d 条, 期望 2: %+v", len(posts), posts)
+		}
+		// created_at DESC, id DESC：后创建的在前面。
+		if posts[0].ID != alicePublished.ID || posts[1].ID != aliceDraft.ID {
+			t.Fatalf("排序或过滤不对: %d, %d", posts[0].ID, posts[1].ID)
+		}
+		for _, p := range posts {
+			if p.UserID != alice.ID {
+				t.Fatalf("返回了他人文章: id=%d user_id=%d", p.ID, p.UserID)
+			}
+			if p.DeletedAt.Valid {
+				t.Fatalf("返回了已删除文章: id=%d", p.ID)
+			}
+			if p.User.Username != "alice" {
+				t.Fatalf("作者没有加载: %+v", p.User)
+			}
+		}
+	})
+
+	t.Run("同一创建时间按 id 倒序", func(t *testing.T) {
+		carol := createUser(t, conn, "carol")
+		ts := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+		first := createPostAt(t, conn, carol.ID, "carol 第一篇", models.PostStatusDraft, ts)
+		second := createPostAt(t, conn, carol.ID, "carol 第二篇", models.PostStatusDraft, ts)
+
+		posts, err := repo.ListByAuthor(context.Background(), carol.ID)
+		if err != nil {
+			t.Fatalf("查询失败: %v", err)
+		}
+		if len(posts) != 2 {
+			t.Fatalf("返回 %d 条, 期望 2", len(posts))
+		}
+		if posts[0].ID != second.ID || posts[1].ID != first.ID {
+			t.Fatalf("同一时间应按 id 倒序: %d, %d", posts[0].ID, posts[1].ID)
+		}
+	})
+}
+
+func TestPostRepositoryFindByIDForAuthor(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewPostRepository(conn)
+	alice := createUser(t, conn, "alice")
+	bob := createUser(t, conn, "bob")
+
+	draft := createPostWithStatus(t, conn, alice.ID, "alice 草稿", models.PostStatusDraft)
+	published := createPostWithStatus(t, conn, alice.ID, "alice 已发布", models.PostStatusPublished)
+	bobDraft := createPostWithStatus(t, conn, bob.ID, "bob 草稿", models.PostStatusDraft)
+	deleted := createPostWithStatus(t, conn, alice.ID, "alice 已删除", models.PostStatusPublished)
+	softDeletePost(t, conn, deleted)
+
+	t.Run("作者能查自己的草稿", func(t *testing.T) {
+		got, err := repo.FindByIDForAuthor(context.Background(), draft.ID, alice.ID)
+		if err != nil {
+			t.Fatalf("查询失败: %v", err)
+		}
+		if got.ID != draft.ID || got.Status != models.PostStatusDraft {
+			t.Fatalf("返回不对: %+v", got)
+		}
+		if got.Content != "content-alice 草稿" {
+			t.Fatalf("没有返回完整正文: %q", got.Content)
+		}
+		if got.User.Username != "alice" {
+			t.Fatalf("作者没有加载: %+v", got.User)
+		}
+	})
+
+	t.Run("作者能查自己的已发布", func(t *testing.T) {
+		got, err := repo.FindByIDForAuthor(context.Background(), published.ID, alice.ID)
+		if err != nil {
+			t.Fatalf("查询失败: %v", err)
+		}
+		if got.ID != published.ID || got.Status != models.PostStatusPublished {
+			t.Fatalf("返回不对: %+v", got)
+		}
+	})
+
+	t.Run("他人文章视为不存在", func(t *testing.T) {
+		_, err := repo.FindByIDForAuthor(context.Background(), bobDraft.ID, alice.ID)
+		if !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("err = %v, 期望 ErrNotFound", err)
+		}
+	})
+
+	t.Run("软删文章视为不存在", func(t *testing.T) {
+		_, err := repo.FindByIDForAuthor(context.Background(), deleted.ID, alice.ID)
+		if !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("err = %v, 期望 ErrNotFound", err)
+		}
+	})
+
+	t.Run("不存在", func(t *testing.T) {
+		_, err := repo.FindByIDForAuthor(context.Background(), 999999, alice.ID)
+		if !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("err = %v, 期望 ErrNotFound", err)
+		}
+	})
+}
+
 func TestPostRepositoryFindForAuth(t *testing.T) {
 	_, conn := newTestEnv(t)
 	repo := repository.NewPostRepository(conn)
@@ -447,6 +592,12 @@ func TestPostRepositoryContextCanceled(t *testing.T) {
 	if _, err := repo.FindPublishedByID(ctx, post.ID); !errors.Is(err, context.Canceled) {
 		t.Fatalf("FindPublishedByID err = %v, 期望 context.Canceled", err)
 	}
+	if _, err := repo.ListByAuthor(ctx, user.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ListByAuthor err = %v, 期望 context.Canceled", err)
+	}
+	if _, err := repo.FindByIDForAuthor(ctx, post.ID, user.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("FindByIDForAuthor err = %v, 期望 context.Canceled", err)
+	}
 	if rows, err := repo.UpdateFields(ctx, post.ID, user.ID, map[string]any{"title": "x"}); err == nil || rows != 0 {
 		t.Fatalf("UpdateFields rows = %d, err = %v, 期望失败且 0 行", rows, err)
 	}
@@ -483,5 +634,28 @@ func TestPostRepositoryDatabaseUnavailable(t *testing.T) {
 
 	if _, err := repo.FindPublishedByID(context.Background(), 1); err == nil {
 		t.Fatal("连接池已关闭，FindPublishedByID 应该失败")
+	}
+
+	// 连接池故障不能被吞成 ErrNotFound，否则 service 会把故障映射成 404。
+	posts, err := repo.ListByAuthor(context.Background(), 1)
+	if err == nil {
+		t.Fatal("连接池已关闭，ListByAuthor 应该失败")
+	}
+	if errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("ListByAuthor 把连接故障误判成 ErrNotFound: %v", err)
+	}
+	if len(posts) != 0 {
+		t.Fatalf("ListByAuthor 失败时不应返回数据: %+v", posts)
+	}
+
+	gotPost, err := repo.FindByIDForAuthor(context.Background(), 1, 1)
+	if err == nil {
+		t.Fatal("连接池已关闭，FindByIDForAuthor 应该失败")
+	}
+	if errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("FindByIDForAuthor 把连接故障误判成 ErrNotFound: %v", err)
+	}
+	if gotPost != nil {
+		t.Fatalf("FindByIDForAuthor 失败时不应返回数据: %+v", gotPost)
 	}
 }

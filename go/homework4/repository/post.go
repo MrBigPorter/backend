@@ -24,6 +24,12 @@ type PostRepository interface {
 	// ListPublished 返回全部已发布且未删除的文章，按创建时间倒序。
 	ListPublished(ctx context.Context) ([]models.Post, error)
 
+	//只查当前用户，包含 draft 和 published；不含他人文章。
+	ListByAuthor(ctx context.Context, userID uint) ([]models.Post, error)
+
+	//按id，user_id条件，草稿和已发布都能查到
+	FindByIDForAuthor(ctx context.Context, usrID, postID uint) (*models.Post, error)
+
 	// FindPublishedByID 只查已发布且未删除的文章；草稿/已删/不存在都返回 ErrNotFound。
 	FindPublishedByID(ctx context.Context, id uint) (*models.Post, error)
 
@@ -106,6 +112,35 @@ func (r *postRepository) FindPublishedByID(ctx context.Context, id uint) (*model
 	err := r.db.WithContext(ctx).
 		Preload("User", selectUserPublic).
 		Where("id = ? AND status = ?", id, models.PostStatusPublished).First(&post).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &post, nil
+}
+
+// 只查当前用户，包含 draft 和 published；不含他人文章。
+func (r *postRepository) ListByAuthor(ctx context.Context, userID uint) ([]models.Post, error) {
+	//初始化空切片
+	posts := []models.Post{}
+	//查用户的文章，包含draft、published,排序时间，ID
+	err := r.db.WithContext(ctx).
+		Preload("User", selectUserPublic).Where("user_id = ?", userID).Order("created_at DESC, id DESC").Find(&posts).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrNotFound
+	}
+	return posts, err
+
+}
+
+// 按id，user_id条件查一条数据，草稿和已发布都能查到
+func (r *postRepository) FindByIDForAuthor(ctx context.Context, id, userID uint) (*models.Post, error) {
+	//初始化数据
+	post := models.Post{}
+	//查一条数据，包含作者，文章
+	err := r.db.WithContext(ctx).Preload("User", selectUserPublic).Where("id = ? AND user_id = ?", id, userID).First(&post).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
