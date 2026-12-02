@@ -43,6 +43,9 @@ type PostRepository interface {
 
 	// Delete 删除作者本人的文章，返回影响行数。
 	Delete(ctx context.Context, id, userID uint) (int64, error)
+
+	// Publish 发布作者本人的草稿，返回影响行数。
+	Publish(ctx context.Context, id, userID uint) (int64, error)
 }
 
 type postRepository struct {
@@ -182,5 +185,14 @@ func (r *postRepository) Delete(ctx context.Context, id, userID uint) (int64, er
 	res := r.db.WithContext(ctx).
 		Where("id = ? AND user_id = ?", id, userID).
 		Delete(&models.Post{})
+	return res.RowsAffected, res.Error
+}
+
+// Publish 发布作者本人的草稿，返回影响行数。
+func (r *postRepository) Publish(ctx context.Context, id, userID uint) (int64, error) {
+	res := r.db.WithContext(ctx).
+		Model(&models.Post{}).
+		Where("id = ? AND user_id = ? AND status = ? AND deleted_at IS NULL", id, userID, models.PostStatusDraft).
+		Updates(map[string]any{"status": models.PostStatusPublished})
 	return res.RowsAffected, res.Error
 }

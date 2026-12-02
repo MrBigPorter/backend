@@ -464,6 +464,154 @@ func TestPostRepositoryUpdateFields(t *testing.T) {
 	})
 }
 
+func TestPostRepositoryPublish(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewPostRepository(conn)
+	alice := createUser(t, conn, "alice")
+	bob := createUser(t, conn, "bob")
+
+	t.Run("草稿发布成功", func(t *testing.T) {
+		post := createPostWithStatus(t, conn, alice.ID, "草稿", models.PostStatusDraft)
+
+		rows, err := repo.Publish(context.Background(), post.ID, alice.ID)
+		if err != nil {
+			t.Fatalf("发布失败: %v", err)
+		}
+		if rows != 1 {
+			t.Fatalf("RowsAffected = %d, 期望 1", rows)
+		}
+
+		got, err := repo.FindByID(context.Background(), post.ID)
+		if err != nil {
+			t.Fatalf("查询失败: %v", err)
+		}
+		if got.Status != models.PostStatusPublished {
+			t.Fatalf("status = %q, 期望 published", got.Status)
+		}
+	})
+
+	t.Run("重复发布幂等", func(t *testing.T) {
+		post := createPostWithStatus(t, conn, alice.ID, "已发布", models.PostStatusPublished)
+
+		rows, err := repo.Publish(context.Background(), post.ID, alice.ID)
+		if err != nil {
+			t.Fatalf("发布失败: %v", err)
+		}
+		if rows != 0 {
+			t.Fatalf("RowsAffected = %d, 期望 0", rows)
+		}
+	})
+
+	t.Run("不是作者发布不了", func(t *testing.T) {
+		post := createPostWithStatus(t, conn, alice.ID, "alice 草稿", models.PostStatusDraft)
+
+		rows, err := repo.Publish(context.Background(), post.ID, bob.ID)
+		if err != nil {
+			t.Fatalf("发布失败: %v", err)
+		}
+		if rows != 0 {
+			t.Fatalf("RowsAffected = %d, 期望 0", rows)
+		}
+
+		got, err := repo.FindByID(context.Background(), post.ID)
+		if err != nil {
+			t.Fatalf("查询失败: %v", err)
+		}
+		if got.Status != models.PostStatusDraft {
+			t.Fatalf("非作者把文章发布了: status = %q", got.Status)
+		}
+	})
+
+	t.Run("软删文章发布不了", func(t *testing.T) {
+		post := createPostWithStatus(t, conn, alice.ID, "已删除", models.PostStatusDraft)
+		softDeletePost(t, conn, post)
+
+		rows, err := repo.Publish(context.Background(), post.ID, alice.ID)
+		if err != nil {
+			t.Fatalf("发布失败: %v", err)
+		}
+		if rows != 0 {
+			t.Fatalf("RowsAffected = %d, 期望 0", rows)
+		}
+	})
+
+	t.Run("不存在", func(t *testing.T) {
+		rows, err := repo.Publish(context.Background(), 999999, alice.ID)
+		if err != nil {
+			t.Fatalf("发布失败: %v", err)
+		}
+		if rows != 0 {
+			t.Fatalf("RowsAffected = %d, 期望 0", rows)
+		}
+	})
+}
+
+// TestPostRepositoryPublishConcurrent 验证并发发布同一草稿只迁移一次：
+// 20 个 goroutine 同时执行条件 UPDATE，每轮恰好一个影响 1 行。
+func TestPostRepositoryPublishConcurrent(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewPostRepository(conn)
+	user := createUser(t, conn, "alice")
+
+	const goroutines = 20
+	const rounds = 20
+
+	for round := 0; round < rounds; round++ {
+		post := createPostWithStatus(t, conn, user.ID, fmt.Sprintf("草稿-%d", round), models.PostStatusDraft)
+
+		start := make(chan struct{})
+		rowsCh := make(chan int64, goroutines)
+		errs := make(chan error, goroutines)
+		var wg sync.WaitGroup
+
+		for i := 0; i < goroutines; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+
+				rows, err := repo.Publish(context.Background(), post.ID, user.ID)
+				if err != nil {
+					errs <- fmt.Errorf("第 %d 轮发布失败: %w", round, err)
+					return
+				}
+				rowsCh <- rows
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+		close(rowsCh)
+		close(errs)
+
+		for err := range errs {
+			t.Fatal(err)
+		}
+
+		var successes int
+		for rows := range rowsCh {
+			switch rows {
+			case 1:
+				successes++
+			case 0:
+			default:
+				t.Fatalf("第 %d 轮 RowsAffected = %d, 只能是 0 或 1", round, rows)
+			}
+		}
+		if successes != 1 {
+			t.Fatalf("第 %d 轮成功 %d 次, 期望恰好 1 次", round, successes)
+		}
+
+		got, err := repo.FindByID(context.Background(), post.ID)
+		if err != nil {
+			t.Fatalf("第 %d 轮查询失败: %v", round, err)
+		}
+		if got.Status != models.PostStatusPublished {
+			t.Fatalf("第 %d 轮 status = %q, 期望 published", round, got.Status)
+		}
+	}
+}
+
 // TestPostRepositoryConcurrentUpdate 复现并发丢字段场景：
 // 两个 goroutine 同时改同一篇文章的 title 和 content。
 // 如果 UpdateFields 退化成 Save，后写的一方会用旧快照覆盖另一字段。
@@ -604,6 +752,9 @@ func TestPostRepositoryContextCanceled(t *testing.T) {
 	if rows, err := repo.Delete(ctx, post.ID, user.ID); err == nil || rows != 0 {
 		t.Fatalf("Delete rows = %d, err = %v, 期望失败且 0 行", rows, err)
 	}
+	if rows, err := repo.Publish(ctx, post.ID, user.ID); !errors.Is(err, context.Canceled) || rows != 0 {
+		t.Fatalf("Publish rows = %d, err = %v, 期望 context.Canceled 且 0 行", rows, err)
+	}
 }
 
 func TestPostRepositoryDatabaseUnavailable(t *testing.T) {
@@ -657,5 +808,16 @@ func TestPostRepositoryDatabaseUnavailable(t *testing.T) {
 	}
 	if gotPost != nil {
 		t.Fatalf("FindByIDForAuthor 失败时不应返回数据: %+v", gotPost)
+	}
+
+	rows, err := repo.Publish(context.Background(), 1, 1)
+	if err == nil {
+		t.Fatal("连接池已关闭，Publish 应该失败")
+	}
+	if errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("Publish 把连接故障误判成 ErrNotFound: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("Publish 失败时 RowsAffected = %d, 期望 0", rows)
 	}
 }
