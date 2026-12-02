@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -295,6 +296,48 @@ func TestListCommentsOrder(t *testing.T) {
 	}
 	if comments[0].Content != "早" || comments[1].Content != "晚" {
 		t.Fatalf("排序错误: %q, %q（期望 早, 晚）", comments[0].Content, comments[1].Content)
+	}
+}
+
+// TestListCommentsSameCreatedAtOrder 同一时间的评论按 id ASC 兜底。
+// 故意按 3、1、2 插入：没有 id 排序时，PostgreSQL 的返回顺序不受控。
+func TestListCommentsSameCreatedAtOrder(t *testing.T) {
+	svc := newTestCommentService(t)
+	alice := mustCreateCommentUser(t, svc.db, "alice")
+	post := mustCreateCommentPost(t, svc.db, alice.ID, "同时间评论")
+
+	createdAt := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	for _, id := range []uint{3, 1, 2} {
+		comment := models.Comment{
+			ID:        id,
+			PostID:    post.ID,
+			UserID:    alice.ID,
+			Content:   fmt.Sprintf("评论%d", id),
+			Status:    models.CommentStatusApproved,
+			CreatedAt: createdAt,
+		}
+		if err := svc.db.Create(&comment).Error; err != nil {
+			t.Fatalf("写入测试评论失败: %v", err)
+		}
+	}
+
+	comments, err := svc.ListByPost(context.Background(), post.ID)
+	if err != nil {
+		t.Fatalf("查询评论失败: %v", err)
+	}
+	if len(comments) != 3 {
+		t.Fatalf("返回 %d 条, 期望 3 条", len(comments))
+	}
+
+	got := make([]uint, 0, len(comments))
+	for _, c := range comments {
+		got = append(got, c.ID)
+	}
+	want := []uint{1, 2, 3}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("id 顺序 = %v, 期望 %v（created_at 相同时按 id ASC）", got, want)
+		}
 	}
 }
 
