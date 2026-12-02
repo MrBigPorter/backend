@@ -23,6 +23,45 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-02 连接池无上限：1000 并发开始报错，10000 压垮 Docker 运行时
+
+- **现象**：用 100 / 1000 / 10000 并发压 publish、get、list 三个路径。100 全部成功；1000 开始出现连接失败；10000 直接把本地 colima 里的 dockerd 压垮，之后所有请求都是 `connection refused`，只能 `colima restart` 恢复。
+
+  ```text
+  publish n=1000   ok=939   fail=61
+  get     n=1000   ok=976   fail=24
+  list    n=1000   ok=885   fail=115
+  firstErr: failed to connect to `user=blog database=blog_test`:
+            127.0.0.1:5433: connect: connection refused
+  ```
+
+  同一台机器把池上限设为 20 后，10000 并发三个路径全部成功（publish 424ms、get 798ms、list 986ms），代价是请求排队。
+
+- **影响**：并发上来后客户端看到 500，而不是「等一会儿成功」；极端情况下数据库守护进程被连接风暴拖垮，同机其他容器一起受影响。100 的余量看起来很大，但 PG `max_connections=100`、`superuser_reserved_connections=3`，留给我们的大约只有 87 个槽位。
+
+- **原因**：`db.New` 没有设置连接池参数，`database/sql` 默认 `MaxOpenConns=0`（不限制）、`MaxIdleConns=2`。需要连接时它不停新建，超过 PG 上限后直接返回错误；并发越高，dial 风暴越猛。
+
+  ```go
+  // 旧写法：只有 gorm.Open，没有任何池参数
+  conn, err := gorm.Open(postgres.Open(databaseURL), &gorm.Config{Logger: gormLog})
+  ```
+
+  测试侧还有一个放大因素：`newTestPostService` 的 cleanup 只 `TRUNCATE`，不关闭 `sql.DB`，同一个进程里串行跑多个测试时，前一个池的空闲连接会一直占着 PG 槽位，失败率被抬高。
+
+- **解法**（待实施）：给连接池加上限并走配置（对应任务 5.8）：
+
+  ```go
+  sqlDB.SetMaxOpenConns(cfg.DBMaxOpenConns)   // 建议 20–30
+  sqlDB.SetMaxIdleConns(cfg.DBMaxIdleConns)
+  sqlDB.SetConnMaxLifetime(30 * time.Minute)
+  ```
+
+  测试 helper 的 cleanup 补 `sqlDB.Close()`。压测时用 `STRESS_POOL` 对比「无上限失败」与「有上限排队」，不要长期留在仓库里。
+
+- **怎么提前发现**：压测至少覆盖 100 / 1000 两级，断言 0 失败；池命中上限时应表现为 `WaitCount` 增加、请求变慢，而不是返回错误。同时观察 `pg_stat_activity` 连接数是否贴近 `max_connections`。
+
+- **关联**：[db/db.go](../db/db.go)；[service/post_test.go](../service/post_test.go) 的 `newTestPostService`；`openspec/changes/add-post-lifecycle/tasks.md` 的 5.8、6.1；[adversarial-checklist.md](adversarial-checklist.md) 的并发项。
+
 ## 2026-12-02 非作者访问一律 403，泄漏草稿存在性
 
 - **现象**：非作者对一篇 `draft` 调用发布、更新或删除接口时返回 403；对不存在的 id 返回 404。攻击者可以据此枚举出哪些 id 是草稿。
