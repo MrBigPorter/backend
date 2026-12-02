@@ -60,6 +60,30 @@ HTTP 请求 MUST 在 3 秒内完成，超时 MUST 返回 504 与 `code=50400`。
 - **WHEN** 浏览量批量落库失败
 - **THEN** 整批计数回加，下一周期重试成功，最终值等于请求增量，不丢失不重复
 
+### Requirement: 数据库连接池有界
+
+应用 MUST 为底层 `database/sql` 连接池设置上限，MUST NOT 依赖 `MaxOpenConns=0`（无上限）的默认行为。默认值 MUST 为最大打开连接 25、最大空闲连接 10、连接寿命 30 分钟、连接空闲超时 10 分钟，并 MUST 可通过 `DB_MAX_OPEN_CONNS`、`DB_MAX_IDLE_CONNS`、`DB_CONN_MAX_LIFETIME`、`DB_CONN_MAX_IDLE_TIME` 覆盖。启动 MUST 校验 `max_open >= 1`、`0 <= max_idle <= max_open`、`lifetime > 0`、`idle_time > 0`，非法值 MUST 启动失败。并发超过上限时请求 MUST 排队等待而不是无限新建连接；排队超过请求超时 MUST 返回 504/50400，而不是 `connection refused` 或 500。
+
+#### Scenario: 默认值生效
+
+- **WHEN** 配置文件未写连接池参数
+- **THEN** `MaxOpenConns=25`、`MaxIdleConns=10`、`ConnMaxLifetime=30m`、`ConnMaxIdleTime=10m`，底层 `sql.DB.Stats().MaxOpenConnections` 为 25
+
+#### Scenario: 环境变量覆盖
+
+- **WHEN** 设置 `DB_MAX_OPEN_CONNS=7`、`DB_MAX_IDLE_CONNS=3`、`DB_CONN_MAX_LIFETIME=45s`、`DB_CONN_MAX_IDLE_TIME=90s`
+- **THEN** 配置加载为 7 / 3 / 45s / 90s
+
+#### Scenario: 非法连接池配置启动失败
+
+- **WHEN** `db_max_open_conns=0`、`db_max_idle_conns > db_max_open_conns`、`db_conn_max_lifetime <= 0` 或 `db_conn_max_idle_time <= 0`
+- **THEN** 启动失败并指出具体字段，不连库、不监听端口
+
+#### Scenario: 并发超过上限时排队
+
+- **WHEN** 连接池上限为 1，10 个 goroutine 同时执行查询
+- **THEN** 10 个请求全部成功，`sql.DB.Stats().WaitCount > 0`，`MaxOpenConnections` 仍为 1，不出现连接拒绝
+
 ## MODIFIED Requirements
 
 ### Requirement: 版本化数据库迁移

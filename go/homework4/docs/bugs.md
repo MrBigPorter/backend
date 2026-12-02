@@ -48,19 +48,39 @@
 
   测试侧还有一个放大因素：`newTestPostService` 的 cleanup 只 `TRUNCATE`，不关闭 `sql.DB`，同一个进程里串行跑多个测试时，前一个池的空闲连接会一直占着 PG 槽位，失败率被抬高。
 
-- **解法**（待实施）：给连接池加上限并走配置（对应任务 5.8）：
+- **解法**（已实施，对应任务 5.10）：给连接池加上限并走配置：
 
   ```go
-  sqlDB.SetMaxOpenConns(cfg.DBMaxOpenConns)   // 建议 20–30
-  sqlDB.SetMaxIdleConns(cfg.DBMaxIdleConns)
+  // db.WithPool 在 gorm.Open 之后作用于底层 sql.DB
+  sqlDB.SetMaxOpenConns(25)        // 默认值；PG max_connections=100，多实例按实例数分摊
+  sqlDB.SetMaxIdleConns(10)
   sqlDB.SetConnMaxLifetime(30 * time.Minute)
+  sqlDB.SetConnMaxIdleTime(10 * time.Minute) // 空闲连接到期归还 PG 槽位
   ```
 
-  测试 helper 的 cleanup 补 `sqlDB.Close()`。压测时用 `STRESS_POOL` 对比「无上限失败」与「有上限排队」，不要长期留在仓库里。
+  参数通过 `DB_MAX_OPEN_CONNS` / `DB_MAX_IDLE_CONNS` / `DB_CONN_MAX_LIFETIME` / `DB_CONN_MAX_IDLE_TIME` 覆盖，启动时校验 `0 <= idle <= open`、`lifetime > 0`、`idle_time > 0`。测试 helper 的 cleanup 补了 `sqlDB.Close()`。压测时用 `STRESS_POOL` 对比「无上限失败」与「有上限排队」，不要长期留在仓库里。
 
-- **怎么提前发现**：压测至少覆盖 100 / 1000 两级，断言 0 失败；池命中上限时应表现为 `WaitCount` 增加、请求变慢，而不是返回错误。同时观察 `pg_stat_activity` 连接数是否贴近 `max_connections`。
+- **怎么提前发现**：压测至少覆盖 100 / 1000 两级，断言 0 失败；池命中上限时应表现为 `WaitCount` 增加、请求变慢，而不是返回错误。单测 `TestWithPoolSetsLimit`、`TestWithPoolQueuesConcurrentQueries` 覆盖上限生效与排队，`TestWithPoolStatsTrace`（`go test -v` 运行）直接打印 `Open/InUse/Idle/WaitCount` 的变化；配置侧由 `TestLoadPoolDefaults`、`TestLoadPoolEnvOverride` 与 `TestLoadValidation` 的非法值用例守门。同时观察 `pg_stat_activity` 连接数是否贴近 `max_connections`。
 
-- **关联**：[db/db.go](../db/db.go)；[service/post_test.go](../service/post_test.go) 的 `newTestPostService`；`openspec/changes/add-post-lifecycle/tasks.md` 的 5.8、6.1；[adversarial-checklist.md](adversarial-checklist.md) 的并发项。
+- **关联**：[db/db.go](../db/db.go) 的 `WithPool`；[config/config.go](../config/config.go)；[service/post_test.go](../service/post_test.go) 的 `newTestPostService`；`openspec/changes/add-post-lifecycle/tasks.md` 的 5.10、6.1；[adversarial-checklist.md](adversarial-checklist.md) 的并发项。
+
+### 附：连接池是什么（第一次接触时的笔记）
+
+- **不是缓存**：缓存存查询结果，连接池存可复用的数据库连接；借到连接后仍然要执行 SQL。
+- **为什么建连接贵**：TCP 三次握手 + 数据库认证；PostgreSQL 每条连接还对应一个服务端后端进程，占几 MB 内存和进程槽位。每个请求都重建的话，100 QPS 就是每秒上百次握手和认证。
+- **一条因果链**：建连接贵 → 复用连接 → 必须有上限（否则并发把 PG 的 `max_connections` 打满）→ 上限满了排队 → 对外表现为延迟升高，而不是 503 雪崩。
+- **两量两时**：
+
+  | 参数 | 值 | 记法 | 理由 |
+  |---|---|---|---|
+  | `MaxOpenConns` | 25 | 最多几条 | PG 全局 100，按实例数分摊，留迁移/运维余量；`0` 表示无限制 |
+  | `MaxIdleConns` | 10 | 闲时留几条 | 保留热连接，避免用完就关、下次重连 |
+  | `ConnMaxLifetime` | 30m | 总寿命 | 链路上的空闲超时可能单方面断开连接，主动换掉 |
+  | `ConnMaxIdleTime` | 10m | 空闲寿命 | 空闲连接到期关闭，归还 PG 槽位 |
+
+- **池满与观测**：请求在池里排队，`WaitCount` 只增不减、`WaitDuration` 累计增长；采样能看到 `Open=3 InUse=3 Idle=0 WaitCount=6`（上限 3、9 个并发），活干完后收敛到 `Open=1 Idle=1`（只留 `MaxIdleConns` 条）。等太久由请求超时截成 504。
+- **事务与连接**：`Begin` 借走一条，`Commit`/`Rollback` 才归还；漏 rollback、`rows` 没 `Close` 都会一直占着连接。
+- **30 秒口述版**：`sql.DB` 本身就是连接池。建连接要握手、认证，PG 还要为每条连接起后端进程，所以请求借连接、用完归还。我们设了最多 25、闲时留 10、寿命 30 分钟、空闲 10 分钟回收；25 是按 PG 的 100 个全局连接除以实例数留余量算的。池满时请求排队，超过请求超时返回 504，而不是把数据库打崩。观测看 `Stats()` 的 `Open/InUse/Idle/WaitCount`。
 
 ## 2026-12-02 非作者访问一律 403，泄漏草稿存在性
 
@@ -104,7 +124,7 @@
 
 - **怎么提前发现**：可见性矩阵，逐行断言状态码：非作者读/改/删草稿 → 404，非作者改/删已发布 → 403，作者操作自己的草稿 → 200，已删除文章 → 404。
 
-- **关联**：[service/post.go](../service/post.go) 的 `checkAuthor`、`loadPublishTarget`；[repository/post.go](../repository/post.go) 的 `FindForAuth`；[service/post_test.go](../service/post_test.go) 的 `TestPublishPost`、`TestUpdatePostVisibility`、`TestDeletePostVisibility`；提交 `07e810a` 与 3.3 未提交改动。
+- **关联**：[service/post.go](../service/post.go) 的 `checkAuthor`、`loadPublishTarget`；[repository/post.go](../repository/post.go) 的 `FindForAuth`；[service/post_test.go](../service/post_test.go) 的 `TestPublishPost`、`TestUpdatePostVisibility`、`TestDeletePostVisibility`；提交 `07e810a`、`df996dc`。
 
 ## 2026-12-02 UPDATE 影响行数为 0 ≠ 没有变化
 

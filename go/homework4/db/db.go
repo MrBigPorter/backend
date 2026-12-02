@@ -13,9 +13,17 @@ import (
 // Option 配置数据库连接。
 type Option func(*options)
 
+// PoolConfig 是底层 database/sql 连接池参数。
+type PoolConfig struct {
+	MaxOpenConns    int
+	MaxIdleConns    int
+	ConnMaxLifetime time.Duration
+	ConnMaxIdleTime time.Duration
+}
 type options struct {
 	slogLogger *slog.Logger
 	logLevel   gormlogger.LogLevel
+	pool       *PoolConfig
 }
 
 // WithSlogLogger 让 GORM 的 SQL 日志走应用统一的 slog。
@@ -25,6 +33,11 @@ func WithSlogLogger(l *slog.Logger, level slog.Level) Option {
 		o.slogLogger = l
 		o.logLevel = toGormLevel(level)
 	}
+}
+
+// WithPool 设置连接池上限；不传则保持 database/sql 默认值。
+func WithPool(p PoolConfig) Option {
+	return func(o *options) { o.pool = &p }
 }
 
 // toGormLevel 把 slog 级别映射到 GORM 的级别（GORM 没有 Debug）。
@@ -60,6 +73,16 @@ func New(databaseURL string, opts ...Option) (*gorm.DB, error) {
 	if err != nil {
 		//fmt.Errorf 按格式拼字符串，然后包装成 error 返回
 		return nil, fmt.Errorf("connect db: %w", err)
+	}
+	if o.pool != nil {
+		sqlDB, err := conn.DB()
+		if err != nil {
+			return nil, fmt.Errorf("get sql db: %w", err)
+		}
+		sqlDB.SetMaxOpenConns(o.pool.MaxOpenConns)
+		sqlDB.SetMaxIdleConns(o.pool.MaxIdleConns)
+		sqlDB.SetConnMaxLifetime(o.pool.ConnMaxLifetime)
+		sqlDB.SetConnMaxIdleTime(o.pool.ConnMaxIdleTime)
 	}
 	return conn, nil
 }

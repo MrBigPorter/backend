@@ -3,3 +3,7 @@ database_url: ""
 jwt_secret: ""
 log_level: warn
 log_format: json
+db_max_open_conns: 25
+db_max_idle_conns: 10
+db_conn_max_lifetime: 30m
+db_conn_max_idle_time: 10m

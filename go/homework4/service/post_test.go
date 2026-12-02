@@ -43,8 +43,14 @@ func newTestPostService(t *testing.T) *postTestEnv {
 	if err := conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
 		t.Fatalf("清理测试数据失败: %v", err)
 	}
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatalf("获取底层连接池失败: %v", err)
+	}
+	// 每个用例一个连接池；只 TRUNCATE 不 Close 会让压测时连接数持续累积。
 	t.Cleanup(func() {
 		conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE")
+		sqlDB.Close()
 	})
 
 	return &postTestEnv{

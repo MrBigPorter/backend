@@ -26,7 +26,16 @@ type deps struct {
 // build 从配置开始完成连库、结构检查和全部装配。
 // 任何一步失败都返回 error，由 Run 决定怎么处理。
 func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error) {
-	dbConn, err := db.New(cfg.DatabaseURL, db.WithSlogLogger(log, level))
+	dbConn, err := db.New(
+		cfg.DatabaseURL,
+		db.WithSlogLogger(log, level),
+		db.WithPool(db.PoolConfig{
+			MaxOpenConns:    cfg.DBMaxOpenConns,
+			MaxIdleConns:    cfg.DBMaxIdleConns,
+			ConnMaxLifetime: cfg.DBConnMaxLifetime,
+			ConnMaxIdleTime: cfg.DBConnMaxIdleTime,
+		}),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("连接数据库失败: %w", err)
 	}

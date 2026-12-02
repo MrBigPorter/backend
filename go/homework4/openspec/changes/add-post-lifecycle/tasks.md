@@ -51,6 +51,7 @@
 - [ ] 5.7 在 `db/db.go` 包一层 `gormlogger.Interface`，从 `logger.FromContext(ctx)` 取请求 logger；修复 `middleware/auth.go` 查询补 `.WithContext`。验证：带固定 `X-Request-ID` 发请求，SQL 日志含同一 `request_id`；超时与客户端断开（`context.Canceled`）都让查询随 context 取消；`pg_sleep(0.25)` 记 warn，prod 快查询静默，执行失败记 error，SQL 不含参数值。
 - [ ] 5.8 `config/config.go` 新增 `RequestTimeout`、`ViewFlushInterval`、`ViewFlushTimeout`、`ViewFlushBatchSize`、`LogQueueSize`，Viper 支持环境变量覆盖。验证：默认值与覆盖测试通过；`REQUEST_TIMEOUT <= 0`、`>= WriteTimeout(15s)` 或 `>= Shutdown(10s)` 时启动失败；非法 `LOG_LEVEL`/`LOG_FORMAT` 启动失败。
 - [ ] 5.9 更新 `docs/architecture.md` 与 `docs/environment.md`：中间件顺序、关闭顺序、新配置项与默认值。验证：文档描述与 `router`/`main`/`config` 实际一致。
+- [x] 5.10 连接池有界：`config` 新增 `DBMaxOpenConns`（默认 25）、`DBMaxIdleConns`（默认 10）、`DBConnMaxLifetime`（默认 30m）、`DBConnMaxIdleTime`（默认 10m），支持环境变量覆盖并在越界时启动失败；`db.WithPool` 在 `gorm.Open` 后设置底层 `sql.DB`；`internal/app/build.go` 装配。验证：`TestLoadPoolDefaults`、`TestLoadPoolEnvOverride`、`TestLoadValidation` 的非法值用例通过；`TestWithPoolSetsLimit` 断言 `MaxOpenConnections`；`TestWithPoolQueuesConcurrentQueries` 在上限 1 时 10 并发全部成功且 `WaitCount > 0`；`newTestPostService` cleanup 关闭连接池。
 
 ## 6. 集成验收与对抗性反查
 
@@ -62,7 +63,7 @@
 |---|---|---|
 | 正例 | 覆盖 | 发布、可见性、作者列表、迁移回填；tasks 3.1、3.3、4.3、6.9 |
 | 反例 | 覆盖 | 非法 status/id、403/404 矩阵、重复删除；tasks 3.2、3.3、6.5、6.6 |
-| 并发 | 覆盖 | 20 并发发布、100 并发浏览、50 轮更新、并发交叉；tasks 6.1、6.12 |
+| 并发 | 覆盖 | 20 并发发布、100 并发浏览、50 轮更新、并发交叉、连接池排队；tasks 6.1、6.12、5.10 |
 | 异常故障 | 覆盖 | 连接池关闭、超时/客户端断开、flush 失败回加；tasks 5.2、5.7、6.7 |
 | 生命周期 | 覆盖 | SIGTERM 落库、SIGKILL 丢 ≤5s；tasks 5.3、6.4 |
 | 数据量 | 覆盖 | 10 万行 `EXPLAIN`、`limit=2` 现状；tasks 6.2、6.3 |

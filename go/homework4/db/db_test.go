@@ -5,7 +5,9 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"blog/db"
 	"blog/pkg/logger"
@@ -85,5 +87,172 @@ func TestWithSlogLoggerError(t *testing.T) {
 
 	if out := buf.String(); !strings.Contains(out, "level=ERROR") {
 		t.Fatalf("SQL 错误没有记 ERROR: %s", out)
+	}
+}
+
+// WithPool 必须真正作用到底层 database/sql；否则压测时仍是无限建连。
+func TestWithPoolSetsLimit(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("未设置 TEST_DATABASE_URL，跳过数据库测试")
+	}
+
+	conn, err := db.New(dsn, db.WithPool(db.PoolConfig{
+		MaxOpenConns:    5,
+		MaxIdleConns:    2,
+		ConnMaxLifetime: time.Minute,
+		ConnMaxIdleTime: 10 * time.Second,
+	}))
+	if err != nil {
+		t.Fatalf("连接测试库失败: %v", err)
+	}
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatalf("获取 sql.DB 失败: %v", err)
+	}
+	t.Cleanup(func() { sqlDB.Close() })
+
+	if got := sqlDB.Stats().MaxOpenConnections; got != 5 {
+		t.Fatalf("MaxOpenConnections = %d，期望 5", got)
+	}
+}
+
+// TestWithPoolStatsTrace 打印并发过程中的池状态，用 -v 运行观察排队。
+//
+//	TEST_DATABASE_URL=... go test -v -run TestWithPoolStatsTrace ./db/
+func TestWithPoolStatsTrace(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("未设置 TEST_DATABASE_URL，跳过数据库测试")
+	}
+
+	// 故意把上限压到 3，9 个并发查询就会排成 3 波。
+	conn, err := db.New(dsn, db.WithPool(db.PoolConfig{
+		MaxOpenConns:    3,
+		MaxIdleConns:    1,
+		ConnMaxLifetime: time.Minute,
+		ConnMaxIdleTime: 10 * time.Second,
+	}))
+	if err != nil {
+		t.Fatalf("连接测试库失败: %v", err)
+	}
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatalf("获取 sql.DB 失败: %v", err)
+	}
+	t.Cleanup(func() { sqlDB.Close() })
+
+	const goroutines = 9
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			// 每个查询占住连接 150ms，让采样能观察到占用与排队。
+			if err := conn.Exec("SELECT pg_sleep(0.15)").Error; err != nil {
+				t.Errorf("并发查询失败: %v", err)
+			}
+		}()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	close(start)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+
+	type snapshot struct {
+		open, inUse, idle int
+		wait              int64
+	}
+	prev := snapshot{open: -1}
+	sawSaturated := false
+	logSnapshot := func(prefix string) {
+		s := sqlDB.Stats()
+		cur := snapshot{open: s.OpenConnections, inUse: s.InUse, idle: s.Idle, wait: s.WaitCount}
+		if cur != prev {
+			t.Logf("%s: Open=%d InUse=%d Idle=%d WaitCount=%d",
+				prefix, cur.open, cur.inUse, cur.idle, cur.wait)
+			prev = cur
+		}
+		if s.InUse == 3 && s.Idle == 0 {
+			sawSaturated = true
+		}
+	}
+
+	for {
+		select {
+		case <-done:
+			logSnapshot("最终")
+			s := sqlDB.Stats()
+			if s.MaxOpenConnections != 3 {
+				t.Fatalf("MaxOpenConnections = %d，期望 3", s.MaxOpenConnections)
+			}
+			if s.WaitCount == 0 {
+				t.Fatalf("并发查询没有排队，WaitCount = 0")
+			}
+			if !sawSaturated {
+				t.Fatalf("没有采样到 3 条连接同时被占用的状态")
+			}
+			return
+		case <-ticker.C:
+			logSnapshot("采样")
+		}
+	}
+}
+
+// 上限压到 1 时，并发请求应全部成功并排队等待，而不是各自新建连接。
+func TestWithPoolQueuesConcurrentQueries(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("未设置 TEST_DATABASE_URL，跳过数据库测试")
+	}
+
+	conn, err := db.New(dsn, db.WithPool(db.PoolConfig{
+		MaxOpenConns:    1,
+		MaxIdleConns:    1,
+		ConnMaxLifetime: time.Minute,
+		ConnMaxIdleTime: 10 * time.Second,
+	}))
+	if err != nil {
+		t.Fatalf("连接测试库失败: %v", err)
+	}
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatalf("获取 sql.DB 失败: %v", err)
+	}
+	t.Cleanup(func() { sqlDB.Close() })
+
+	const goroutines = 10
+	var wg sync.WaitGroup
+	errs := make(chan error, goroutines)
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := conn.Exec("SELECT pg_sleep(0.02)").Error; err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Errorf("并发查询失败: %v", err)
+	}
+
+	stats := sqlDB.Stats()
+	if stats.MaxOpenConnections != 1 {
+		t.Fatalf("MaxOpenConnections = %d，期望 1", stats.MaxOpenConnections)
+	}
+	if stats.WaitCount == 0 {
+		t.Fatalf("并发查询没有排队，WaitCount = 0")
 	}
 }

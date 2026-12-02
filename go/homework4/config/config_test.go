@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -122,6 +123,62 @@ jwt_secret: ""
 			wantErr: "jwt_secret",
 		},
 		{
+			name: "连接池上限为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+db_max_open_conns: 0
+`,
+			wantErr: "db_max_open_conns",
+		},
+		{
+			name: "空闲连接超过上限",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+db_max_open_conns: 5
+db_max_idle_conns: 6
+`,
+			wantErr: "db_max_idle_conns",
+		},
+		{
+			name: "空闲连接为负数",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+db_max_idle_conns: -1
+`,
+			wantErr: "db_max_idle_conns",
+		},
+		{
+			name: "连接寿命为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+db_conn_max_lifetime: "0s"
+`,
+			wantErr: "db_conn_max_lifetime",
+		},
+		{
+			name: "连接空闲超时为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+db_conn_max_idle_time: "0s"
+`,
+			wantErr: "db_conn_max_idle_time",
+		},
+		{
 			name: "合法 prod",
 			env:  "prod",
 			body: `
@@ -168,5 +225,64 @@ func TestLoadMissingConfigFile(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "config") {
 		t.Fatalf("错误信息 = %q，期望提到 config", err.Error())
+	}
+}
+
+// 连接池参数在 yaml 里缺省时应落到默认值，否则每次部署都要手写一遍。
+func TestLoadPoolDefaults(t *testing.T) {
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if cfg.DBMaxOpenConns != 25 {
+		t.Fatalf("DBMaxOpenConns = %d，期望 25", cfg.DBMaxOpenConns)
+	}
+	if cfg.DBMaxIdleConns != 10 {
+		t.Fatalf("DBMaxIdleConns = %d，期望 10", cfg.DBMaxIdleConns)
+	}
+	if cfg.DBConnMaxLifetime != 30*time.Minute {
+		t.Fatalf("DBConnMaxLifetime = %s，期望 30m", cfg.DBConnMaxLifetime)
+	}
+	if cfg.DBConnMaxIdleTime != 10*time.Minute {
+		t.Fatalf("DBConnMaxIdleTime = %s，期望 10m", cfg.DBConnMaxIdleTime)
+	}
+}
+
+// 环境变量要能覆盖默认值，且 "30m" 这种时长字符串能被解析。
+func TestLoadPoolEnvOverride(t *testing.T) {
+	t.Setenv("DB_MAX_OPEN_CONNS", "7")
+	t.Setenv("DB_MAX_IDLE_CONNS", "3")
+	t.Setenv("DB_CONN_MAX_LIFETIME", "45s")
+	t.Setenv("DB_CONN_MAX_IDLE_TIME", "90s")
+
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if cfg.DBMaxOpenConns != 7 {
+		t.Fatalf("DBMaxOpenConns = %d，期望 7", cfg.DBMaxOpenConns)
+	}
+	if cfg.DBMaxIdleConns != 3 {
+		t.Fatalf("DBMaxIdleConns = %d，期望 3", cfg.DBMaxIdleConns)
+	}
+	if cfg.DBConnMaxLifetime != 45*time.Second {
+		t.Fatalf("DBConnMaxLifetime = %s，期望 45s", cfg.DBConnMaxLifetime)
+	}
+	if cfg.DBConnMaxIdleTime != 90*time.Second {
+		t.Fatalf("DBConnMaxIdleTime = %s，期望 90s", cfg.DBConnMaxIdleTime)
 	}
 }

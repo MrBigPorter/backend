@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/viper"
 )
@@ -12,12 +13,16 @@ import (
 type Config struct {
 	// Env 决定加载哪个 yaml，也决定 gin 用 debug 还是 release。
 	// 唯一来源是 CONFIG_ENV，不从 yaml 读，避免两个来源打架。
-	Env         string `mapstructure:"env"`
-	Port        int    `mapstructure:"port"`
-	DatabaseURL string `mapstructure:"database_url"`
-	JWTSecret   string `mapstructure:"jwt_secret"`
-	LogLevel    string `mapstructure:"log_level"`
-	LogFormat   string `mapstructure:"log_format"`
+	Env               string        `mapstructure:"env"`
+	Port              int           `mapstructure:"port"`
+	DatabaseURL       string        `mapstructure:"database_url"`
+	JWTSecret         string        `mapstructure:"jwt_secret"`
+	LogLevel          string        `mapstructure:"log_level"`
+	LogFormat         string        `mapstructure:"log_format"`
+	DBMaxOpenConns    int           `mapstructure:"db_max_open_conns"`
+	DBMaxIdleConns    int           `mapstructure:"db_max_idle_conns"`
+	DBConnMaxLifetime time.Duration `mapstructure:"db_conn_max_lifetime"`
+	DBConnMaxIdleTime time.Duration `mapstructure:"db_conn_max_idle_time"`
 }
 
 func Load() (*Config, error) {
@@ -56,6 +61,10 @@ func Load() (*Config, error) {
 	v.SetDefault("jwt_secret", "dev-secret-change-me-at-least-32-bytes")
 	v.SetDefault("log_level", "info")
 	v.SetDefault("log_format", "text")
+	v.SetDefault("db_max_open_conns", 25)        //MaxOpen < 1 → 启动失败
+	v.SetDefault("db_max_idle_conns", 10)        //MaxIdle < 0 || MaxIdle > MaxOpen → 启动失败
+	v.SetDefault("db_conn_max_lifetime", "30m")  //MaxLifetime <= 0 → 启动失败
+	v.SetDefault("db_conn_max_idle_time", "10m") //MaxIdleTime <= 0 → 启动失败
 	// 3. 环境变量覆盖：DATABASE_URL 对应 database_url
 	v.AutomaticEnv()
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
@@ -77,6 +86,19 @@ func Load() (*Config, error) {
 	//    以前 port 写错要等 r.Run 才报，database_url 为空要等创建连接池才报。
 	if cfg.Port < 1 || cfg.Port > 65535 {
 		return nil, fmt.Errorf("port 必须在 1-65535 之间，当前 %d", cfg.Port)
+	}
+
+	if cfg.DBMaxOpenConns < 1 {
+		return nil, fmt.Errorf("db_max_open_conns 必须大于 0，当前 %d", cfg.DBMaxOpenConns)
+	}
+	if cfg.DBMaxIdleConns < 0 || cfg.DBMaxIdleConns > cfg.DBMaxOpenConns {
+		return nil, fmt.Errorf("db_max_idle_conns 必须在 0-%d 之间，当前 %d", cfg.DBMaxOpenConns, cfg.DBMaxIdleConns)
+	}
+	if cfg.DBConnMaxLifetime <= 0 {
+		return nil, fmt.Errorf("db_conn_max_lifetime 必须大于 0，当前 %s", cfg.DBConnMaxLifetime)
+	}
+	if cfg.DBConnMaxIdleTime <= 0 {
+		return nil, fmt.Errorf("db_conn_max_idle_time 必须大于 0，当前 %s", cfg.DBConnMaxIdleTime)
 	}
 
 	// prod 的 yaml 里 database_url 是空字符串，会覆盖上面的默认值；
