@@ -77,11 +77,18 @@ func mustCreateCommentUser(t *testing.T, conn *gorm.DB, username string) *models
 func mustCreateCommentPost(t *testing.T, conn *gorm.DB, userID uint, title string) *models.Post {
 	t.Helper()
 
+	return mustCreateCommentPostWithStatus(t, conn, userID, title, models.PostStatusPublished)
+}
+
+// mustCreateCommentPostWithStatus 创建指定状态的文章，用于草稿/已发布两侧的用例。
+func mustCreateCommentPostWithStatus(t *testing.T, conn *gorm.DB, userID uint, title, status string) *models.Post {
+	t.Helper()
+
 	post := models.Post{
 		Title:   title,
 		Content: "test content",
 		UserID:  userID,
-		Status:  models.PostStatusPublished,
+		Status:  status,
 	}
 	if err := conn.Create(&post).Error; err != nil {
 		t.Fatalf("创建测试文章失败: %v", err)
@@ -186,16 +193,37 @@ func TestCreateCommentLengthBoundary(t *testing.T) {
 	}
 }
 
+// TestCreateCommentPostNotFound 覆盖公开读路径的三种不可见状态：
+// 草稿、已软删、不存在，都不能创建评论，也不能落库。
 func TestCreateCommentPostNotFound(t *testing.T) {
 	svc := newTestCommentService(t)
 	author := mustCreateCommentUser(t, svc.db, "alice")
 
-	_, err := svc.Create(context.Background(), author.ID, 999999, "hello")
-	if !errors.Is(err, ErrPostNotFound) {
-		t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+	draft := mustCreateCommentPostWithStatus(t, svc.db, author.ID, "草稿", models.PostStatusDraft)
+	deleted := mustCreateCommentPost(t, svc.db, author.ID, "已删除")
+	if err := svc.db.Delete(deleted).Error; err != nil {
+		t.Fatalf("软删除测试文章失败: %v", err)
 	}
-	if n := countCommentRows(t, svc.db); n != 0 {
-		t.Fatalf("文章不存在时不应落库，实际有 %d 条", n)
+
+	cases := []struct {
+		name   string
+		postID uint
+	}{
+		{name: "草稿", postID: draft.ID},
+		{name: "已软删", postID: deleted.ID},
+		{name: "不存在", postID: 999999},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.Create(context.Background(), author.ID, tc.postID, "hello")
+			if !errors.Is(err, ErrPostNotFound) {
+				t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+			}
+			if n := countCommentRows(t, svc.db); n != 0 {
+				t.Fatalf("文章不可见时不应落库，实际有 %d 条", n)
+			}
+		})
 	}
 }
 
@@ -287,12 +315,78 @@ func TestListCommentsEmpty(t *testing.T) {
 	}
 }
 
+// TestListCommentsPostNotFound 覆盖草稿、已软删、不存在三种文章。
+// 草稿上故意放一条 approved 评论，证明过滤发生在「查文章」而不是「查评论」。
 func TestListCommentsPostNotFound(t *testing.T) {
 	svc := newTestCommentService(t)
+	author := mustCreateCommentUser(t, svc.db, "alice")
 
-	_, err := svc.ListByPost(context.Background(), 999999)
-	if !errors.Is(err, ErrPostNotFound) {
-		t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+	draft := mustCreateCommentPostWithStatus(t, svc.db, author.ID, "草稿", models.PostStatusDraft)
+	draftComment := models.Comment{
+		PostID:  draft.ID,
+		UserID:  author.ID,
+		Content: "草稿下的评论",
+		Status:  models.CommentStatusApproved,
+	}
+	if err := svc.db.Create(&draftComment).Error; err != nil {
+		t.Fatalf("创建草稿评论失败: %v", err)
+	}
+
+	deleted := mustCreateCommentPost(t, svc.db, author.ID, "已删除")
+	deletedComment := models.Comment{
+		PostID:  deleted.ID,
+		UserID:  author.ID,
+		Content: "已删文章下的评论",
+		Status:  models.CommentStatusApproved,
+	}
+	if err := svc.db.Create(&deletedComment).Error; err != nil {
+		t.Fatalf("创建已删文章评论失败: %v", err)
+	}
+	if err := svc.db.Delete(deleted).Error; err != nil {
+		t.Fatalf("软删除测试文章失败: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		postID uint
+	}{
+		{name: "草稿", postID: draft.ID},
+		{name: "已软删", postID: deleted.ID},
+		{name: "不存在", postID: 999999},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			comments, err := svc.ListByPost(context.Background(), tc.postID)
+			if !errors.Is(err, ErrPostNotFound) {
+				t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+			}
+			if comments != nil {
+				t.Fatalf("文章不可见时不应返回评论: %+v", comments)
+			}
+		})
+	}
+}
+
+// TestCommentPostQueryDatabaseError 确认数据库故障不会被误判成「文章不存在」。
+func TestCommentPostQueryDatabaseError(t *testing.T) {
+	svc := newTestCommentService(t)
+	author := mustCreateCommentUser(t, svc.db, "alice")
+	post := mustCreateCommentPost(t, svc.db, author.ID, "标题")
+
+	sqlDB, err := svc.db.DB()
+	if err != nil {
+		t.Fatalf("获取底层连接池失败: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("关闭连接池失败: %v", err)
+	}
+
+	if _, err := svc.Create(context.Background(), author.ID, post.ID, "hello"); err == nil || errors.Is(err, ErrPostNotFound) {
+		t.Fatalf("Create err = %v，数据库故障不应返回 nil 或 ErrPostNotFound", err)
+	}
+	if _, err := svc.ListByPost(context.Background(), post.ID); err == nil || errors.Is(err, ErrPostNotFound) {
+		t.Fatalf("ListByPost err = %v，数据库故障不应返回 nil 或 ErrPostNotFound", err)
 	}
 }
 
