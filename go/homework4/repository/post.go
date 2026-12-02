@@ -21,6 +21,12 @@ type PostRepository interface {
 	// List 返回全部文章，最新在前，带作者（只含 id、username）。
 	List(ctx context.Context) ([]models.Post, error)
 
+	// ListPublished 返回全部已发布且未删除的文章，按创建时间倒序。
+	ListPublished(ctx context.Context) ([]models.Post, error)
+
+	// FindPublishedByID 只查已发布且未删除的文章；草稿/已删/不存在都返回 ErrNotFound。
+	FindPublishedByID(ctx context.Context, id uint) (*models.Post, error)
+
 	// FindForAuth 只查 id、user_id，用于 404 和 403 判断。
 	// 不加载作者，也不读正文，减少不必要的数据。
 	FindForAuth(ctx context.Context, id uint) (*models.Post, error)
@@ -76,6 +82,37 @@ func (r *postRepository) List(ctx context.Context) ([]models.Post, error) {
 		return nil, err
 	}
 	return posts, nil
+}
+
+// ListPublished 返回全部已发布且未删除的文章，按创建时间倒序。
+func (r *postRepository) ListPublished(ctx context.Context) ([]models.Post, error) {
+	//初始化切片，确保没有数据的时候可以返回[]
+	posts := []models.Post{}
+	// 查作者(公开信息)以及发布且未删除的文章，按创建时间倒序
+	err := r.db.WithContext(ctx).
+		Preload("User", selectUserPublic).Where("status = ?", models.PostStatusPublished).
+		Order("created_at DESC, id DESC").Find(&posts).Error
+	if err != nil {
+		return nil, err
+	}
+	return posts, nil
+}
+
+// FindPublishedByID 只查已发布且未删除的文章；草稿/已删/不存在都返回 ErrNotFound。
+func (r *postRepository) FindPublishedByID(ctx context.Context, id uint) (*models.Post, error) {
+	post := models.Post{}
+
+	// 查作者，文章
+	err := r.db.WithContext(ctx).
+		Preload("User", selectUserPublic).
+		Where("id = ? AND status = ?", id, models.PostStatusPublished).First(&post).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &post, nil
 }
 
 // FindForAuth 只取权限判断需要的两列。

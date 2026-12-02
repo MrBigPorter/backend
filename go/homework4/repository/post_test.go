@@ -16,15 +16,33 @@ import (
 func createPost(t *testing.T, conn *gorm.DB, userID uint, title string) *models.Post {
 	t.Helper()
 
+	// 不传 Status，由数据库默认值落成 draft。
+	return createPostWithStatus(t, conn, userID, title, "")
+}
+
+// createPostWithStatus 显式指定状态；status 为空串时交给数据库默认值。
+func createPostWithStatus(t *testing.T, conn *gorm.DB, userID uint, title, status string) *models.Post {
+	t.Helper()
+
 	post := models.Post{
 		Title:   title,
 		Content: "content-" + title,
 		UserID:  userID,
+		Status:  status,
 	}
 	if err := conn.Create(&post).Error; err != nil {
 		t.Fatalf("创建测试文章失败: %v", err)
 	}
 	return &post
+}
+
+// softDeletePost 走 GORM 软删除：只写 deleted_at，行还在。
+func softDeletePost(t *testing.T, conn *gorm.DB, post *models.Post) {
+	t.Helper()
+
+	if err := conn.Delete(post).Error; err != nil {
+		t.Fatalf("软删除文章失败: %v", err)
+	}
 }
 
 func TestPostRepositoryCreateAndFindByID(t *testing.T) {
@@ -121,6 +139,100 @@ func TestPostRepositoryList(t *testing.T) {
 			t.Fatalf("作者没有加载: %+v", p.User)
 		}
 	}
+}
+
+func TestPostRepositoryListPublished(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewPostRepository(conn)
+	alice := createUser(t, conn, "alice")
+	bob := createUser(t, conn, "bob")
+
+	posts, err := repo.ListPublished(context.Background())
+	if err != nil {
+		t.Fatalf("空列表查询失败: %v", err)
+	}
+	if posts == nil || len(posts) != 0 {
+		t.Fatalf("空表应返回 []，得到 %#v", posts)
+	}
+
+	// 只有 published 且未删除的两篇应该出现。
+	first := createPostWithStatus(t, conn, alice.ID, "alice 已发布", models.PostStatusPublished)
+	second := createPostWithStatus(t, conn, bob.ID, "bob 已发布", models.PostStatusPublished)
+
+	// 这三篇都不能出现：草稿、已软删的 published、别人的草稿。
+	createPostWithStatus(t, conn, alice.ID, "alice 草稿", models.PostStatusDraft)
+	deleted := createPostWithStatus(t, conn, alice.ID, "已删除", models.PostStatusPublished)
+	softDeletePost(t, conn, deleted)
+	createPostWithStatus(t, conn, bob.ID, "bob 草稿", models.PostStatusDraft)
+
+	posts, err = repo.ListPublished(context.Background())
+	if err != nil {
+		t.Fatalf("查询失败: %v", err)
+	}
+	if len(posts) != 2 {
+		t.Fatalf("返回 %d 条, 期望 2", len(posts))
+	}
+	// created_at DESC, id DESC：后创建的排前面。
+	if posts[0].ID != second.ID || posts[1].ID != first.ID {
+		t.Fatalf("排序不对: %d, %d", posts[0].ID, posts[1].ID)
+	}
+	for _, p := range posts {
+		if p.Status != models.PostStatusPublished {
+			t.Fatalf("返回了非 published 文章: id=%d status=%q", p.ID, p.Status)
+		}
+		if p.DeletedAt.Valid {
+			t.Fatalf("返回了已删除文章: id=%d", p.ID)
+		}
+	}
+	// 作者按公开字段预加载。
+	if posts[0].User.Username != "bob" || posts[1].User.Username != "alice" {
+		t.Fatalf("作者没有加载: %q, %q", posts[0].User.Username, posts[1].User.Username)
+	}
+}
+
+func TestPostRepositoryFindPublishedByID(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewPostRepository(conn)
+	alice := createUser(t, conn, "alice")
+
+	published := createPostWithStatus(t, conn, alice.ID, "已发布", models.PostStatusPublished)
+	draft := createPostWithStatus(t, conn, alice.ID, "草稿", models.PostStatusDraft)
+	deleted := createPostWithStatus(t, conn, alice.ID, "已删除", models.PostStatusPublished)
+	softDeletePost(t, conn, deleted)
+
+	t.Run("published 能查到", func(t *testing.T) {
+		got, err := repo.FindPublishedByID(context.Background(), published.ID)
+		if err != nil {
+			t.Fatalf("查询失败: %v", err)
+		}
+		if got.ID != published.ID || got.Title != "已发布" {
+			t.Fatalf("返回不对: %+v", got)
+		}
+		if got.User.Username != "alice" {
+			t.Fatalf("作者没有加载: %+v", got.User)
+		}
+	})
+
+	t.Run("草稿视为不存在", func(t *testing.T) {
+		_, err := repo.FindPublishedByID(context.Background(), draft.ID)
+		if !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("err = %v, 期望 ErrNotFound", err)
+		}
+	})
+
+	t.Run("软删视为不存在", func(t *testing.T) {
+		_, err := repo.FindPublishedByID(context.Background(), deleted.ID)
+		if !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("err = %v, 期望 ErrNotFound", err)
+		}
+	})
+
+	t.Run("不存在", func(t *testing.T) {
+		_, err := repo.FindPublishedByID(context.Background(), 999999)
+		if !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("err = %v, 期望 ErrNotFound", err)
+		}
+	})
 }
 
 func TestPostRepositoryFindForAuth(t *testing.T) {
@@ -329,6 +441,12 @@ func TestPostRepositoryContextCanceled(t *testing.T) {
 	if _, err := repo.List(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("List err = %v, 期望 context.Canceled", err)
 	}
+	if _, err := repo.ListPublished(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ListPublished err = %v, 期望 context.Canceled", err)
+	}
+	if _, err := repo.FindPublishedByID(ctx, post.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("FindPublishedByID err = %v, 期望 context.Canceled", err)
+	}
 	if rows, err := repo.UpdateFields(ctx, post.ID, user.ID, map[string]any{"title": "x"}); err == nil || rows != 0 {
 		t.Fatalf("UpdateFields rows = %d, err = %v, 期望失败且 0 行", rows, err)
 	}
@@ -353,5 +471,17 @@ func TestPostRepositoryDatabaseUnavailable(t *testing.T) {
 	}
 	if got != nil {
 		t.Fatalf("失败时不应返回数据: %+v", got)
+	}
+
+	got, err = repo.ListPublished(context.Background())
+	if err == nil {
+		t.Fatal("连接池已关闭，ListPublished 应该失败")
+	}
+	if got != nil {
+		t.Fatalf("ListPublished 失败时不应返回数据: %+v", got)
+	}
+
+	if _, err := repo.FindPublishedByID(context.Background(), 1); err == nil {
+		t.Fatal("连接池已关闭，FindPublishedByID 应该失败")
 	}
 }
