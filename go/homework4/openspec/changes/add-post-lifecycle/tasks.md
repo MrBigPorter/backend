@@ -22,9 +22,9 @@
 ## 3. Service 状态机与业务规则
 
 - [ ] 3.1 `service/post.go` 新增 `Publish`：不存在/已删 404、已发布幂等 200、草稿执行条件 UPDATE、并发下 `RowsAffected=0` 重读后按 200。验证：状态机测试覆盖七个路径——draft→published、已发布幂等、非作者草稿 404、非作者已发布 403、不存在/已删 404、未登录 401、非法 id 400；其中 401/400 由 handler 层断言。
-- [ ] 3.2 `Create` 增加 `status` 校验，只接受 `draft`/`published`，其余返回 `ErrInvalidStatus`；未传或显式 `null` 默认 `draft`，显式空串仍非法。验证：表驱动测试 `""`、`archived`、`DRAFT` 均返回错误，缺失与 `null` 成功为 draft，合法值成功。
-- [ ] 3.3 `Get`/`List` 拆分为公开与作者路径；`Update`/`Delete` 接入可见性规则（草稿对非作者 404、已发布非作者 403、已删一律 404）。验证：可见性矩阵测试逐行断言状态码；更新请求体带 `user_id`/`status` 时两个字段被忽略，作者与状态保持不变。
-- [ ] 3.4 修复 `service/post.go` 回查 miss 误映射：`ErrCommentNotFound` → `ErrPostNotFound`。验证：回归测试模拟回查失败，service 返回 `ErrPostNotFound`，handler 映射 404 而非 500。
+- [x] 3.2 `Create` 增加 `status` 校验，只接受 `draft`/`published`，其余返回 `ErrInvalidStatus`；未传或显式 `null` 默认 `draft`，显式空串仍非法。验证：表驱动测试 `""`、`archived`、`DRAFT` 均返回错误，缺失与 `null` 成功为 draft，合法值成功。
+- [x] 3.3 `Get`/`List` 拆分为公开与作者路径；`Update`/`Delete` 接入可见性规则（草稿对非作者 404、已发布非作者 403、已删一律 404）。验证：可见性矩阵测试逐行断言状态码；更新请求体带 `user_id`/`status` 时两个字段被忽略，作者与状态保持不变。（service 侧 `ListMine`/`GetMine` + `checkAuthor` 已完成，测试 `TestListMine`/`TestGetMine`/`TestUpdatePostVisibility`/`TestDeletePostVisibility`；请求体字段忽略由 4.1/4.4 handler 层覆盖）
+- [x] 3.4 修复 `service/post.go` 回查 miss 误映射：`ErrCommentNotFound` → `ErrPostNotFound`。验证：回归测试 `TestCreatePostRequeryNotFound` 用 GORM 查询回调模拟回查 miss，断言返回 `ErrPostNotFound`；handler 对 `ErrPostNotFound` 已有 404 映射。
 - [ ] 3.5 `service/comment.go` 的 `Create`/`ListByPost` 存在性检查改用 `FindPublishedByID`。验证：对 draft、软删、不存在文章评论，均返回 `ErrPostNotFound`。
 - [ ] 3.6 并发回归：两个 goroutine 同时更新同文章 title/content，循环 50 轮。验证：每轮两个字段都是新值，`-race` 无 DATA RACE。
 - [ ] 3.7 评论列表排序与过滤回归：准备 `created_at` 相同/不同、`pending`/`rejected`/软删/`approved` 的评论。验证：公开列表只含 `approved` 且未删除，按 `created_at ASC, id ASC`，空结果 `[]`，draft/软删文章评论列表 404。复用并扩展现有 `TestListCommentsByPost`/`TestListCommentsOrder`。

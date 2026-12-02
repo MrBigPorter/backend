@@ -6,8 +6,9 @@ import (
 )
 
 type createPostRequest struct {
-	Title   string `json:"title" binding:"required"`
-	Content string `json:"content" binding:"required"`
+	Title   string  `json:"title" binding:"required"`
+	Content string  `json:"content" binding:"required"`
+	Status  *string `json:"status"` // nil = 缺失或 null
 }
 
 type postResponse struct {

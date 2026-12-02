@@ -10,4 +10,5 @@ var (
 	ErrPostNotFound       = errors.New("not found the post")
 	ErrCommentNotFound    = errors.New("comment not found")
 	ErrForbidden          = errors.New("forbidden")
+	ErrInvalidStatus      = errors.New("invalid status")
 )

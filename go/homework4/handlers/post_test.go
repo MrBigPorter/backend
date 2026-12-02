@@ -240,6 +240,57 @@ func TestCreatePostHandlerBadRequest(t *testing.T) {
 	}
 }
 
+func TestCreatePostHandlerStatus(t *testing.T) {
+	engine, conn := newTestEngine(t)
+	token, _ := registerAndLogin(t, engine, "alice")
+
+	statusInDB := func(t *testing.T, title string) string {
+		t.Helper()
+		var p models.Post
+		if err := conn.Where("title = ?", title).First(&p).Error; err != nil {
+			t.Fatalf("读取文章 %q 失败: %v", title, err)
+		}
+		return p.Status
+	}
+
+	cases := []struct {
+		name   string
+		body   string
+		title  string
+		status string
+	}{
+		{"缺失默认 draft", `{"title":"无状态","content":"内容"}`, "无状态", models.PostStatusDraft},
+		{"null 默认 draft", `{"title":"空状态","content":"内容","status":null}`, "空状态", models.PostStatusDraft},
+		{"显式 draft", `{"title":"草稿","content":"内容","status":"draft"}`, "草稿", models.PostStatusDraft},
+		{"显式 published", `{"title":"发布","content":"内容","status":"published"}`, "发布", models.PostStatusPublished},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := sendJSON(t, engine, http.MethodPost, "/api/v1/posts", tc.body, token)
+			assertStatus(t, rec, http.StatusCreated, 0)
+			if got := statusInDB(t, tc.title); got != tc.status {
+				t.Fatalf("落库 status = %q, 期望 %q", got, tc.status)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		body string
+	}{
+		{"空串", `{"title":"非法空","content":"内容","status":""}`},
+		{"未知值", `{"title":"非法值","content":"内容","status":"archived"}`},
+		{"大小写敏感", `{"title":"非法大写","content":"内容","status":"DRAFT"}`},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name+"返回 40001", func(t *testing.T) {
+			rec := sendJSON(t, engine, http.MethodPost, "/api/v1/posts", tc.body, token)
+			assertStatus(t, rec, http.StatusBadRequest, 40001)
+		})
+	}
+}
+
 func TestCreatePostHandlerUnauthorized(t *testing.T) {
 	engine, _ := newTestEngine(t)
 	body := `{"title":"title","content":"body"}`

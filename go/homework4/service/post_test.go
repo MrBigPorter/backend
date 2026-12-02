@@ -77,7 +77,7 @@ func strPtr(s string) *string {
 func mustCreatePost(t *testing.T, env *postTestEnv, userID uint, title, content string) *models.Post {
 	t.Helper()
 
-	post, err := env.Create(context.Background(), userID, title, content)
+	post, err := env.Create(context.Background(), userID, title, content, nil)
 	if err != nil {
 		t.Fatalf("创建测试文章失败: %v", err)
 	}
@@ -93,7 +93,7 @@ func mustCreatePost(t *testing.T, env *postTestEnv, userID uint, title, content 
 func mustCreateDraftPost(t *testing.T, env *postTestEnv, userID uint, title, content string) *models.Post {
 	t.Helper()
 
-	post, err := env.Create(context.Background(), userID, title, content)
+	post, err := env.Create(context.Background(), userID, title, content, nil)
 	if err != nil {
 		t.Fatalf("创建草稿失败: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestCreatePost(t *testing.T) {
 	user := mustCreateUser(t, svc, "porter")
 
 	// 标题带首尾空格、内容带空格和换行，验证 trim 只作用于标题。
-	post, err := svc.Create(context.Background(), user.ID, "  第一篇  ", "  第一行\n第二行  ")
+	post, err := svc.Create(context.Background(), user.ID, "  第一篇  ", "  第一行\n第二行  ", nil)
 	if err != nil {
 		t.Fatalf("创建失败: %v", err)
 	}
@@ -128,7 +128,7 @@ func TestCreatePost(t *testing.T) {
 
 	// 边界：200 个字符的标题可以创建。
 	title200 := strings.Repeat("世", 200)
-	post2, err := svc.Create(context.Background(), user.ID, title200, "内容")
+	post2, err := svc.Create(context.Background(), user.ID, title200, "内容", nil)
 	if err != nil {
 		t.Fatalf("200 字符标题创建失败: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestCreatePostInvalid(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			post, err := svc.Create(context.Background(), user.ID, tt.title, tt.content)
+			post, err := svc.Create(context.Background(), user.ID, tt.title, tt.content, nil)
 			if !errors.Is(err, ErrInvalidInput) {
 				t.Fatalf("err = %v, 期望 ErrInvalidInput", err)
 			}
@@ -169,6 +169,67 @@ func TestCreatePostInvalid(t *testing.T) {
 			}
 			if count != 0 {
 				t.Fatalf("校验失败却写入了 %d 条文章", count)
+			}
+		})
+	}
+}
+
+func TestCreatePostStatus(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "porter")
+
+	// 从库里读真实 status，确认落库值而不只是结构体字段。
+	dbStatus := func(t *testing.T, id uint) string {
+		t.Helper()
+		var p models.Post
+		if err := svc.db.Unscoped().First(&p, id).Error; err != nil {
+			t.Fatalf("读取文章 %d 失败: %v", id, err)
+		}
+		return p.Status
+	}
+
+	t.Run("未传默认 draft", func(t *testing.T) {
+		post, err := svc.Create(context.Background(), user.ID, "标题", "内容", nil)
+		if err != nil {
+			t.Fatalf("创建失败: %v", err)
+		}
+		if post.Status != models.PostStatusDraft {
+			t.Fatalf("status = %q, 期望 draft", post.Status)
+		}
+		if got := dbStatus(t, post.ID); got != models.PostStatusDraft {
+			t.Fatalf("落库 status = %q, 期望 draft", got)
+		}
+	})
+
+	for _, status := range []string{models.PostStatusDraft, models.PostStatusPublished} {
+		status := status
+		t.Run("显式 "+status, func(t *testing.T) {
+			post, err := svc.Create(context.Background(), user.ID, "标题", "内容", strPtr(status))
+			if err != nil {
+				t.Fatalf("创建失败: %v", err)
+			}
+			if post.Status != status {
+				t.Fatalf("status = %q, 期望 %q", post.Status, status)
+			}
+			if got := dbStatus(t, post.ID); got != status {
+				t.Fatalf("落库 status = %q, 期望 %q", got, status)
+			}
+		})
+	}
+
+	for _, status := range []string{"", "archived", "DRAFT"} {
+		status := status
+		name := status
+		if name == "" {
+			name = "空串"
+		}
+		t.Run("非法值 "+name, func(t *testing.T) {
+			post, err := svc.Create(context.Background(), user.ID, "标题", "内容", strPtr(status))
+			if !errors.Is(err, ErrInvalidStatus) {
+				t.Fatalf("err = %v, 期望 ErrInvalidStatus", err)
+			}
+			if post != nil {
+				t.Fatalf("失败时不应返回文章: %+v", post)
 			}
 		})
 	}
@@ -210,6 +271,103 @@ func TestListPosts(t *testing.T) {
 		if posts[i].User.Username != user.Username {
 			t.Fatalf("第 %d 条 username = %q, 期望 %q", i, posts[i].User.Username, user.Username)
 		}
+	}
+}
+
+func TestListMine(t *testing.T) {
+	svc := newTestPostService(t)
+	owner := mustCreateUser(t, svc, "owner")
+	other := mustCreateUser(t, svc, "other")
+
+	// 没文章时返回非 nil 空切片，序列化才是 []。
+	empty, err := svc.ListMine(context.Background(), owner.ID)
+	if err != nil {
+		t.Fatalf("查询空列表失败: %v", err)
+	}
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("空列表 = %#v, 期望非 nil 空切片", empty)
+	}
+
+	// 作者自己的草稿、已发布、已删除，以及他人的文章。
+	draft := mustCreateDraftPost(t, svc, owner.ID, "我的草稿", "草稿内容")
+	published := mustCreatePost(t, svc, owner.ID, "我的已发布", "发布内容")
+	deleted := mustCreateDraftPost(t, svc, owner.ID, "将删除", "内容")
+	if err := svc.Delete(context.Background(), owner.ID, deleted.ID); err != nil {
+		t.Fatalf("删除辅助文章失败: %v", err)
+	}
+	mustCreatePost(t, svc, other.ID, "别人的文章", "内容")
+
+	posts, err := svc.ListMine(context.Background(), owner.ID)
+	if err != nil {
+		t.Fatalf("查询作者列表失败: %v", err)
+	}
+	// created_at DESC, id DESC：published 晚于 draft 创建，所以排前面。
+	wantIDs := []uint{published.ID, draft.ID}
+	if len(posts) != len(wantIDs) {
+		t.Fatalf("返回 %d 条, 期望 %d: %+v", len(posts), len(wantIDs), posts)
+	}
+	for i, want := range wantIDs {
+		if posts[i].ID != want {
+			t.Fatalf("第 %d 条 id = %d, 期望 %d（应按创建时间/ID 倒序）", i, posts[i].ID, want)
+		}
+		if posts[i].User.Username != owner.Username {
+			t.Fatalf("第 %d 条 username = %q, 期望 %q", i, posts[i].User.Username, owner.Username)
+		}
+	}
+	if posts[1].Status != models.PostStatusDraft {
+		t.Fatalf("作者列表应包含草稿，status = %q", posts[1].Status)
+	}
+}
+
+func TestGetMine(t *testing.T) {
+	svc := newTestPostService(t)
+	owner := mustCreateUser(t, svc, "owner")
+	other := mustCreateUser(t, svc, "other")
+
+	draft := mustCreateDraftPost(t, svc, owner.ID, "我的草稿", "草稿内容")
+	published := mustCreatePost(t, svc, owner.ID, "我的已发布", "发布内容")
+	deleted := mustCreatePost(t, svc, owner.ID, "将删除", "内容")
+	if err := svc.Delete(context.Background(), owner.ID, deleted.ID); err != nil {
+		t.Fatalf("删除辅助文章失败: %v", err)
+	}
+
+	tests := []struct {
+		name    string
+		userID  uint
+		postID  uint
+		wantErr error
+	}{
+		{"作者读自己的草稿", owner.ID, draft.ID, nil},
+		{"作者读自己的已发布", owner.ID, published.ID, nil},
+		{"他人读草稿返回 404", other.ID, draft.ID, ErrPostNotFound},
+		{"他人读已发布也返回 404", other.ID, published.ID, ErrPostNotFound},
+		{"文章不存在", owner.ID, 99999, ErrPostNotFound},
+		{"作者读已删除文章", owner.ID, deleted.ID, ErrPostNotFound},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			post, err := svc.GetMine(context.Background(), tt.userID, tt.postID)
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("err = %v, 期望 %v", err, tt.wantErr)
+				}
+				if post != nil {
+					t.Fatalf("出错时返回了文章: %+v", post)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("查询失败: %v", err)
+			}
+			if post.ID != tt.postID {
+				t.Fatalf("id = %d, 期望 %d", post.ID, tt.postID)
+			}
+			// 作者入口必须返回完整内容。
+			if post.Content == "" {
+				t.Fatal("作者详情缺少 content")
+			}
+		})
 	}
 }
 
@@ -394,6 +552,59 @@ func TestUpdatePostNotFound(t *testing.T) {
 	}
 }
 
+// 可见性矩阵：非作者对草稿必须 404（不泄露存在），对已发布才 403。
+func TestUpdatePostVisibility(t *testing.T) {
+	svc := newTestPostService(t)
+	owner := mustCreateUser(t, svc, "owner")
+	other := mustCreateUser(t, svc, "other")
+
+	t.Run("非作者更新草稿返回 404", func(t *testing.T) {
+		post := mustCreateDraftPost(t, svc, owner.ID, "草稿标题", "草稿内容")
+
+		_, err := svc.Update(context.Background(), other.ID, post.ID, strPtr("篡改"), nil)
+		if !errors.Is(err, ErrPostNotFound) {
+			t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+		}
+		assertPostUnchanged(t, svc, post.ID, "草稿标题", "草稿内容")
+	})
+
+	t.Run("非作者更新已发布返回 403", func(t *testing.T) {
+		post := mustCreatePost(t, svc, owner.ID, "发布标题", "发布内容")
+
+		_, err := svc.Update(context.Background(), other.ID, post.ID, strPtr("篡改"), nil)
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("err = %v, 期望 ErrForbidden", err)
+		}
+		assertPostUnchanged(t, svc, post.ID, "发布标题", "发布内容")
+	})
+
+	t.Run("作者更新自己的草稿", func(t *testing.T) {
+		post := mustCreateDraftPost(t, svc, owner.ID, "草稿标题", "草稿内容")
+
+		updated, err := svc.Update(context.Background(), owner.ID, post.ID, strPtr("新标题"), nil)
+		if err != nil {
+			t.Fatalf("更新失败: %v", err)
+		}
+		if updated.Title != "新标题" {
+			t.Fatalf("title = %q, 期望 新标题", updated.Title)
+		}
+	})
+}
+
+// assertPostUnchanged 直接查库，确认失败请求没有改动数据。
+func assertPostUnchanged(t *testing.T, svc *postTestEnv, postID uint, wantTitle, wantContent string) {
+	t.Helper()
+
+	var stored models.Post
+	if err := svc.db.First(&stored, postID).Error; err != nil {
+		t.Fatalf("回查失败: %v", err)
+	}
+	if stored.Title != wantTitle || stored.Content != wantContent {
+		t.Fatalf("数据被改动: title=%q content=%q, 期望 %q/%q",
+			stored.Title, stored.Content, wantTitle, wantContent)
+	}
+}
+
 func TestDeletePost(t *testing.T) {
 	svc := newTestPostService(t)
 	owner := mustCreateUser(t, svc, "owner")
@@ -438,6 +649,45 @@ func TestDeletePost(t *testing.T) {
 		err := svc.Delete(context.Background(), owner.ID, post.ID)
 		if !errors.Is(err, ErrPostNotFound) {
 			t.Fatalf("第二次删除 err = %v, 期望 ErrPostNotFound", err)
+		}
+	})
+}
+
+// 删除的可见性矩阵：草稿对非作者 404，已发布对非作者 403。
+func TestDeletePostVisibility(t *testing.T) {
+	svc := newTestPostService(t)
+	owner := mustCreateUser(t, svc, "owner")
+	other := mustCreateUser(t, svc, "other")
+
+	t.Run("非作者删除草稿返回 404", func(t *testing.T) {
+		post := mustCreateDraftPost(t, svc, owner.ID, "草稿标题", "草稿内容")
+
+		err := svc.Delete(context.Background(), other.ID, post.ID)
+		if !errors.Is(err, ErrPostNotFound) {
+			t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+		}
+		// 没有被软删除，正常查询仍能看到。
+		assertPostUnchanged(t, svc, post.ID, "草稿标题", "草稿内容")
+	})
+
+	t.Run("非作者删除已发布返回 403", func(t *testing.T) {
+		post := mustCreatePost(t, svc, owner.ID, "发布标题", "发布内容")
+
+		err := svc.Delete(context.Background(), other.ID, post.ID)
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("err = %v, 期望 ErrForbidden", err)
+		}
+		assertPostUnchanged(t, svc, post.ID, "发布标题", "发布内容")
+	})
+
+	t.Run("作者删除自己的草稿", func(t *testing.T) {
+		post := mustCreateDraftPost(t, svc, owner.ID, "待删除草稿", "内容")
+
+		if err := svc.Delete(context.Background(), owner.ID, post.ID); err != nil {
+			t.Fatalf("删除失败: %v", err)
+		}
+		if _, err := svc.GetMine(context.Background(), owner.ID, post.ID); !errors.Is(err, ErrPostNotFound) {
+			t.Fatalf("删除后 GetMine err = %v, 期望 ErrPostNotFound", err)
 		}
 	})
 }
@@ -491,7 +741,7 @@ func TestCreatePostRequeryError(t *testing.T) {
 		t.Fatalf("注册查询回调失败: %v", err)
 	}
 
-	post, err := svc.Create(context.Background(), user.ID, "标题", "内容")
+	post, err := svc.Create(context.Background(), user.ID, "标题", "内容", nil)
 	if err == nil {
 		t.Fatal("回查失败却返回成功")
 	}
@@ -509,6 +759,31 @@ func TestCreatePostRequeryError(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("文章数 = %d, 期望 1（Insert 已执行）", count)
+	}
+}
+
+// 回查 miss（记录不存在）应映射成 ErrPostNotFound，不能被误映射成评论错误。
+func TestCreatePostRequeryNotFound(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "porter")
+
+	// 只拦截「创建后带 ID 的回查」，让 FindByID 返回 ErrNotFound。
+	if err := svc.db.Callback().Query().Before("gorm:query").Register("test:requery_not_found", func(tx *gorm.DB) {
+		dest, ok := tx.Statement.Dest.(*models.Post)
+		if !ok || dest.ID == 0 {
+			return
+		}
+		tx.AddError(gorm.ErrRecordNotFound)
+	}); err != nil {
+		t.Fatalf("注册查询回调失败: %v", err)
+	}
+
+	post, err := svc.Create(context.Background(), user.ID, "标题", "内容", nil)
+	if !errors.Is(err, ErrPostNotFound) {
+		t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+	}
+	if post != nil {
+		t.Fatalf("失败时不应返回文章: %+v", post)
 	}
 }
 
@@ -593,7 +868,7 @@ func TestPostDatabaseError(t *testing.T) {
 		}
 	}
 
-	_, err = svc.Create(context.Background(), user.ID, "标题", "内容")
+	_, err = svc.Create(context.Background(), user.ID, "标题", "内容", nil)
 	assertDBError("Create", err)
 
 	_, err = svc.List(context.Background())

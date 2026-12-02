@@ -4,6 +4,7 @@ package response
 
 import (
 	"blog/pkg/requestid"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
 )
@@ -74,4 +75,9 @@ func Created(c *gin.Context, data any) {
 // Unavailable 返回 503，用于依赖（数据库等）暂时不可用，客户端可重试。
 func Unavailable(c *gin.Context, msg string) {
 	write(c, 503, 50301, msg, nil)
+}
+
+// BusinessBadRequest 参数解析通过，但业务取值非法（400/40001）。
+func BusinessBadRequest(c *gin.Context, msg string) {
+	write(c, http.StatusBadRequest, 40001, msg, nil)
 }

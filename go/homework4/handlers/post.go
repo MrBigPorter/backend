@@ -45,11 +45,15 @@ func (h *PostHandler) Create(c *gin.Context) {
 		return
 	}
 	//创建文章
-	post, err := h.post.Create(c.Request.Context(), userID, req.Title, req.Content)
+	post, err := h.post.Create(c.Request.Context(), userID, req.Title, req.Content, req.Status)
 	//判断错误类型
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidInput) {
-			response.BadRequest(c, "参数不合法")
+			response.BadRequest(c, "参数不合法") // 400/40000
+			return
+		}
+		if errors.Is(err, service.ErrInvalidStatus) {
+			response.BusinessBadRequest(c, "状态不合法") // 400/40001
 			return
 		}
 		logger.FromContext(c.Request.Context()).Error("create post failed", "err", err)
