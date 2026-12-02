@@ -21,21 +21,84 @@ HTTP 请求 MUST 在 3 秒内完成，超时 MUST 返回 504 与 `code=50400`。
 - **WHEN** 数据库查询因超时被取消
 - **THEN** 查询尽快返回，不继续占用连接，错误不泄露 SQL 细节
 
+#### Scenario: 客户端断开取消下游查询
+
+- **WHEN** 客户端在请求完成前断开连接
+- **THEN** 请求 context 被取消，数据库查询尽快返回；不重复写响应、不泄漏 goroutine、不记为 500
+
 #### Scenario: 超时记录访问日志
 
 - **WHEN** 请求以 504 结束
 - **THEN** 访问日志包含 `request_id`、method、path、`status=504` 与 latency
+
+#### Scenario: 超时阈值与写超时或关闭等待冲突时启动失败
+
+- **WHEN** `REQUEST_TIMEOUT` 小于等于 0，或不小于 `WriteTimeout`（15s）与优雅关闭等待时间（10s）
+- **THEN** 启动失败并给出明确配置错误，不进入服务状态
 
 #### Scenario: 正常请求不受影响
 
 - **WHEN** 请求在 3 秒内完成
 - **THEN** 返回原有业务状态码，不出现 504
 
+### Requirement: 依赖故障与错误映射
+
+数据库连接池关闭、连接耗尽或查询失败时，业务接口 MUST 返回既有统一错误 500 与 `code=50000`；鉴权查询失败 MUST 返回 503 与 `code=50301`。系统 MUST NOT 把数据库故障误判为 400/403/404，也 MUST NOT 把鉴权故障当作未登录返回 401。响应 MUST NOT 包含 SQL、连接串或堆栈。浏览量批量落库失败时 MUST 整批回加计数并在下一周期重试，不得丢失或重复。
+
+#### Scenario: 业务查询时数据库不可用
+
+- **WHEN** 发布、更新、公开读取、作者读取或评论查询时连接池已关闭
+- **THEN** 返回 500、`code=50000`，不返回 404 或 401，响应不含 SQL 细节
+
+#### Scenario: 鉴权查询时数据库不可用
+
+- **WHEN** 鉴权中间件查询 `token_version` 时数据库故障
+- **THEN** 返回 503、`code=50301`，不得当作未登录返回 401
+
+#### Scenario: 浏览量 flush 失败回加并重试
+
+- **WHEN** 浏览量批量落库失败
+- **THEN** 整批计数回加，下一周期重试成功，最终值等于请求增量，不丢失不重复
+
 ## MODIFIED Requirements
+
+### Requirement: 版本化数据库迁移
+
+数据库结构 MUST 由 `migrations/` 下的版本化 SQL 管理，通过 `schema_migrations` 记录当前版本；应用启动 MUST NOT 执行 `AutoMigrate`。空库执行 `up` MUST 建立与现有环境一致的 `users`、`posts`、`comments` 表及索引/外键；`down` MUST 能按版本回退。000004 MUST 按「加可空无默认列 → 回填 `status='published'` → 设置默认 `draft` 与 NOT NULL → 建 CHECK/索引」的顺序执行，down 1 属有损回退。
+
+#### Scenario: 空库执行迁移
+
+- **WHEN** 对空数据库执行 `up`
+- **THEN** `users`、`posts`、`comments` 三张表、全部索引与 `comments` 外键/约束存在，`schema_migrations` 记录最新版本
+
+#### Scenario: 已有库接管
+
+- **WHEN** 对已由迭代 0 AutoMigrate 建好 `users`/`posts` 的数据库执行 `up`
+- **THEN** 迁移成功记录版本，既有数据不丢失，不重复建表报错
+
+#### Scenario: 回退与再升级
+
+- **WHEN** 在测试库执行 `down 1` 后再执行 `up`
+- **THEN** 最近一次迁移的结构变更被回退，再 `up` 后结构与第一次 `up` 一致；`schema_migrations` 版本号同步变化
+
+#### Scenario: 启动时库结构缺失
+
+- **WHEN** 应用启动而数据库尚未迁移
+- **THEN** 启动快速失败并给出明确提示，不进入正常服务状态，也不在启动过程中自动建表
+
+#### Scenario: 000004 回填存量文章
+
+- **WHEN** 版本 3 的数据库中已有一篇旧文章，执行 `up` 到 000004
+- **THEN** 旧文章 `status='published'`、`view_count=0`、`deleted_at` 为空；新插入且不指定 `status` 的行 `status='draft'`
+
+#### Scenario: 000004 down 有损并删除关联评论
+
+- **WHEN** 存在软删除文章及其评论，执行 `down 1`（从版本 4 回到版本 3）
+- **THEN** 软删除文章被物理删除，其评论因 `comments.post_id` 外键的 `ON DELETE CASCADE` 一并删除；未删除文章与评论保留
 
 ### Requirement: 结构化日志
 
-运行日志 MUST 使用 `log/slog` 输出到 stdout，包含级别、时间、消息与结构化字段；开发环境 MUST 使用文本格式与 info 级别，生产环境 MUST 使用 JSON 格式与 warn 级别，且 MUST 可通过 `LOG_LEVEL`、`LOG_FORMAT` 覆盖。每个请求 MUST 产生一条访问日志，包含 `request_id`、method、path、status、latency；2xx/3xx 记为 info，4xx 记为 warn，5xx 记为 error。访问日志 SHALL 通过有界队列异步写入，队列满时 MAY 丢弃并 MUST 累计丢弃计数；错误日志、panic 日志与启动/关闭日志 MUST 同步写入。日志 MUST NOT 包含密码、token、Authorization 头或请求体。GORM SQL 日志 MUST 使用同一 logger，保留参数化占位符与 200ms 慢查询阈值，并 MUST 在请求上下文中携带同一 `request_id`。
+运行日志 MUST 使用 `log/slog` 输出到 stdout，包含级别、时间、消息与结构化字段；开发环境 MUST 使用文本格式与 info 级别，生产环境 MUST 使用 JSON 格式与 warn 级别，且 MUST 可通过 `LOG_LEVEL`、`LOG_FORMAT` 覆盖。每个请求 MUST 产生一条访问日志，包含 `request_id`、method、path、status、latency；2xx/3xx 记为 info，4xx 记为 warn，5xx 记为 error。访问日志 SHALL 通过有界队列异步写入，队列满时 MAY 丢弃并 MUST 累计丢弃计数，且 MUST 按固定周期输出累计值（如 `access_log_dropped_total`）；错误日志、panic 日志与启动/关闭日志 MUST 同步写入。日志 MUST NOT 包含密码、token、Authorization 头或请求体。GORM SQL 日志 MUST 使用同一 logger，保留参数化占位符与 200ms 慢查询阈值，并 MUST 在请求上下文中携带同一 `request_id`。
 
 #### Scenario: 访问日志字段与级别
 
@@ -66,6 +129,11 @@ HTTP 请求 MUST 在 3 秒内完成，超时 MUST 返回 504 与 `code=50400`。
 
 - **WHEN** 访问日志队列达到容量上限
 - **THEN** 新日志被丢弃，丢弃计数增加，请求仍正常完成，不阻塞、不返回 500
+
+#### Scenario: 周期性输出丢弃计数
+
+- **WHEN** 队列满导致丢弃，并到达指标输出周期
+- **THEN** 日志包含累计 `access_log_dropped_total`，数值单调递增，不因每次丢弃逐条刷屏
 
 #### Scenario: 关闭时排空队列
 

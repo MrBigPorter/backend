@@ -76,6 +76,20 @@
 
 ## 9. 集成验收与对抗性反查
 
+### 测试矩阵
+
+> 每行对应 `specs/posts/spec.md`、`specs/comments/spec.md` 的 Scenario 或具体测试；第三列写测试名、命令或 tasks 编号。
+
+| 维度 | 状态 | 验证方式 / 不适用原因 |
+|---|---|---|
+| 正例 | 覆盖 | 分页、搜索、热门、缓存命中；tasks 9.1、9.2、9.5 |
+| 反例 | 覆盖 | 非法 page/size、空 q、超长搜索、缓存坏 JSON；tasks 9.4、9.5 |
+| 并发 | 覆盖 | 并发分页+写入、并发详情+缓存；tasks 9.1、9.2 |
+| 异常故障 | 覆盖 | Redis 停止、缓存损坏、限流开关；tasks 9.5、9.6 |
+| 生命周期 | 覆盖 | SIGTERM 关闭 ticker/Redis、`CONCURRENTLY` 中断恢复；tasks 8.2、9.7、9.8 |
+| 数据量 | 覆盖 | 10 万文章 + 20 万评论 `EXPLAIN`；tasks 9.3 |
+| 安全 | 覆盖 | 搜索注入、越权、日志敏感值；tasks 9.4、9.9 |
+
 - [ ] 9.1 并发分页与写入：10 个 goroutine 同时翻不同页，另 100 次并发创建/发布/删除。验证：无 500、无 DATA RACE，每页 `len(items) <= size`，`total` 不出现负数。
 - [ ] 9.2 并发详情与缓存：50 个 goroutine 同时读同一文章详情，期间更新一次。验证：无 500、`-race` 通过；更新后的请求不会持续返回旧标题；`view_count` 单调不减。
 - [ ] 9.3 10 万数据容量：10 万篇文章 + 20 万条评论，分别对列表、搜索、热门、评论分页跑 `EXPLAIN (ANALYZE, BUFFERS)`。验证：列表命中 `idx_posts_status_created_at`，热门命中 `idx_posts_hot`，评论命中 `idx_comments_post_status_created_id`，搜索走 GIN 或记录退化原因；无 N+1，记录响应字节与耗时。
