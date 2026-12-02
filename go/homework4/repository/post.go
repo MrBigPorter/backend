@@ -165,7 +165,7 @@ func (r *postRepository) FindForAuth(ctx context.Context, id uint) (*models.Post
 	post := models.Post{ID: id}
 
 	err := r.db.WithContext(ctx).
-		Select("id", "user_id").
+		Select("id", "user_id", "status").
 		First(&post, "id = ?", id).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, ErrNotFound

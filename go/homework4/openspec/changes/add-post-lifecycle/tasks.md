@@ -17,7 +17,7 @@
 - [x] 2.4 `Delete` 改为软删除；`UpdateFields` 的 WHERE 保持 `id AND user_id AND deleted_at IS NULL`。验证：删除后行仍存在且 `deleted_at` 非空；再次更新/删除返回 0 行。
 - [x] 2.5 新增 `BatchIncrementViewCount`，单条 `UPDATE ... FROM (VALUES ...)`，跳过已删除文章。验证：批量 3 个 id 计数分别正确增加；已删 id 不增加。
 - [x] 2.6 公开读路径收口检查：`handlers` 与 `service` 不得直接拼 `status='published'` 查询，统一走 repository 的公开方法。验证：`grep -rn "status" handlers service repository` 结果符合分层约定。
-- [ ] 2.7 发布预查询与 403/404 区分：新增只按 `id + deleted_at IS NULL` 读取 `user_id` 与 `status` 的预查询；条件 UPDATE 仍带 `id + user_id + status='draft'`。验证：表驱动覆盖「不存在/已删 404、草稿非作者 404、已发布非作者 403、作者已发布 200」四条路径；并发发布后 `RowsAffected=0` 重读按 200；不得把他人已发布误判为 404，也不得把他人草稿暴露为 403。
+- [x] 2.7 发布预查询与 403/404 区分：新增只按 `id + deleted_at IS NULL` 读取 `user_id` 与 `status` 的预查询；条件 UPDATE 仍带 `id + user_id + status='draft'`。验证：表驱动覆盖「不存在/已删 404、草稿非作者 404、已发布非作者 403、作者已发布 200」四条路径；并发发布后 `RowsAffected=0` 重读按 200；不得把他人已发布误判为 404，也不得把他人草稿暴露为 403。
 
 ## 3. Service 状态机与业务规则
 

@@ -89,6 +89,17 @@ func mustCreatePost(t *testing.T, env *postTestEnv, userID uint, title, content 
 	return post
 }
 
+// mustCreateDraftPost 走 Create 创建草稿（库默认值），失败直接终止测试。
+func mustCreateDraftPost(t *testing.T, env *postTestEnv, userID uint, title, content string) *models.Post {
+	t.Helper()
+
+	post, err := env.Create(context.Background(), userID, title, content)
+	if err != nil {
+		t.Fatalf("创建草稿失败: %v", err)
+	}
+	return post
+}
+
 func TestCreatePost(t *testing.T) {
 	svc := newTestPostService(t)
 	user := mustCreateUser(t, svc, "porter")
@@ -596,4 +607,139 @@ func TestPostDatabaseError(t *testing.T) {
 
 	err = svc.Delete(context.Background(), user.ID, post.ID)
 	assertDBError("Delete", err)
+
+	err = svc.Publish(context.Background(), user.ID, post.ID)
+	assertDBError("Publish", err)
+}
+
+func TestPublishPost(t *testing.T) {
+	svc := newTestPostService(t)
+	alice := mustCreateUser(t, svc, "alice")
+	bob := mustCreateUser(t, svc, "bob")
+
+	statusOf := func(t *testing.T, id uint) string {
+		t.Helper()
+		var p models.Post
+		if err := svc.db.Unscoped().First(&p, id).Error; err != nil {
+			t.Fatalf("读取文章 %d 失败: %v", id, err)
+		}
+		return p.Status
+	}
+
+	t.Run("作者发布草稿", func(t *testing.T) {
+		post := mustCreateDraftPost(t, svc, alice.ID, "草稿", "内容")
+
+		if err := svc.Publish(context.Background(), alice.ID, post.ID); err != nil {
+			t.Fatalf("发布失败: %v", err)
+		}
+		if got := statusOf(t, post.ID); got != models.PostStatusPublished {
+			t.Fatalf("status = %q, 期望 published", got)
+		}
+		// 发布后公开详情可见。
+		if _, err := svc.Get(context.Background(), post.ID); err != nil {
+			t.Fatalf("发布后公开查询失败: %v", err)
+		}
+	})
+
+	t.Run("重复发布幂等", func(t *testing.T) {
+		post := mustCreateDraftPost(t, svc, alice.ID, "幂等", "内容")
+		if err := svc.Publish(context.Background(), alice.ID, post.ID); err != nil {
+			t.Fatalf("第一次发布失败: %v", err)
+		}
+		if err := svc.Publish(context.Background(), alice.ID, post.ID); err != nil {
+			t.Fatalf("第二次发布应幂等返回 nil, 得到 %v", err)
+		}
+		if got := statusOf(t, post.ID); got != models.PostStatusPublished {
+			t.Fatalf("status = %q, 期望 published", got)
+		}
+	})
+
+	t.Run("非作者发布草稿返回 404", func(t *testing.T) {
+		post := mustCreateDraftPost(t, svc, alice.ID, "他人草稿", "内容")
+
+		err := svc.Publish(context.Background(), bob.ID, post.ID)
+		if !errors.Is(err, ErrPostNotFound) {
+			t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+		}
+		if got := statusOf(t, post.ID); got != models.PostStatusDraft {
+			t.Fatalf("非作者发布不应改变状态: %q", got)
+		}
+	})
+
+	t.Run("非作者发布已发布文章返回 403", func(t *testing.T) {
+		post := mustCreatePost(t, svc, alice.ID, "他人已发布", "内容")
+
+		err := svc.Publish(context.Background(), bob.ID, post.ID)
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("err = %v, 期望 ErrForbidden", err)
+		}
+		if got := statusOf(t, post.ID); got != models.PostStatusPublished {
+			t.Fatalf("status 应保持 published: %q", got)
+		}
+	})
+
+	t.Run("发布不存在的文章", func(t *testing.T) {
+		err := svc.Publish(context.Background(), alice.ID, 999999)
+		if !errors.Is(err, ErrPostNotFound) {
+			t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+		}
+	})
+
+	t.Run("发布已软删除的文章", func(t *testing.T) {
+		post := mustCreateDraftPost(t, svc, alice.ID, "已删除", "内容")
+		if err := svc.db.Delete(&models.Post{ID: post.ID}).Error; err != nil {
+			t.Fatalf("软删除失败: %v", err)
+		}
+
+		err := svc.Publish(context.Background(), alice.ID, post.ID)
+		if !errors.Is(err, ErrPostNotFound) {
+			t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
+		}
+	})
+
+	t.Run("context 已取消", func(t *testing.T) {
+		post := mustCreateDraftPost(t, svc, alice.ID, "取消", "内容")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if err := svc.Publish(ctx, alice.ID, post.ID); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, 期望 context.Canceled", err)
+		}
+	})
+}
+
+func TestPublishPostConcurrent(t *testing.T) {
+	svc := newTestPostService(t)
+	user := mustCreateUser(t, svc, "alice")
+	post := mustCreateDraftPost(t, svc, user.ID, "并发发布", "内容")
+
+	const n = 20
+	start := make(chan struct{})
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- svc.Publish(context.Background(), user.ID, post.ID)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("并发发布返回错误: %v", err)
+		}
+	}
+
+	var got models.Post
+	if err := svc.db.Unscoped().First(&got, post.ID).Error; err != nil {
+		t.Fatalf("读取文章失败: %v", err)
+	}
+	if got.Status != models.PostStatusPublished {
+		t.Fatalf("最终 status = %q, 期望 published", got.Status)
+	}
 }

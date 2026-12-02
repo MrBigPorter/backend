@@ -160,3 +160,53 @@ func (s *PostService) Delete(ctx context.Context, userID, postID uint) error {
 	}
 	return nil
 }
+
+// 查 → 幂等判断 → 更新 → 0 行重读
+func (s *PostService) Publish(ctx context.Context, userID, postID uint) error {
+	post, err := s.loadPublishTarget(ctx, postID, userID)
+	if err != nil {
+		return err
+	}
+	if post.Status == models.PostStatusPublished {
+		return nil // 幂等
+	}
+	rows, err := s.posts.Publish(ctx, postID, userID)
+	if err != nil {
+		return err
+	}
+	//发布成功,不往下走
+	if rows == 1 {
+		return nil
+	}
+
+	//rows == 0 → 没改成，重查后判断是「别人先发布了」还是「文章被删了」
+	// 并发下别人先发布或文章被删：重读一次再判断
+	post, err = s.loadPublishTarget(ctx, postID, userID)
+	if err != nil {
+		return err
+	}
+	if post.Status == models.PostStatusPublished {
+		return nil
+	}
+	return ErrPostNotFound
+
+}
+
+// loadPublishTarget 查文章并校验发布权限。
+// 404：不存在/已删除；403：非作者的已发布文章；草稿非作者按 404 处理。
+func (s *PostService) loadPublishTarget(ctx context.Context, postID, userID uint) (*models.Post, error) {
+	post, err := s.posts.FindForAuth(ctx, postID)
+	if errors.Is(err, repository.ErrNotFound) {
+		return nil, ErrPostNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if post.UserID != userID {
+		if post.Status == models.PostStatusPublished {
+			return nil, ErrForbidden
+		}
+		return nil, ErrPostNotFound
+	}
+	return post, nil
+}

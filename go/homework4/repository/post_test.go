@@ -395,27 +395,52 @@ func TestPostRepositoryFindForAuth(t *testing.T) {
 	_, conn := newTestEnv(t)
 	repo := repository.NewPostRepository(conn)
 	user := createUser(t, conn, "alice")
-	post := createPost(t, conn, user.ID, "标题")
 
-	got, err := repo.FindForAuth(context.Background(), post.ID)
-	if err != nil {
-		t.Fatalf("查询失败: %v", err)
-	}
-	if got.ID != post.ID || got.UserID != user.ID {
-		t.Fatalf("id/user_id 不对: %+v", got)
-	}
-	// 只选 id、user_id：正文和作者都不应该被读出来。
-	if got.Title != "" || got.Content != "" {
-		t.Fatalf("权限查询不应读取正文: %+v", got)
-	}
-	if got.User.ID != 0 || got.User.Username != "" {
-		t.Fatalf("权限查询不应加载作者: %+v", got.User)
+	draft := createPostWithStatus(t, conn, user.ID, "草稿", models.PostStatusDraft)
+	published := createPostWithStatus(t, conn, user.ID, "已发布", models.PostStatusPublished)
+
+	for _, tc := range []struct {
+		name   string
+		id     uint
+		status string
+	}{
+		{"草稿", draft.ID, models.PostStatusDraft},
+		{"已发布", published.ID, models.PostStatusPublished},
+	} {
+		t.Run(tc.name+"返回 id、user_id、status", func(t *testing.T) {
+			got, err := repo.FindForAuth(context.Background(), tc.id)
+			if err != nil {
+				t.Fatalf("查询失败: %v", err)
+			}
+			if got.ID != tc.id || got.UserID != user.ID || got.Status != tc.status {
+				t.Fatalf("字段不对: %+v", got)
+			}
+			// 只选三列：正文和作者都不应该被读出来。
+			if got.Title != "" || got.Content != "" {
+				t.Fatalf("权限查询不应读取正文: %+v", got)
+			}
+			if got.User.ID != 0 || got.User.Username != "" {
+				t.Fatalf("权限查询不应加载作者: %+v", got.User)
+			}
+		})
 	}
 
-	_, err = repo.FindForAuth(context.Background(), 999999)
-	if !errors.Is(err, repository.ErrNotFound) {
-		t.Fatalf("err = %v, 期望 ErrNotFound", err)
-	}
+	t.Run("不存在", func(t *testing.T) {
+		_, err := repo.FindForAuth(context.Background(), 999999)
+		if !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("err = %v, 期望 ErrNotFound", err)
+		}
+	})
+
+	t.Run("已软删除", func(t *testing.T) {
+		deleted := createPostWithStatus(t, conn, user.ID, "已删除", models.PostStatusDraft)
+		softDeletePost(t, conn, deleted)
+
+		_, err := repo.FindForAuth(context.Background(), deleted.ID)
+		if !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("err = %v, 期望 ErrNotFound", err)
+		}
+	})
 }
 
 func TestPostRepositoryUpdateFields(t *testing.T) {
