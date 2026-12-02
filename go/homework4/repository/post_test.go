@@ -184,6 +184,13 @@ func TestPostRepositoryListPublished(t *testing.T) {
 		if p.DeletedAt.Valid {
 			t.Fatalf("返回了已删除文章: id=%d", p.ID)
 		}
+		// 列表是摘要：只查展示需要的列，不把正文读出来。
+		if p.Content != "" {
+			t.Fatalf("列表不应查询 content: id=%d content=%q", p.ID, p.Content)
+		}
+		if p.Title == "" {
+			t.Fatalf("列表应包含 title: id=%d", p.ID)
+		}
 	}
 	// 作者按公开字段预加载。
 	if posts[0].User.Username != "bob" || posts[1].User.Username != "alice" {
@@ -297,6 +304,10 @@ func TestPostRepositoryListByAuthor(t *testing.T) {
 			}
 			if p.User.Username != "alice" {
 				t.Fatalf("作者没有加载: %+v", p.User)
+			}
+			// 作者列表同样是摘要，不查正文。
+			if p.Content != "" {
+				t.Fatalf("作者列表不应查询 content: id=%d content=%q", p.ID, p.Content)
 			}
 		}
 	})
@@ -748,6 +759,121 @@ func TestPostRepositoryDelete(t *testing.T) {
 	})
 }
 
+func TestPostRepositoryBatchIncrementViewCount(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewPostRepository(conn)
+	user := createUser(t, conn, "alice")
+	ctx := context.Background()
+
+	// 读库里的实际计数，绕过 repository 的可见性过滤。
+	viewCount := func(id uint) int64 {
+		t.Helper()
+		var row models.Post
+		if err := conn.Unscoped().First(&row, id).Error; err != nil {
+			t.Fatalf("读取文章 %d 失败: %v", id, err)
+		}
+		return row.ViewCount
+	}
+
+	postA := createPostWithStatus(t, conn, user.ID, "A", models.PostStatusPublished)
+	postB := createPostWithStatus(t, conn, user.ID, "B", models.PostStatusPublished)
+	postC := createPostWithStatus(t, conn, user.ID, "C", models.PostStatusPublished)
+
+	t.Run("三个 ID 各自增加自己的增量", func(t *testing.T) {
+		err := repo.BatchIncrementViewCount(ctx, map[uint]int64{
+			postA.ID: 5,
+			postB.ID: 10,
+			postC.ID: 1,
+		})
+		if err != nil {
+			t.Fatalf("批量增加失败: %v", err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			id   uint
+			want int64
+		}{
+			{"A", postA.ID, 5},
+			{"B", postB.ID, 10},
+			{"C", postC.ID, 1},
+		} {
+			if got := viewCount(tc.id); got != tc.want {
+				t.Fatalf("%s view_count = %d, 期望 %d", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("第二批是累加不是覆盖", func(t *testing.T) {
+		err := repo.BatchIncrementViewCount(ctx, map[uint]int64{
+			postA.ID: 2,
+			postB.ID: 0,
+			postC.ID: 3,
+		})
+		if err != nil {
+			t.Fatalf("批量增加失败: %v", err)
+		}
+
+		if got := viewCount(postA.ID); got != 7 {
+			t.Fatalf("A view_count = %d, 期望 7", got)
+		}
+		if got := viewCount(postB.ID); got != 10 {
+			t.Fatalf("B view_count = %d, 期望 10（delta=0 不变）", got)
+		}
+		if got := viewCount(postC.ID); got != 4 {
+			t.Fatalf("C view_count = %d, 期望 4", got)
+		}
+	})
+
+	t.Run("已软删的文章不增加", func(t *testing.T) {
+		live := createPostWithStatus(t, conn, user.ID, "live", models.PostStatusPublished)
+		deleted := createPostWithStatus(t, conn, user.ID, "deleted", models.PostStatusPublished)
+		softDeletePost(t, conn, deleted)
+
+		if err := repo.BatchIncrementViewCount(ctx, map[uint]int64{
+			live.ID:    4,
+			deleted.ID: 9,
+		}); err != nil {
+			t.Fatalf("批量增加失败: %v", err)
+		}
+
+		if got := viewCount(live.ID); got != 4 {
+			t.Fatalf("未删除文章 view_count = %d, 期望 4", got)
+		}
+		if got := viewCount(deleted.ID); got != 0 {
+			t.Fatalf("已删除文章 view_count = %d, 期望 0", got)
+		}
+	})
+
+	t.Run("不存在的 ID 被忽略且不报错", func(t *testing.T) {
+		before := viewCount(postA.ID)
+
+		if err := repo.BatchIncrementViewCount(ctx, map[uint]int64{
+			postA.ID: 1,
+			999999:   100,
+		}); err != nil {
+			t.Fatalf("批量增加失败: %v", err)
+		}
+
+		if got := viewCount(postA.ID); got != before+1 {
+			t.Fatalf("A view_count = %d, 期望 %d", got, before+1)
+		}
+	})
+
+	t.Run("空 map 提前返回不发 SQL", func(t *testing.T) {
+		// 用已取消的 context：只要真的发了 SQL 就会失败；返回 nil 说明在发 SQL 前就退出了。
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+
+		if err := repo.BatchIncrementViewCount(canceled, nil); err != nil {
+			t.Fatalf("nil map err = %v, 期望 nil", err)
+		}
+		if err := repo.BatchIncrementViewCount(canceled, map[uint]int64{}); err != nil {
+			t.Fatalf("空 map err = %v, 期望 nil", err)
+		}
+	})
+}
+
 func TestPostRepositoryContextCanceled(t *testing.T) {
 	_, conn := newTestEnv(t)
 	repo := repository.NewPostRepository(conn)
@@ -786,6 +912,9 @@ func TestPostRepositoryContextCanceled(t *testing.T) {
 	}
 	if rows, err := repo.Publish(ctx, post.ID, user.ID); !errors.Is(err, context.Canceled) || rows != 0 {
 		t.Fatalf("Publish rows = %d, err = %v, 期望 context.Canceled 且 0 行", rows, err)
+	}
+	if err := repo.BatchIncrementViewCount(ctx, map[uint]int64{post.ID: 1}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("BatchIncrementViewCount err = %v, 期望 context.Canceled", err)
 	}
 }
 
@@ -851,5 +980,11 @@ func TestPostRepositoryDatabaseUnavailable(t *testing.T) {
 	}
 	if rows != 0 {
 		t.Fatalf("Publish 失败时 RowsAffected = %d, 期望 0", rows)
+	}
+
+	if err := repo.BatchIncrementViewCount(context.Background(), map[uint]int64{1: 1}); err == nil {
+		t.Fatal("连接池已关闭，BatchIncrementViewCount 应该失败")
+	} else if errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("BatchIncrementViewCount 把连接故障误判成 ErrNotFound: %v", err)
 	}
 }

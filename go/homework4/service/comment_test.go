@@ -81,6 +81,7 @@ func mustCreateCommentPost(t *testing.T, conn *gorm.DB, userID uint, title strin
 		Title:   title,
 		Content: "test content",
 		UserID:  userID,
+		Status:  models.PostStatusPublished,
 	}
 	if err := conn.Create(&post).Error; err != nil {
 		t.Fatalf("创建测试文章失败: %v", err)

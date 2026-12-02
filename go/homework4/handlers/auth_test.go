@@ -111,6 +111,7 @@ func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 		conn,
 		"test-secret",
 	)
+	handlerTestDB = conn
 	return engine, conn
 }
 

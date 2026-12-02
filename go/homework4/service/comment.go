@@ -34,7 +34,7 @@ func (s *CommentService) Create(ctx context.Context, userID uint, postID uint, c
 		return nil, ErrInvalidInput
 	}
 	//查文章是否存在：权限/正文都不需要，只有存在性影响 404
-	if _, err := s.posts.FindForAuth(ctx, postID); err != nil {
+	if _, err := s.posts.FindPublishedByID(ctx, postID); err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
 			return nil, ErrPostNotFound
 		}
@@ -75,8 +75,8 @@ func mapCommentCreateError(err error) error {
 
 // 返回文章下已通过的评论
 func (s *CommentService) ListByPost(ctx context.Context, postID uint) ([]models.Comment, error) {
-	// 查找文章 -> 不存在 -> 404，内部报错
-	if _, err := s.posts.FindForAuth(ctx, postID); err != nil {
+	// 查找文章 -> 不存在/未发布/已删除 -> 404，内部报错
+	if _, err := s.posts.FindPublishedByID(ctx, postID); err != nil {
 		//文章不存在
 		if errors.Is(err, repository.ErrNotFound) {
 			return nil, ErrPostNotFound

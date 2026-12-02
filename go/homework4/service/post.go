@@ -54,13 +54,13 @@ func (s *PostService) Create(ctx context.Context, userID uint, title, content st
 // List 返回全部文章，最新在前；无数据时返回空切片而不是 nil。
 func (s *PostService) List(ctx context.Context) ([]models.Post, error) {
 	// 排序（created_at DESC, id DESC）与空切片都在 repository 里保证
-	return s.posts.List(ctx)
+	return s.posts.ListPublished(ctx)
 }
 
 // Get 公开查询单篇文章；文章不存在返回 ErrPostNotFound。
 func (s *PostService) Get(ctx context.Context, postID uint) (*models.Post, error) {
 	// 带作者一起查；记录不存在映射成业务错误，handler 转 404
-	post, err := s.posts.FindByID(ctx, postID)
+	post, err := s.posts.FindPublishedByID(ctx, postID)
 	if errors.Is(err, repository.ErrNotFound) {
 		return nil, ErrPostNotFound
 	}

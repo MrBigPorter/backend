@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"blog/models"
 
@@ -46,6 +47,9 @@ type PostRepository interface {
 
 	// Publish 发布作者本人的草稿，返回影响行数。
 	Publish(ctx context.Context, id, userID uint) (int64, error)
+
+	//浏览量批量落库:批量入库 = 不是每来一次浏览就写一次数据库，而是攒一批，用一条 SQL 一起写进去
+	BatchIncrementViewCount(ctx context.Context, deltas map[uint]int64) error
 }
 
 type postRepository struct {
@@ -84,6 +88,7 @@ func (r *postRepository) List(ctx context.Context) ([]models.Post, error) {
 	// 初始化为非 nil 空切片，保证无数据时 JSON 是 [] 而不是 null。
 	// 排序：创建时间倒序，时间相同再按 ID 倒序。
 	err := r.db.WithContext(ctx).
+		Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at").
 		Preload("User", selectUserPublic).
 		Order("created_at DESC, id DESC").
 		Find(&posts).Error
@@ -99,6 +104,7 @@ func (r *postRepository) ListPublished(ctx context.Context) ([]models.Post, erro
 	posts := []models.Post{}
 	// 查作者(公开信息)以及发布且未删除的文章，按创建时间倒序
 	err := r.db.WithContext(ctx).
+		Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at").
 		Preload("User", selectUserPublic).Where("status = ?", models.PostStatusPublished).
 		Order("created_at DESC, id DESC").Find(&posts).Error
 	if err != nil {
@@ -130,6 +136,7 @@ func (r *postRepository) ListByAuthor(ctx context.Context, userID uint) ([]model
 	posts := []models.Post{}
 	//查用户的文章，包含draft、published,排序时间，ID
 	err := r.db.WithContext(ctx).
+		Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at").
 		Preload("User", selectUserPublic).Where("user_id = ?", userID).Order("created_at DESC, id DESC").Find(&posts).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, ErrNotFound
@@ -195,4 +202,48 @@ func (r *postRepository) Publish(ctx context.Context, id, userID uint) (int64, e
 		Where("id = ? AND user_id = ? AND status = ? AND deleted_at IS NULL", id, userID, models.PostStatusDraft).
 		Updates(map[string]any{"status": models.PostStatusPublished})
 	return res.RowsAffected, res.Error
+}
+
+// BatchIncrementViewCount 把内存里攒的一批浏览量增量，用一条 SQL 写进数据库。
+//
+// deltas 的 key 是文章 ID，value 是这一批要加的浏览数，例如：
+//
+//	deltas := map[uint]int64{1: 5, 2: 10}
+//
+// 生成的 SQL（以两个 ID 为例）：
+//
+//	UPDATE posts SET view_count = view_count + v.delta
+//	FROM (VALUES ($1::bigint, $2::bigint), ($3::bigint, $4::bigint)) AS v(id, delta)
+//	WHERE posts.id = v.id AND posts.deleted_at IS NULL
+//
+// 等价于分别执行：
+//
+//	UPDATE posts SET view_count = view_count + 5  WHERE id = 1 AND deleted_at IS NULL;
+//	UPDATE posts SET view_count = view_count + 10 WHERE id = 2 AND deleted_at IS NULL;
+//
+// 但只发一条 SQL，减少网络往返和加锁次数。
+// 已软删的文章被 WHERE 跳过（增量丢弃、不回加），不存在的 ID 无影响。
+// deltas 为空时直接返回，不发 SQL。
+func (r *postRepository) BatchIncrementViewCount(ctx context.Context, deltas map[uint]int64) error {
+	if len(deltas) == 0 {
+		return nil
+	}
+
+	//SQL 片段：[]string{"(?, ?)", "(?, ?)", "(?, ?)"}
+	values := make([]string, 0, len(deltas))
+	//文章 ID：这一批要增加的浏览量，即增量，不是总阅读量
+	args := make([]any, 0, len(deltas)*2)
+	// (?::bigint, ?::bigint) 里的 ::bigint 是 Postgres 的显式类型转换
+	//第一个 ? 是文章 ID（uint 转成 int64），对应 id
+	//第二个 ? 是增量 delta，对应 delta
+	for id, delta := range deltas {
+		values = append(values, "(?::bigint, ?::bigint)")
+		args = append(args, int64(id), delta)
+	}
+	//拼 SQL 并执行
+	sql := "UPDATE posts SET view_count = view_count + v.delta " +
+		"FROM (VALUES " + strings.Join(values, ", ") + ") AS v(id, delta) " +
+		"WHERE posts.id = v.id AND posts.deleted_at IS NULL"
+	return r.db.WithContext(ctx).Exec(sql, args...).Error
+
 }

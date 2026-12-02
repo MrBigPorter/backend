@@ -72,7 +72,8 @@ func strPtr(s string) *string {
 	return &s
 }
 
-// mustCreatePost 走 Create 创建文章，失败直接终止测试。
+// mustCreatePost 走 Create 创建文章并置为已发布，失败直接终止测试。
+// 迭代 2 的公开读路径只返回 published；草稿夹具在 3.3 单独加。
 func mustCreatePost(t *testing.T, env *postTestEnv, userID uint, title, content string) *models.Post {
 	t.Helper()
 
@@ -80,6 +81,11 @@ func mustCreatePost(t *testing.T, env *postTestEnv, userID uint, title, content 
 	if err != nil {
 		t.Fatalf("创建测试文章失败: %v", err)
 	}
+	if err := env.db.Model(&models.Post{}).Where("id = ?", post.ID).
+		Update("status", models.PostStatusPublished).Error; err != nil {
+		t.Fatalf("发布测试文章失败: %v", err)
+	}
+	post.Status = models.PostStatusPublished
 	return post
 }
 
