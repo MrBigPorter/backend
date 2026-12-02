@@ -263,6 +263,14 @@ GET /api/v1/posts?page=2&size=10&q=gorm&tag=go
 
 `page` 默认 1，`size` 默认 10、上限 100，越界自动归一化；空结果返回 `[]`。
 
+作者列表复用同一套参数与六字段信封：
+
+```http
+GET /api/v1/users/me/posts?page=2&size=10
+```
+
+需要登录，只返回当前用户的 `draft` 与 `published` 文章，每项是不含 `content` 的八字段摘要。
+
 ## 四、迭代 0 冒烟脚本
 
 ```bash

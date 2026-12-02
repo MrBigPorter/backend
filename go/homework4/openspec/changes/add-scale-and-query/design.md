@@ -42,12 +42,13 @@
 
 ### 2. 六字段信封 + 列表去正文，接受 BREAKING
 
-列表、搜索、热门、评论统一返回 `{items,page,size,total,total_pages,has_next}`；评论和热门略有差异（热门是 `items+limit`）。列表项用独立 DTO，只映射八个字段，不序列化 `content`。
+公开列表、作者列表、搜索、评论统一返回 `{items,page,size,total,total_pages,has_next}`；热门使用 `{items,limit}`。列表项用独立 DTO，只映射八个字段，不序列化 `content`。
 
 - 裸数组无法携带总数；HTTP 头传总数会让客户端和日志都难用。
 - 列表去正文把 1000 条响应从约 2.2 MB 降到约 100 KB 量级，是本次最直接的容量收益。
 - 备选「保留 `content` 只加分页」会让首页仍然传输全部正文，不符合迭代目标。
-- 详情、创建、更新、发布、作者入口仍是九字段；用两个 DTO 明确区分，避免列表泄漏正文。
+- 详情、创建、更新、发布、作者详情仍是九字段；作者列表与公开列表共用八字段摘要 DTO，用两个 DTO 明确区分，避免列表泄漏正文。
+- 作者列表复用同一套 `page`/`size` 与 `total` 计算，只是过滤条件换成 `user_id`；索引 `(user_id, created_at DESC, id DESC) WHERE deleted_at IS NULL` 已在迭代 2 建好。
 
 ### 3. 标题搜索用 `pg_trgm` + `ILIKE`，应用层转义
 

@@ -12,7 +12,7 @@
 ## 2. Repository 数据访问
 
 - [x] 2.1 `repository/post.go` 新增 `ListPublished`、`FindPublishedByID`，只返回 `status='published'` 且未删除。验证：集成测试插入 draft/published/软删三类数据，公开方法只返回 published；`ListPublished`/`FindPublishedByID` 在已取消 context 下返回 `context.Canceled`，连接池关闭时返回错误、不误判 `ErrNotFound`、不返回半截数据。
-- [ ] 2.2 新增 `ListByAuthor`、`FindByIDForAuthor`，按 `user_id` 过滤且包含草稿。验证：测试断言只返回该作者的文章，不含他人与已删除文章；列表按 `created_at DESC, id DESC`、空结果返回 `[]`；两个方法都覆盖 context 取消与连接池关闭。
+- [x] 2.2 新增 `ListByAuthor`、`FindByIDForAuthor`，按 `user_id` 过滤且包含草稿。验证：测试断言只返回该作者的文章，不含他人与已删除文章；列表按 `created_at DESC, id DESC`、空结果返回 `[]`；两个方法都覆盖 context 取消与连接池关闭。
 - [ ] 2.3 新增 `Publish` 条件 UPDATE（`id + user_id + status='draft' + deleted_at IS NULL`），返回 `RowsAffected`。验证：并发测试 20 个 goroutine 同时发布，只有一个 `RowsAffected=1`，其余为 0 且无 500。
 - [ ] 2.4 `Delete` 改为软删除；`UpdateFields` 的 WHERE 保持 `id AND user_id AND deleted_at IS NULL`。验证：删除后行仍存在且 `deleted_at` 非空；再次更新/删除返回 0 行。
 - [ ] 2.5 新增 `BatchIncrementViewCount`，单条 `UPDATE ... FROM (VALUES ...)`，跳过已删除文章。验证：批量 3 个 id 计数分别正确增加；已删 id 不增加。
@@ -38,7 +38,7 @@
 - [ ] 4.3 `router/router.go` 注册：公开组 `GET /posts`、`GET /posts/:id`；保护组 `PATCH /posts/:id/publish`、`GET /users/me/posts`、`GET /users/me/posts/:id`。验证：路由测试断言未登录访问 `/users/me/posts` 返回 401，公开接口无需 token。
 - [ ] 4.4 `pkg/response` 新增 `Timeout`（504/50400）与 `BusinessBadRequest`（400/40001）。验证：单元测试断言状态码、code 与 message。
 - [ ] 4.5 更新现有 handler 测试 helper：默认创建 `published` 文章，另加 `draft` helper；`wantKeys` 7→9。验证：`go test ./handlers` 全绿。
-- [ ] 4.6 更新 `docs/api.md` 与 `docs/errors.md`：新接口、9 字段响应、40001/50400、默认 draft 与可见性。验证：文档中的示例字段与 handler 测试一致。
+- [ ] 4.6 更新 `docs/api.md` 与 `docs/errors.md`：新接口、9 字段响应、40001/50400、默认 draft 与可见性；作者列表本迭代全量返回，注明分页在迭代 3 落地。验证：文档中的示例字段与 handler 测试一致。
 
 ## 5. 基础设施：计数、异步日志、超时、SQL 日志
 

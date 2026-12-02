@@ -46,6 +46,40 @@
 - **WHEN** 分页列表成功返回
 - **THEN** `items` 中每项只含 `id`、`title`、`user_id`、`username`、`status`、`view_count`、`created_at`、`updated_at`，不出现 `content`
 
+### Requirement: 作者文章列表分页
+
+`GET /api/v1/users/me/posts` MUST 复用公开列表的 `page`/`size` 规则与六字段分页信封。只统计与返回当前用户的未删除文章，包含 `draft` 与 `published`，不包含他人文章。排序 MUST 为 `created_at` 倒序、同一时间按 `id` 倒序。`items` 中每项 MUST 为不含 `content` 的八字段列表摘要，并 MUST 包含 `status`；`total` MUST 为当前用户全部未删除文章数。非法分页参数 MUST 返回 400、`code=40000`，且不查询数据库；无文章时 `items` MUST 为 `[]`、`total=0`。
+
+#### Scenario: 作者列表默认分页
+
+- **WHEN** 作者不带分页参数请求 `GET /api/v1/users/me/posts`
+- **THEN** 返回 200，`page=1`、`size=10`，`items` 最多 10 条
+
+#### Scenario: 作者列表翻页
+
+- **WHEN** 作者有 25 篇未删除文章（草稿与已发布混合），请求 `page=2&size=10`
+- **THEN** 返回 200，`items` 为第 11–20 篇，`total=25`、`total_pages=3`、`has_next=true`
+
+#### Scenario: 作者列表只统计本人未删除文章
+
+- **WHEN** 存在他人文章与作者本人的软删文章
+- **THEN** 它们不出现在 `items` 中，也不计入 `total`
+
+#### Scenario: 作者列表页越界
+
+- **WHEN** 请求 `page=99&size=10`，作者实际只有 25 篇
+- **THEN** 返回 200，`items=[]`、`total=25`、`has_next=false`，不返回 404
+
+#### Scenario: 作者列表非法分页参数
+
+- **WHEN** `page=abc`、`size=1.5` 或数值超出 64 位整数范围
+- **THEN** 返回 400、`code=40000`，且不查询数据库
+
+#### Scenario: 作者列表项不含正文
+
+- **WHEN** 作者列表成功返回
+- **THEN** `items` 中每项只含 `id`、`title`、`user_id`、`username`、`status`、`view_count`、`created_at`、`updated_at`，不出现 `content`
+
 ### Requirement: 文章标题搜索
 
 `GET /api/v1/posts?q=` MUST 按标题做不区分大小写的字面量包含匹配，MUST NOT 搜索正文或用户名。`q` 去除首尾空白后为空 MUST 视为未提供；非空时 MUST 按字符（rune）计为 1–200，超过 200、非法 UTF-8 或包含 NUL MUST 返回 400 与 `code=40000`。`%`、`_`、`\` MUST 按普通字符匹配，不得作为通配符。搜索 MUST 与分页、可见性规则组合，`total` MUST 使用同一搜索条件。
@@ -187,7 +221,7 @@
 
 ### Requirement: 文章响应契约
 
-文章详情、创建、更新、发布与作者入口的响应 MUST 只包含 `id`、`title`、`content`、`user_id`、`username`、`status`、`view_count`、`created_at`、`updated_at` 九个字段；列表、搜索与热门的每个 `items` 项 MUST 只包含除 `content` 外的八个字段。所有文章响应 MUST NOT 包含密码、`token_version`、`deleted_at` 等内部字段。创建用 201，列表、详情、更新、删除、发布成功用 200。
+文章详情、创建、更新、发布与作者详情入口的响应 MUST 只包含 `id`、`title`、`content`、`user_id`、`username`、`status`、`view_count`、`created_at`、`updated_at` 九个字段；公开列表、作者列表、搜索与热门的每个 `items` 项 MUST 只包含除 `content` 外的八个字段。所有文章响应 MUST NOT 包含密码、`token_version`、`deleted_at` 等内部字段。创建用 201，列表、详情、更新、删除、发布成功用 200。
 
 #### Scenario: 响应字段固定
 
@@ -196,7 +230,7 @@
 
 #### Scenario: 列表响应字段固定
 
-- **WHEN** 分页列表、搜索或热门接口成功返回
+- **WHEN** 公开列表、作者列表、搜索或热门接口成功返回
 - **THEN** 每个 `items` 项的字段集合与上述八个字段一致，不包含 `content`
 
 #### Scenario: 不泄露关联用户内部字段

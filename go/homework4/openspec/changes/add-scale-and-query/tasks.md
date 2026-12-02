@@ -28,6 +28,11 @@
 - [ ] 3.6 `handlers/post.go` 的列表响应用 `pageResponse` 包装，保持路由 `GET /api/v1/posts` 不变，`q` 与 `page`/`size` 组合生效。验证：handler 测试断言状态码、信封、顺序（`created_at DESC, id DESC`）与 `q` 过滤。
 - [ ] 3.7 更新现有列表相关测试与 smoke：裸数组断言改为 `items`，空列表断言改为 `items: []`。验证：`go test ./handlers ./service ./repository` 与 smoke 全绿。
 - [ ] 3.8 更新 `docs/api.md` 的列表/搜索章节：BREAKING 标注、参数、八字段摘要、示例请求与响应。验证：文档示例可直接对照 handler 测试输出。
+- [ ] 3.9 `repository/post.go` 的 `ListByAuthor` 改为分页签名 `(ctx, userID uint, limit, offset int) ([]models.Post, int64, error)`：同一 `user_id` 过滤条件执行 count 与分页，排除软删，排序 `created_at DESC, id DESC`。验证：集成测试断言本人 draft/published 分页正确、他人与软删不计入、`total` 正确、空结果 `[]`；context 取消与连接池关闭仍不被误判为 `ErrNotFound`。
+- [ ] 3.10 `service/post.go` 的 `ListMine` 接入分页并返回 `pagination.Page[Post]`；页越界返回空 `items` 与真实 `total`。验证：service 测试覆盖首页、末页、越界页、空结果。
+- [ ] 3.11 `handlers/post.go` 的 `ListMine` 改用 `pageResponse` 并复用 `parsePage`；列表项改为八字段摘要（含 `status`、不含 `content`）。验证：handler 测试断言六字段信封、八字段集合、`page=abc`/`size=1.5` 返回 400 且不查询数据库、未登录 401 优先。
+- [ ] 3.12 更新作者列表相关测试与 smoke：裸数组断言改为 `items`，空列表断言改为 `items: []`。验证：`go test ./handlers ./service ./repository` 与 smoke 全绿。
+- [ ] 3.13 更新 `docs/api.md` 作者列表章节：分页参数、六字段信封、八字段摘要，并标注相对迭代 2 的响应结构变化。验证：文档示例与 handler 测试输出一致。
 
 ## 4. 热门文章
 
@@ -82,17 +87,17 @@
 
 | 维度 | 状态 | 验证方式 / 不适用原因 |
 |---|---|---|
-| 正例 | 覆盖 | 分页、搜索、热门、缓存命中；tasks 9.1、9.2、9.5 |
-| 反例 | 覆盖 | 非法 page/size、空 q、超长搜索、缓存坏 JSON；tasks 9.4、9.5 |
-| 并发 | 覆盖 | 并发分页+写入、并发详情+缓存；tasks 9.1、9.2 |
+| 正例 | 覆盖 | 公开列表分页、作者列表分页、搜索、热门、缓存命中；tasks 3.9–3.13、9.1、9.2、9.5 |
+| 反例 | 覆盖 | 公开/作者列表非法 page/size、空 q、超长搜索、缓存坏 JSON；tasks 9.4、9.5 |
+| 并发 | 覆盖 | 公开/作者列表并发分页+写入、并发详情+缓存；tasks 9.1、9.2 |
 | 异常故障 | 覆盖 | Redis 停止、缓存损坏、限流开关；tasks 9.5、9.6 |
 | 生命周期 | 覆盖 | SIGTERM 关闭 ticker/Redis、`CONCURRENTLY` 中断恢复；tasks 8.2、9.7、9.8 |
-| 数据量 | 覆盖 | 10 万文章 + 20 万评论 `EXPLAIN`；tasks 9.3 |
+| 数据量 | 覆盖 | 10 万文章 + 20 万评论的公开列表、作者列表、搜索、热门、评论分页 `EXPLAIN`；tasks 9.3 |
 | 安全 | 覆盖 | 搜索注入、越权、日志敏感值；tasks 9.4、9.9 |
 
-- [ ] 9.1 并发分页与写入：10 个 goroutine 同时翻不同页，另 100 次并发创建/发布/删除。验证：无 500、无 DATA RACE，每页 `len(items) <= size`，`total` 不出现负数。
+- [ ] 9.1 并发分页与写入：10 个 goroutine 同时翻公开列表与作者列表的不同页，另 100 次并发创建/发布/删除。验证：无 500、无 DATA RACE，每页 `len(items) <= size`，`total` 不出现负数。
 - [ ] 9.2 并发详情与缓存：50 个 goroutine 同时读同一文章详情，期间更新一次。验证：无 500、`-race` 通过；更新后的请求不会持续返回旧标题；`view_count` 单调不减。
-- [ ] 9.3 10 万数据容量：10 万篇文章 + 20 万条评论，分别对列表、搜索、热门、评论分页跑 `EXPLAIN (ANALYZE, BUFFERS)`。验证：列表命中 `idx_posts_status_created_at`，热门命中 `idx_posts_hot`，评论命中 `idx_comments_post_status_created_id`，搜索走 GIN 或记录退化原因；无 N+1，记录响应字节与耗时。
+- [ ] 9.3 10 万数据容量：10 万篇文章 + 20 万条评论，分别对公开列表、作者列表、搜索、热门、评论分页跑 `EXPLAIN (ANALYZE, BUFFERS)`。验证：公开列表命中 `idx_posts_status_created_at`，作者列表命中 `idx_posts_user_id_created_at_id`，热门命中 `idx_posts_hot`，评论命中 `idx_comments_post_status_created_id`，搜索走 GIN 或记录退化原因；无 N+1，记录响应字节与耗时。
 - [ ] 9.4 搜索对抗：`%`、`_`、`\`、`' OR 1=1 --`、大小写、空 `q`、1/200/201 rune、非法 UTF-8、NUL。验证：字面量匹配、注入不生效、边界返回 400/200 正确，不出现 500 或 SQL 错误。
 - [ ] 9.5 缓存对抗：首次 miss/二次 hit、写后失效、负缓存后发布、Redis 停止、并发读写、缓存返回损坏 JSON。验证：失效后读新值；损坏/故障按 miss 处理；均不返回 5xx。
 - [ ] 9.6 限流对抗：同 IP burst+1、burst+50 并发、等待 `Retry-After` 后恢复、IP 间独立、公开 vs 受保护、OPTIONS 与 healthz。验证：第 N+1 次 429/42900 且带 `Retry-After`；受保护写接口与健康检查不被限；关闭开关后不返回 429。
