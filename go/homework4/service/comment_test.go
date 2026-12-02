@@ -510,6 +510,8 @@ func TestDeleteCommentConcurrent(t *testing.T) {
 	}
 }
 
+// 迭代 2 起文章是软删除：Delete 只写 deleted_at，文章行和评论行都保留，
+// 但公开接口看不到这篇文章。迭代 1「硬删级联带走评论」的断言已不成立。
 func TestDeletePostCascadesComments(t *testing.T) {
 	svc := newTestCommentService(t)
 	author := mustCreateCommentUser(t, svc.db, "alice")
@@ -517,17 +519,113 @@ func TestDeletePostCascadesComments(t *testing.T) {
 	mustCreateComment(t, svc, author.ID, post.ID, "评论一")
 	mustCreateComment(t, svc, author.ID, post.ID, "评论二")
 
-	// 迭代 1 文章仍是硬删除，外键 ON DELETE CASCADE 应带走评论。
-	if err := svc.db.Delete(post).Error; err != nil {
+	postSvc := NewPostService(repository.NewPostRepository(svc.db))
+	if err := postSvc.Delete(context.Background(), author.ID, post.ID); err != nil {
 		t.Fatalf("删除文章失败: %v", err)
 	}
 
-	var n int64
-	if err := svc.db.Unscoped().Model(&models.Comment{}).Where("post_id = ?", post.ID).Count(&n).Error; err != nil {
-		t.Fatalf("统计评论失败: %v", err)
+	// 文章行还在，只是 deleted_at 非空（软删）。
+	var stored models.Post
+	if err := svc.db.Unscoped().First(&stored, post.ID).Error; err != nil {
+		t.Fatalf("软删后文章行应保留: %v", err)
 	}
-	if n != 0 {
-		t.Fatalf("级联删除后仍有 %d 条评论", n)
+	if !stored.DeletedAt.Valid {
+		t.Fatal("文章 deleted_at 应为非空")
+	}
+
+	// 评论行也保留：软删不触发数据库级联。
+	if n := countCommentRows(t, svc.db); n != 2 {
+		t.Fatalf("软删后评论应保留 2 条，实际 %d 条", n)
+	}
+
+	// 对外不可见：公开文章接口和评论接口都应 404。
+	if _, err := postSvc.Get(context.Background(), post.ID); !errors.Is(err, ErrPostNotFound) {
+		t.Fatalf("软删后 Get 应返回 ErrPostNotFound，实际 %v", err)
+	}
+	if _, err := svc.ListByPost(context.Background(), post.ID); !errors.Is(err, ErrPostNotFound) {
+		t.Fatalf("软删后 ListByPost 应返回 ErrPostNotFound，实际 %v", err)
+	}
+}
+
+// deleteAfterFindPostRepo 包装 PostRepository：FindPublishedByID 成功返回后立刻动 posts 表，
+// 复现「存在性检查通过 → 插入评论前文章被删」这个几毫秒的时间窗。
+// 只对 targetID 生效，且只触发一次。
+type deleteAfterFindPostRepo struct {
+	repository.PostRepository
+	targetID uint
+	deleteFn func(postID uint)
+	once     sync.Once
+}
+
+func (r *deleteAfterFindPostRepo) FindPublishedByID(ctx context.Context, id uint) (*models.Post, error) {
+	post, err := r.PostRepository.FindPublishedByID(ctx, id)
+	if err == nil && id == r.targetID {
+		r.once.Do(func() { r.deleteFn(id) })
+	}
+	return post, err
+}
+
+// 3.8 场景一：检查通过后文章被软删。
+// posts 行还在，外键仍满足，评论会插进去；但文章与评论对外都不可见，
+// 且之后的创建直接 404。关键是全程不出现内部错误（500）。
+func TestCreateCommentPostSoftDeletedAfterCheck(t *testing.T) {
+	env := newTestCommentService(t)
+	author := mustCreateCommentUser(t, env.db, "alice")
+	post := mustCreateCommentPost(t, env.db, author.ID, "检查后软删")
+
+	repo := &deleteAfterFindPostRepo{
+		PostRepository: repository.NewPostRepository(env.db),
+		targetID:       post.ID,
+		deleteFn: func(id uint) {
+			if err := env.db.Exec("UPDATE posts SET deleted_at = now() WHERE id = ?", id).Error; err != nil {
+				t.Errorf("软删文章失败: %v", err)
+			}
+		},
+	}
+	svc := NewCommentService(repository.NewCommentRepository(env.db), repo)
+
+	comment, err := svc.Create(context.Background(), author.ID, post.ID, "竞态评论")
+	if err != nil {
+		t.Fatalf("软删竞态不应报错（软删行仍满足外键），实际 %v", err)
+	}
+	if comment == nil || comment.ID == 0 {
+		t.Fatalf("评论应创建成功，实际 %+v", comment)
+	}
+
+	// 返回成功的评论，不能通过已删文章的接口访问。
+	if _, err := svc.ListByPost(context.Background(), post.ID); !errors.Is(err, ErrPostNotFound) {
+		t.Fatalf("已删文章下评论应不可访问，实际 %v", err)
+	}
+	// 后续创建在存在性检查阶段就 404。
+	if _, err := svc.Create(context.Background(), author.ID, post.ID, "再来一条"); !errors.Is(err, ErrPostNotFound) {
+		t.Fatalf("后续创建应返回 ErrPostNotFound，实际 %v", err)
+	}
+}
+
+// 3.8 场景二：检查通过后文章行被真删（宕机/人工清理等极端情况）。
+// 插入评论会触发 23503 外键错误，必须映射成 ErrPostNotFound（404），不能是 500。
+func TestCreateCommentPostGoneBeforeInsert(t *testing.T) {
+	env := newTestCommentService(t)
+	author := mustCreateCommentUser(t, env.db, "alice")
+	post := mustCreateCommentPost(t, env.db, author.ID, "检查后真删")
+
+	repo := &deleteAfterFindPostRepo{
+		PostRepository: repository.NewPostRepository(env.db),
+		targetID:       post.ID,
+		deleteFn: func(id uint) {
+			if err := env.db.Exec("DELETE FROM posts WHERE id = ?", id).Error; err != nil {
+				t.Errorf("硬删文章失败: %v", err)
+			}
+		},
+	}
+	svc := NewCommentService(repository.NewCommentRepository(env.db), repo)
+
+	_, err := svc.Create(context.Background(), author.ID, post.ID, "竞态评论")
+	if !errors.Is(err, ErrPostNotFound) {
+		t.Fatalf("外键错误应映射为 ErrPostNotFound，实际 %v", err)
+	}
+	if n := countCommentRows(t, env.db); n != 0 {
+		t.Fatalf("失败后不应有评论落库，实际 %d 条", n)
 	}
 }
 

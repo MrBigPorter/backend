@@ -28,8 +28,8 @@
 - [x] 3.5 `service/comment.go` 的 `Create`/`ListByPost` 存在性检查改用 `FindPublishedByID`。验证：`TestCreateCommentPostNotFound`、`TestListCommentsPostNotFound` 表驱动覆盖 draft、软删、不存在三种文章，Create 断言不落库、List 在草稿上预置 approved 评论仍返回 404；`TestCommentPostQueryDatabaseError` 断言连接池关闭时返回错误而非 `ErrPostNotFound`。
 - [x] 3.6 并发回归：两个 goroutine 同时更新同文章 title/content，循环 50 轮。验证：`TestUpdatePostConcurrent` 每轮重建文章并同时放行，断言两个字段都是新值；`-race` 无 DATA RACE。
 - [x] 3.7 评论列表排序与过滤回归：准备 `created_at` 相同/不同、`pending`/`rejected`/软删/`approved` 的评论。验证：`TestListCommentsByPost` 覆盖 approved/pending/rejected/软删/跨文章过滤；`TestListCommentsOrder` 覆盖 `created_at` 不同时 ASC；`TestListCommentsSameCreatedAtOrder` 按 3、1、2 显式 id 插入，断言同一时间下按 id ASC；`TestListCommentsEmpty` 断言空结果为 `[]`；`TestListCommentsPostNotFound` 覆盖 draft/软删/不存在文章 404。
-- [ ] 3.8 评论创建与文章软删除竞态（建议）：用测试包装 repository 或临时 trigger，在存在性检查后、插入前软删文章。验证：不返回 500；返回 201 时评论不可通过已删文章接口访问；后续创建返回 404；外键/CHECK 错误按 404 映射。
-- [ ] 3.9 改写 `service/comment_test.go` 的 `TestDeletePostCascadesComments`：软删后文章行与评论行都保留、API 不可见；删除「硬删带走评论」的旧断言。验证：`go test ./service` 通过。
+- [x] 3.8 评论创建与文章软删除竞态（建议）：用测试包装 repository 或临时 trigger，在存在性检查后、插入前软删文章。验证：不返回 500；返回 201 时评论不可通过已删文章接口访问；后续创建返回 404；外键/CHECK 错误按 404 映射。→ `deleteAfterFindPostRepo` 包装 `FindPublishedByID`，测试 `TestCreateCommentPostSoftDeletedAfterCheck`（软删：创建成功但不可见、后续 404）与 `TestCreateCommentPostGoneBeforeInsert`（行真删：23503 映射 `ErrPostNotFound`、不落库）
+- [x] 3.9 改写 `service/comment_test.go` 的 `TestDeletePostCascadesComments`：软删后文章行与评论行都保留、API 不可见；删除「硬删带走评论」的旧断言。验证：`go test ./service` 通过。→ 走 `PostService.Delete`，断言 `DeletedAt.Valid`、评论 2 条仍在、`Get`/`ListByPost` 均 `ErrPostNotFound`
 
 ## 4. Handlers、路由与响应码
 
