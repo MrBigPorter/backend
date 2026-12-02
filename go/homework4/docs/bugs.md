@@ -69,9 +69,9 @@
 
   修复后同一场景：请求正常完成（HTTP 201）、进程退出码 0，日志出现「收到退出信号，开始优雅关闭」→「server 已退出」。
 
-- **怎么提前发现**：按 [adversarial-checklist.md](adversarial-checklist.md) 的「生命周期」项做 probe：发一个限速的慢请求，在请求进行中 `kill -TERM`，断言在途请求完成且退出码为 0。普通单元测试覆盖不到，必须真起进程。演示脚本与二进制放在 `/tmp`，不入库；后续可用 8.2 的 `serve(ctx, srv)` 抽成可单测函数。
+- **怎么提前发现**：按 [adversarial-checklist.md](adversarial-checklist.md) 的「生命周期」项做 probe：发一个限速的慢请求，在请求进行中 `kill -TERM`，断言在途请求完成且退出码为 0。普通单元测试覆盖不到，必须真起进程。演示脚本与二进制放在 `/tmp`，不入库；现已抽成 `internal/app/server.go` 的 `serve(ctx, srv, ln, ...)`，由 `internal/app/server_test.go` 覆盖取消与在途请求。
 
-- **关联**：[main.go](../main.go) 的启动段；[test-report.md](test-report.md) 第十四节 14.3；`openspec/changes/archive/2026-12-02-add-comments-and-production-baseline/` 任务 8.1。
+- **关联**：[internal/app/server.go](../internal/app/server.go)、[internal/app/app.go](../internal/app/app.go)；[test-report.md](test-report.md) 第十四节 14.3；`openspec/changes/archive/2026-12-02-add-comments-and-production-baseline/` 任务 8.1。
 
 ## 2026-12-01 并发更新丢字段（lost update）
 

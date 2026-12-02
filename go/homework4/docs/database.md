@@ -128,19 +128,63 @@ CREATE INDEX idx_post_tags_tag_id ON post_tags (tag_id);
 | 5 | 新建 tags、post_tags | `000007_tags` |
 | 6 | 无结构变更（发布演练） | — |
 
-### 迭代 2 示例
+### 迭代 2：文章生命周期（000004）
+
+up 与 `migrations/000004_post_lifecycle.up.sql` 逐行一致：
 
 ```sql
--- up
-ALTER TABLE posts ADD COLUMN status     text   NOT NULL DEFAULT 'draft';
-ALTER TABLE posts ADD COLUMN view_count bigint NOT NULL DEFAULT 0;
-ALTER TABLE posts ADD COLUMN deleted_at timestamptz;
-UPDATE posts SET status='published' WHERE status='draft';   -- 老数据回填
-CREATE INDEX idx_posts_status_created_at ON posts (status, created_at DESC);
-CREATE INDEX idx_posts_deleted_at        ON posts (deleted_at);
+-- 1. 先加列：status 可空、不设默认值；另外两列可直接带默认值
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS status text;
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS view_count bigint NOT NULL DEFAULT 0;
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+
+-- 2. 回填存量：迁移前写入的文章都视为已发布
+UPDATE posts SET status = 'published' WHERE status IS NULL;
+
+-- 3. 之后的 INSERT 默认 draft，再收紧 NOT NULL
+ALTER TABLE posts ALTER COLUMN status SET DEFAULT 'draft';
+ALTER TABLE posts ALTER COLUMN status SET NOT NULL;
+
+-- 4. 状态枚举
+ALTER TABLE posts ADD CONSTRAINT posts_status_check
+  CHECK (status IN ('draft','published'));
+
+-- 5. 三个部分索引：软删行不进公开查询索引
+CREATE INDEX IF NOT EXISTS idx_posts_status_created_at_id
+  ON posts (status, created_at DESC, id DESC) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_posts_user_id_created_at_id
+  ON posts (user_id, created_at DESC, id DESC) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_posts_deleted_at
+  ON posts (deleted_at) WHERE deleted_at IS NOT NULL;
 ```
 
-down 会删列，属于**有数据丢失的迁移**：生产上一般不回滚，改用"向前修复"。
+**顺序陷阱**：不要写成一步 `ADD COLUMN status text NOT NULL DEFAULT 'draft'`。PostgreSQL 会把存量行也填成 `draft`，随后再 `UPDATE ... WHERE status='draft'` 会把新旧文章全部改成 `published`。正确顺序是：
+
+1. 加**可空、无默认值**的列；
+2. `UPDATE` 明确回填存量行；
+3. `SET DEFAULT`（只影响未来 `INSERT`，不改已有行）；
+4. `SET NOT NULL`（校验全表，前面漏回填会在这里失败，而不是静默写坏数据）。
+
+大表上 `UPDATE` 与 `SET NOT NULL` 都会长时间持锁并全表扫描，生产要按 [runbook.md](runbook.md) 低峰或分批执行。
+
+down 与 `migrations/000004_post_lifecycle.down.sql` 一致，属于**有损迁移**：
+
+```sql
+-- 先把软删除的文章物理删除；这一步不可恢复
+DELETE FROM posts WHERE deleted_at IS NOT NULL;
+
+DROP INDEX IF EXISTS idx_posts_status_created_at_id;
+DROP INDEX IF EXISTS idx_posts_user_id_created_at_id;
+DROP INDEX IF EXISTS idx_posts_deleted_at;
+
+ALTER TABLE posts DROP CONSTRAINT IF EXISTS posts_status_check;
+
+ALTER TABLE posts DROP COLUMN IF EXISTS deleted_at;
+ALTER TABLE posts DROP COLUMN IF EXISTS view_count;
+ALTER TABLE posts DROP COLUMN IF EXISTS status;
+```
+
+down 会同时丢掉 `status`、`view_count` 和软删除标记，软删行也不能恢复。生产上一般不回滚，改用「向前修复」（新写一个迁移）。
 
 ### 迭代 4 示例
 

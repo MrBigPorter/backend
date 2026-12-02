@@ -53,7 +53,7 @@ air
 [GIN-debug] Listening and serving HTTP on :8080
 ```
 
-> 若日志提示「数据库未迁移：请先执行 make migrate-up」，说明跳过迁移直接启动了应用。应用只校验表是否存在，不会自动建表。
+> 若日志提示「数据库未迁移：请先执行 make migrate-up」，说明跳过迁移直接启动了应用。应用只校验 `comments` 表以及 `posts` 的 `status`、`view_count`、`deleted_at` 列是否存在，不会自动建表。
 
 > 两种方式都会占用 8080。同时开会报 `bind: address already in use`，先停掉旧的：
 > `lsof -iTCP:8080 -sTCP:LISTEN` 找到 PID 后 `kill <pid>`。

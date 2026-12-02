@@ -27,13 +27,21 @@ type UserPublic struct {
 // TableName 让 UserPublic 复用 users 表，而不是 user_publics。
 func (UserPublic) TableName() string { return "users" }
 
+const (
+	PostStatusDraft     = "draft"
+	PostStatusPublished = "published"
+)
+
 // Post 表结构体
 type Post struct {
-	ID        uint       `gorm:"primaryKey"`
-	Title     string     `gorm:"size:200;not null"`
-	Content   string     `gorm:"type:text;not null"`
-	UserID    uint       `gorm:"index;not null"` //外键列，加索引
-	User      UserPublic `gorm:"foreignKey:UserID;references:ID"`
+	ID        uint           `gorm:"primaryKey"`
+	Title     string         `gorm:"size:200;not null"`
+	Content   string         `gorm:"type:text;not null"`
+	UserID    uint           `gorm:"index;not null"` //外键列，加索引
+	User      UserPublic     `gorm:"foreignKey:UserID;references:ID"`
+	Status    string         `gorm:"type:text;not null;default:'draft'"` // 零值时由数据库默认成 draft，避免空串撞 CHECK
+	ViewCount int64          `gorm:"not null;default:0"`
+	DeletedAt gorm.DeletedAt `gorm:"index"` //GORM 的 Delete 变成 UPDATE deleted_at，查询自动加 deleted_at IS NULL。
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }

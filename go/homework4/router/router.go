@@ -1,5 +1,5 @@
 // Package router 负责 HTTP 层装配：创建 gin.Engine、挂中间件、注册路由。
-// 它不负责启动服务，启动和生命周期由 main 管理。
+// 它不负责启动服务，启动和生命周期由 internal/app 管理。
 package router
 
 import (
@@ -64,7 +64,7 @@ func WithEnv(env string) Option {
 	}
 }
 
-// New 创建并配置 gin.Engine，供 main 启动，测试时也可以直接拿来起 httptest。
+// New 创建并配置 gin.Engine，供 internal/app 启动，测试时也可以直接拿来起 httptest。
 func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine {
 	o := options{logger: slog.Default()}
 	for _, opt := range opts {

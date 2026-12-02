@@ -62,7 +62,8 @@ openspec list                                # 进行中的变更
 
 ```text
 homework4/
-├── main.go                  # 装配依赖、启动 HTTP 服务
+├── main.go                  # 信号 + 退出码
+├── internal/app/            # 启动编排、依赖装配、HTTP 生命周期、结构检查
 ├── config/                  # Viper 配置：config.go + dev/prod yaml
 ├── db/                      # PostgreSQL 连接（迭代 1 起不再 AutoMigrate）
 ├── migrations/              # 版本化 SQL 迁移（baseline、comments、posts 索引）+ 嵌入入口
@@ -90,7 +91,7 @@ homework4/
 └── README.md                # 本文件
 ```
 
-分层方向：`handlers → service → repository → models/GORM`，`main` 只负责装配；`pkg/` 放不依赖上层的公共代码。`blog`、`tmp/`、`coverage.out` 是本地构建/测试产物，不提交。
+分层方向：`handlers → service → repository → models/GORM`；`main` 只负责信号与退出码，`internal/app` 负责装配与生命周期；`pkg/` 放不依赖上层的公共代码。`blog`、`tmp/`、`coverage.out` 是本地构建/测试产物，不提交。
 
 ## 迭代 0 实现清单（已完成）
 

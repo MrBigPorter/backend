@@ -5,6 +5,7 @@
 | 层 | 工具 | 测什么 | 何时写 |
 |---|---|---|---|
 | 单元 | 标准库 testing + 表驱动 | service 业务规则 | 写 service 时 |
+| 组合根 | 标准库 testing + `net.Listen` / `httptest` | `internal/app` 的启动顺序、结构检查、优雅关闭 | 改启动/关闭流程时 |
 | 集成 | httptest + 测试库 | 路由、中间件、状态码 | 每个接口 |
 | 迁移 | golang-migrate + information_schema | up/down/回填/索引 | 每个迁移文件 |
 | 并发 | `go test -race` + 多 goroutine | 计数器、日志队列、缓存 | 并发代码 |
@@ -38,6 +39,11 @@
 | repository | `newTestEnv` | `repository_test` | 删/建 schema 后 `migrations.Up` | 同上 |
 | middleware | `newTestDB` | `middleware_test` | `CREATE SCHEMA IF NOT EXISTS` + `AutoMigrate(users)` | `TRUNCATE users ...` |
 | migrations | `setupMigrationSchema` | `migrations_test` | 删/建 schema 后 `Up → Down 1 → Up` | `DROP SCHEMA ... CASCADE` |
+| internal/app | `testDSNWithSchema` | `app_test` | 删/建 schema 后按需 `migrations.Up` | `DROP SCHEMA ... CASCADE` |
+
+- `internal/app` 的 `serve` 用例不连库：用 `net.Listen("tcp", "127.0.0.1:0")` 拿随机端口，验证取消 ctx 后在途请求仍能完成、Listener 错误会向上返回。`Run` 只测试错误返回（非法 `CONFIG_ENV`、非法日志配置），不启动 HTTP。
+- `internal/app` 的结构检查与装配用例需要 `TEST_DATABASE_URL`，复用独立 `app_test` schema；缺 `status`/`view_count`/`deleted_at` 列的用例只在 `app_test` 里 `DROP COLUMN ... CASCADE`。
+- `make test-unit` 只跑 `./config ./pkg/...`，不包含 `internal/app`；本地验证用 `go test -race ./internal/app`。
 
 - `schema_migrations` 也在各自 schema 里，所以迁移测试不会改到 `public` 的版本记录；middleware 用 AutoMigrate，没有这张表。
 - `db` 包只连库执行 `pg_class` 查询，不建表也不写数据，不参与 schema 隔离。
@@ -226,7 +232,7 @@ for _, tc := range cases {
 ### 5.4 handler 层：httptest 走完整链路
 
 - 文件用 `package handlers_test`：测试要 import `router`，而 `router` import `handlers`，用内部测试包会循环依赖
-- helper 按 main 的顺序组装 `db → service → handler → router.New`，测到的是真实路由与中间件
+- helper 按 `internal/app.build` 的顺序组装 `db → service → handler → router.New`，测到的是真实路由与中间件
 - 发请求不用起服务器：
 
 ```go

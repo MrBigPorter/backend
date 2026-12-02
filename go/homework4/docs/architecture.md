@@ -28,14 +28,15 @@ HTTP 层    handlers/   参数绑定、校验、调 service、组装响应
 
 **为什么有 repository**：迭代 2 之前 service 直接持有 `*gorm.DB`，`Preload("User")` 默认 `SELECT *` 会把 `password` 哈希读进内存，同类查询散落在文章 5 处、评论 2 处。现在 SQL 只出现在 `repository/`：展示查询统一用 `selectUserPublic` 只选 `id`、`username`；`gorm.ErrRecordNotFound` 翻译成 `repository.ErrNotFound`；所有方法接收 `context.Context`，请求取消/超时能传导到 SQL。service 只依赖接口，不感知 GORM。
 
-**依赖方向**：handler → service → repository → models/GORM；pkg 不依赖上层。service 通过 `NewXxxService(repo)` 构造注入，`main` 负责组装。
+**依赖方向**：handler → service → repository → models/GORM；pkg 不依赖上层。service 通过 `NewXxxService(repo)` 构造注入。`main` 只管信号与退出码，`internal/app` 负责组装与进程生命周期。
 
 ### 2.1 迭代 0 目录结构（子集）
 
 ```
 homework4/
 ├── go.mod / go.sum          # 模块与依赖
-├── main.go                  # 装配依赖、启动
+├── main.go                  # 信号 + 退出码
+├── internal/app/            # 启动编排、依赖装配、HTTP 生命周期、结构检查
 ├── router/router.go         # gin.Engine、中间件、路由注册
 ├── docker-compose.yml       # db 服务（迭代 3 加 redis）
 ├── .env.example             # 环境变量模板
@@ -53,10 +54,10 @@ homework4/
 └── docs/                    # 设计文档与运行/错误手册
 ```
 
-职责：根目录只放启动入口和部署文件；每个 Go 包只负责一层；`main` 只做装配，路由集中在 `router/`；`pkg/` 不反向依赖上层；`docs/` 只放文档。
+职责：根目录只放启动入口和部署文件；每个 Go 包只负责一层；`main` 只做信号与退出码，装配和生命周期在 `internal/app`，路由集中在 `router/`；`pkg/` 不反向依赖上层；`docs/` 只放文档。
 
 后续迭代增加：
-- 迭代 1（本次）：`migrations/`（`//go:embed` SQL）、`cmd/migrate/`、`Makefile`、`middleware/{requestid,accesslog,recovery}.go`、`pkg/logger/`、`pkg/requestid/`、`handlers/comment*.go`、`handlers/health.go`、`service/comment.go`、`models.Comment`；`/healthz`（含 2 秒 DB ping）与优雅关闭（`http.Server` 四个超时 + SIGTERM 处理）均已实现，优雅关闭在 `main`（tasks 8.1）
+- 迭代 1（本次）：`migrations/`（`//go:embed` SQL）、`cmd/migrate/`、`Makefile`、`middleware/{requestid,accesslog,recovery}.go`、`pkg/logger/`、`pkg/requestid/`、`handlers/comment*.go`、`handlers/health.go`、`service/comment.go`、`models.Comment`、`internal/app/`；`/healthz`（含 2 秒 DB ping）与优雅关闭（`http.Server` 四个超时 + SIGTERM 处理）均已在 `internal/app` 实现（tasks 8.1）
 - 迭代 2：`pkg/apperr`、`pkg/logqueue`、`pkg/counter`
 - 迭代 3：`pkg/cache`（Redis）
 
@@ -147,7 +148,7 @@ compose up
 
 要点：迁移先于 app；未就绪不接流量；关闭必须有超时兜底，不能无限等待。
 
-迭代 1 的目标是「停止接收 → 等待在途请求（10s）→ 关闭数据库 → 退出」，已由 tasks 8.1 实现：`http.Server` 四个超时 + `signal.NotifyContext` + 10s `Shutdown`，`ErrServerClosed` 视为正常，Shutdown 返回后才关 DB。`/healthz` 由 tasks 5.1 实现（2 秒 DB ping，503/`50301`）；异步日志与浏览量 flush 随对应功能（迭代 2）加入，`/readyz` 拆分与指标留到迭代 6。
+迭代 1 的目标是「停止接收 → 等待在途请求（10s）→ 关闭数据库 → 退出」，已由 tasks 8.1 实现：`http.Server` 四个超时 + `signal.NotifyContext` + 10s `Shutdown`，`ErrServerClosed` 视为正常，Shutdown 返回后才关 DB。分工是 `main` 只创建信号 ctx 并决定退出码，`internal/app.Run(ctx)` 负责配置、日志、连库、结构检查、装配、监听和关闭，`internal/app.serve` 只管 HTTP 生命周期。`/healthz` 由 tasks 5.1 实现（2 秒 DB ping，503/`50301`）；异步日志与浏览量 flush 随对应功能（迭代 2）加入，插入点是 `serve` 返回后、关库之前；`/readyz` 拆分与指标留到迭代 6。
 
 ### 3.7 配置与密钥
 
@@ -231,7 +232,8 @@ RequestID → AccessLog → Recovery → BodyLimit → CORS → RateLimit → [A
 
 ```
 homework4/
-├── main.go                      # 装配依赖、启动、优雅关闭
+├── main.go                      # 信号、退出码
+├── internal/app/                # Run 编排、装配、serve、checkSchema
 ├── router/router.go             # gin.Engine、中间件、路由注册
 ├── config/{config.go,config.dev.yaml,config.prod.yaml}
 ├── models/models.go             # User / Post / Comment / Tag

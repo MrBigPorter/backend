@@ -2,12 +2,12 @@
 
 ## 1. 迁移、模型与启动自检
 
-- [ ] 1.1 新增 `migrations/000004_post_lifecycle.up.sql`：按「可空无默认 → 回填 published → 设默认 draft/NOT NULL → CHECK → 三个部分索引」顺序执行；配套 down 先 `DELETE FROM posts WHERE deleted_at IS NOT NULL` 再删列/索引/约束。验证：测试库 `make migrate-up` 成功，`\d posts` 显示三列、两个 CHECK、三个索引。
-- [ ] 1.2 迁移回填验证：在已有一篇旧文章的库上执行 `up`，旧文章 `status='published'`；新插入且不指定 status 的行 `status='draft'`。验证：SQL 查询结果与预期一致。
-- [ ] 1.3 `models.Post` 增加 `Status string`、`ViewCount int64`、`DeletedAt gorm.DeletedAt`，并集中定义 `PostStatusDraft` / `PostStatusPublished`。验证：`go build ./...` 通过，后续 repository 使用常量而非字面量。
-- [ ] 1.4 `main.go` 启动自检增加 `HasColumn` 检查 `status`、`view_count`、`deleted_at`。验证：临时在测试库删掉 `status` 列后启动，进程快速失败并提示执行迁移；恢复列后启动成功。
-- [ ] 1.5 更新 `migrations/migrate_test.go`：版本断言 3→4，补列、CHECK、索引、存量回填断言，以及 up→down→up。验证：`go test ./migrations` 通过；down 后软删行被删除这一有损行为有注释与断言。
-- [ ] 1.6 更新 `docs/database.md`：000004 的 up/down、回填顺序陷阱、down 数据丢失说明。验证：文档中的 SQL 与迁移文件一致。
+- [x] 1.1 新增 `migrations/000004_post_lifecycle.up.sql`：按「可空无默认 → 回填 published → 设默认 draft/NOT NULL → CHECK → 三个部分索引」顺序执行；配套 down 先 `DELETE FROM posts WHERE deleted_at IS NOT NULL` 再删列/索引/约束。验证：测试库 `make migrate-up` 成功，`\d posts` 显示三列、两个 CHECK、三个索引。
+- [x] 1.2 迁移回填验证：在已有一篇旧文章的库上执行 `up`，旧文章 `status='published'`；新插入且不指定 status 的行 `status='draft'`。验证：SQL 查询结果与预期一致。
+- [x] 1.3 `models.Post` 增加 `Status string`、`ViewCount int64`、`DeletedAt gorm.DeletedAt`，并集中定义 `PostStatusDraft` / `PostStatusPublished`。验证：`go build ./...` 通过，后续 repository 使用常量而非字面量。
+- [x] 1.4 启动自检增加 `HasColumn` 检查 `status`、`view_count`、`deleted_at`（已随启动层重构移到 `internal/app/check.go`）。验证：临时在测试库删掉 `status` 列后启动，进程快速失败并提示执行迁移；恢复列后启动成功。
+- [x] 1.5 更新 `migrations/migrate_test.go`：版本断言 3→4，补列、CHECK、索引、存量回填断言，以及 up→down→up。验证：`go test ./migrations` 通过；down 后软删行被删除这一有损行为有注释与断言。
+- [x] 1.6 更新 `docs/database.md`：000004 的 up/down、回填顺序陷阱、down 数据丢失说明。验证：文档中的 SQL 与迁移文件一致。
 
 ## 2. Repository 数据访问
 
