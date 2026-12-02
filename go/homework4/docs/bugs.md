@@ -23,6 +23,190 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-02 非作者访问一律 403，泄漏草稿存在性
+
+- **现象**：非作者对一篇 `draft` 调用发布、更新或删除接口时返回 403；对不存在的 id 返回 404。攻击者可以据此枚举出哪些 id 是草稿。
+
+  ```text
+  PATCH /posts/7/publish  (B 的 token，7 是 A 的草稿)  -> 403 code=40300
+  PATCH /posts/99999/publish                           -> 404 code=40400
+  ```
+
+- **影响**：草稿的「存在性」被泄露。按规格，草稿对非作者应该伪装成 404；403 等于告诉对方「这篇存在，只是不给你看」。
+
+- **原因**：发布功能的预查询只取了 `id`、`user_id`，没有 `status`，无法区分「他人的已发布文章」和「他人的草稿」，于是所有非作者都被统一判成 403：
+
+  ```go
+  // 旧写法：预查询拿不到状态，只能一刀切
+  err := r.db.WithContext(ctx).
+      Select("id", "user_id").
+      First(&post, "id = ?", id).Error
+  ```
+
+  更新和删除也各写了一份 `if existing.UserID != userID { return ErrForbidden }`，三处规则不一致。
+
+- **解法**：预查询补上 `status`，抽出 `checkAuthor` 统一定义：
+
+  ```go
+  func (s *PostService) checkAuthor(post *models.Post, userID uint) error {
+      if post.UserID == userID {
+          return nil
+      }
+      if post.Status == models.PostStatusPublished {
+          return ErrForbidden // 已发布本来公开，403 不泄露额外信息
+      }
+      return ErrPostNotFound // 草稿/已删除一律 404，不暴露存在
+  }
+  ```
+
+  Update、Delete、Publish 三处都改为调用它，规则只有一份。
+
+  顺带一个易错点：`FindByIDForAuthor(ctx, postID, userID)` 两个参数都是 `uint`，调用时写成 `(ctx, userID, postID)` 编译不会报错，只会稳定返回 404。接口注释里的参数名当时也是反的。
+
+- **怎么提前发现**：可见性矩阵，逐行断言状态码：非作者读/改/删草稿 → 404，非作者改/删已发布 → 403，作者操作自己的草稿 → 200，已删除文章 → 404。
+
+- **关联**：[service/post.go](../service/post.go) 的 `checkAuthor`、`loadPublishTarget`；[repository/post.go](../repository/post.go) 的 `FindForAuth`；[service/post_test.go](../service/post_test.go) 的 `TestPublishPost`、`TestUpdatePostVisibility`、`TestDeletePostVisibility`；提交 `07e810a` 与 3.3 未提交改动。
+
+## 2026-12-02 UPDATE 影响行数为 0 ≠ 没有变化
+
+- **现象**：更新接口偶尔返回 404，作者确认自己没删过文章；也有人以为「提交的值和数据库一样，所以影响 0 行」。两种理解都不对。
+
+- **影响**：如果按「0 行 = 值没变，可以当成功」处理，会把并发软删后的更新伪装成 200；如果按「0 行 = 数据库故障」处理，又会返回 500。状态码和实际结果对不上。
+
+- **原因**：PostgreSQL 的 `UPDATE` 返回的是**匹配到的行数**，即使新旧值完全相同也会写一个新版本并计 1（MySQL 默认才是 changed rows 语义）。影响 0 行只说明预查询之后这一行不再满足 `WHERE`：
+
+  ```sql
+  -- 0 行意味着：行不存在、已软删，或 user_id 已经不是当前用户（预查询之后的 TOCTOU）
+  UPDATE posts SET title = $1
+  WHERE id = $2 AND user_id = $3 AND deleted_at IS NULL;
+  ```
+
+- **解法**：`WHERE` 里的所有权/删除条件是并发正确性的真正防线；预查询只负责给出友好状态码。0 行按上下文处理：
+
+  - 更新/删除：直接 `ErrPostNotFound`（文章已被并发删除或易主）；
+  - 发布：重读一次，若已 `published` 视为幂等成功（别人先发布了），否则 404（被删了）。
+
+  ```go
+  rows, err := s.posts.Publish(ctx, postID, userID)
+  if err != nil {
+      return err
+  }
+  if rows == 1 {
+      return nil
+  }
+  // rows == 0：重读判断是「别人先发布」还是「文章被删」
+  post, err = s.loadPublishTarget(ctx, postID, userID)
+  ```
+
+  另外，本项目没有转让作者的接口，「易主」只是防御性考虑；真正会发生的竞争是并发软删。
+
+- **怎么提前发现**：并发测试必须循环多轮，并在查询和写入之间用另一条连接制造删除（GORM 查询回调），断言 `RowsAffected == 0` 的分支返回 404 而不是 500。
+
+- **关联**：上文「2026-12-01 并发更新丢字段（lost update）」——同一段更新逻辑的另一个坑（整行写回）；[service/post_test.go](../service/post_test.go) 的 `TestUpdatePostConcurrent`、`TestDeletePostConcurrentDelete`、`TestPublishPostConcurrent`；[adversarial-checklist.md](adversarial-checklist.md) 的并发项。
+
+## 2026-12-02 公开读路径未收口：草稿可读、列表全量拉 content
+
+- **现象**：公开列表 `GET /posts` 能返回 `draft`；列表每条都带完整 `content`，数据量大时响应体线性膨胀。收紧成只读 published 后，10 个 service 测试和 11 个 handler 测试集体失败——它们的夹具默认创建的是草稿。
+
+  ```text
+  # 收紧前：列表里的 status 可能是 draft
+  {"id":3,"title":"草稿","content":"..."}
+
+  # 收紧后：列表八字段摘要，不含 content
+  {"id":3,"title":"...","status":"published","view_count":12,...}
+  ```
+
+- **影响**：草稿内容泄露给匿名用户；列表响应随正文大小和条数线性增长，10 万行时既占带宽又占内存。
+
+- **原因**：handler 一直复用「查全部」的 repository 方法，没有 `status` 过滤；查询用 `Select *`，把正文也读了出来。测试夹具沿用迭代 1 的「创建即草稿」假设，没有随可见性规则更新。
+
+- **解法**：公开入口统一走 repository 的公开方法，列表只取摘要列：
+
+  ```go
+  // repository：公开读
+  r.db.WithContext(ctx).
+      Where("status = ?", models.PostStatusPublished).
+      Preload("User", selectUserPublic).
+      Find(&posts)
+
+  // 列表只 Select 摘要列，不读 content
+  Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at")
+  ```
+
+  响应改用八字段 `postSummaryResponse`（id/title/user_id/username/status/view_count/created_at/updated_at），详情接口才返回 `content`。评论的存在性检查也从「任何文章」改为 `FindPublishedByID`。夹具统一改为创建后置为 `published`。
+
+- **怎么提前发现**：列表测试断言响应不含 `content`、只含 published；repository 测试断言摘要字段为空、`User` 只加载 id/username；数据量验收时用 `EXPLAIN (ANALYZE, BUFFERS)` 和响应字节数观察。
+
+- **关联**：[repository/post.go](../repository/post.go) 的 `ListPublished`、`FindPublishedByID`；[handlers/post_dto.go](../handlers/post_dto.go) 的 `postSummaryResponse`；[repository/post_test.go](../repository/post_test.go) 的 `TestPostRepositoryListPublished`、`TestPostRepositoryListByAuthor`；[handlers/post_test.go](../handlers/post_test.go) 的 `TestListPostHandler`；提交 `c1f38f4`。
+
+## 2026-12-02 批量 UPDATE ... FROM (VALUES ...) 的占位符类型推断
+
+- **现象**：批量增加浏览量的 SQL 报类型错误；即使类型对了，拼出来的语句也可能是非法的：
+
+  ```text
+  ERROR: operator does not exist: bigint + text
+  UPDATE posts SET view_count = view_count + v.deltaFROM (VALUES ...) AS v(id, delta)WHERE ...
+  ```
+
+- **影响**：浏览量 flush 整批失败，计数无法落库；拼接错误会直接变成 500。
+
+- **原因**：`VALUES` 里不带类型标注的占位符被 PostgreSQL 推断成 `text`，`view_count + text` 没有对应运算符。字符串拼接又容易漏空格（`v.deltaFROM`、`IS NUL`）。此外空 map 没有提前返回，会拼出 `VALUES )` 这种非法 SQL。
+
+- **解法**：每个占位符显式 `?::bigint`，空 map 提前返回，SQL 常量分段拼接并保留空格：
+
+  ```go
+  if len(deltas) == 0 {
+      return nil
+  }
+
+  for id, delta := range deltas {
+      values = append(values, "(?::bigint, ?::bigint)")
+      args = append(args, int64(id), delta)
+  }
+
+  sql := "UPDATE posts SET view_count = view_count + v.delta " +
+      "FROM (VALUES " + strings.Join(values, ", ") + ") AS v(id, delta) " +
+      "WHERE posts.id = v.id AND posts.deleted_at IS NULL"
+  ```
+
+  这样一条语句更新全部文章，已删除的文章被 `deleted_at IS NULL` 自然跳过。
+
+- **怎么提前发现**：repository 集成测试覆盖三 ID 各自累加、第二批累加而非覆盖、软删跳过、不存在的 ID 忽略、空 map 不发 SQL、context 取消、连接池关闭。
+
+- **关联**：[repository/post.go](../repository/post.go) 的 `BatchIncrementViewCount`；[repository/post_test.go](../repository/post_test.go) 的 `TestPostRepositoryBatchIncrementViewCount`；提交 `c1f38f4`。
+
+## 2026-12-02 可选枚举字段：缺失 / null / 空串不是一回事
+
+- **现象**：创建文章时 `status` 默认为 `draft`，但最初实现用了评论的状态常量 `models.CommentStatusPending`，被 posts 表的 CHECK 约束拒绝；handler 也没映射新增的 `ErrInvalidStatus`，错误最终变成 500。同时 `status` 缺失、`"status":null`、`"status":""` 三种输入无法区分。
+
+  ```text
+  # 期望：缺失/null -> 201 draft；空串/未知值 -> 400 code=40001
+  ```
+
+- **影响**：合法请求可能被 `binding:"required"` 误挡；非法值落库失败返回 500；空串被当成「没传」静默变成 draft，掩盖客户端错误。
+
+- **原因**：可选字段用 `string` 表达不了「没传」，零值和显式空串混在一起；`binding:"required"` 又会把合法的缺省值挡掉。枚举常量直接复制粘贴自评论模块，没有对照 posts 的 CHECK。
+
+- **解法**：请求字段用 `*string`，nil 表示缺失或显式 null，指针指向 `""` 表示显式空串；service 统一校验：
+
+  ```go
+  postStatus := models.PostStatusDraft
+  if status != nil {
+      if *status != models.PostStatusDraft && *status != models.PostStatusPublished {
+          return nil, ErrInvalidStatus
+      }
+      postStatus = *status
+  }
+  ```
+
+  handler 补两个分支：`ErrInvalidInput -> 400/40000`，`ErrInvalidStatus -> 400/40001`（新增 `response.BusinessBadRequest`）。
+
+- **怎么提前发现**：表驱动测试覆盖缺失/null/draft/published 成功，空串/`archived`/`DRAFT` 返回 40001；handler 测试直接查库确认落库状态。
+
+- **关联**：[service/post.go](../service/post.go) 的 `Create`；[service/errors.go](../service/errors.go) 的 `ErrInvalidStatus`；[handlers/post.go](../handlers/post.go)；[handlers/post_dto.go](../handlers/post_dto.go)；[pkg/response/response.go](../pkg/response/response.go)；[service/post_test.go](../service/post_test.go) 的 `TestCreatePostStatus`；[handlers/post_test.go](../handlers/post_test.go) 的 `TestCreatePostHandlerStatus`。
+
+  同类的错误映射问题：`Create` 创建后的回查曾把 `repository.ErrNotFound` 误映射成 `ErrCommentNotFound`（评论错误跑进文章 service），handler 认不出来会落到 500。修复后由 `TestCreatePostRequeryNotFound` 用 GORM 查询回调模拟回查 miss 来兜底。
+
 ## 2026-12-02 SIGTERM 直接切断在途请求（无优雅关闭）
 
 - **现象**：一个 900KB 的慢上传还在进行时对进程执行 `kill -TERM`，客户端立刻报错，进程被信号直接终止：
