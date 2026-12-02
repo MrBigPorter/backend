@@ -703,6 +703,38 @@ func TestPostRepositoryDelete(t *testing.T) {
 		if !errors.Is(err, repository.ErrNotFound) {
 			t.Fatalf("删除后 err = %v, 期望 ErrNotFound", err)
 		}
+
+		// 软删除：行还在，只是 deleted_at 有值。
+		var row models.Post
+		if err := conn.Unscoped().First(&row, post.ID).Error; err != nil {
+			t.Fatalf("软删除后数据行不应消失: %v", err)
+		}
+		if !row.DeletedAt.Valid {
+			t.Fatal("deleted_at 应有值")
+		}
+		if row.Title != "要删除的文章" {
+			t.Fatalf("软删除不应修改其他字段: title = %q", row.Title)
+		}
+	})
+
+	t.Run("删除后不能更新", func(t *testing.T) {
+		rows, err := repo.UpdateFields(context.Background(), post.ID, user.ID, map[string]any{
+			"title": "删除后更新",
+		})
+		if err != nil {
+			t.Fatalf("更新失败: %v", err)
+		}
+		if rows != 0 {
+			t.Fatalf("RowsAffected = %d, 期望 0", rows)
+		}
+
+		var row models.Post
+		if err := conn.Unscoped().First(&row, post.ID).Error; err != nil {
+			t.Fatalf("读取数据行失败: %v", err)
+		}
+		if row.Title != "要删除的文章" {
+			t.Fatalf("已删除文章被更新了: title = %q", row.Title)
+		}
 	})
 
 	t.Run("重复删除", func(t *testing.T) {

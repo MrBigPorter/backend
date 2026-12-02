@@ -174,7 +174,7 @@ func (r *postRepository) FindForAuth(ctx context.Context, id uint) (*models.Post
 func (r *postRepository) UpdateFields(ctx context.Context, id, userID uint, updates map[string]any) (int64, error) {
 	res := r.db.WithContext(ctx).
 		Model(&models.Post{}).
-		Where("id = ? AND user_id = ?", id, userID).
+		Where("id = ? AND user_id = ? AND deleted_at IS NULL ", id, userID).
 		Updates(updates)
 	return res.RowsAffected, res.Error
 }
@@ -183,7 +183,7 @@ func (r *postRepository) UpdateFields(ctx context.Context, id, userID uint, upda
 // 是为了防止判断之后文章易主。
 func (r *postRepository) Delete(ctx context.Context, id, userID uint) (int64, error) {
 	res := r.db.WithContext(ctx).
-		Where("id = ? AND user_id = ?", id, userID).
+		Where("id = ? AND user_id = ? AND deleted_at IS NULL", id, userID).
 		Delete(&models.Post{})
 	return res.RowsAffected, res.Error
 }
