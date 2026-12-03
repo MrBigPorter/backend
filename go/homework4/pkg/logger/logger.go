@@ -100,6 +100,13 @@ func FromContext(ctx context.Context) *slog.Logger {
 	return slog.Default()
 }
 
+// FromContextIfPresent 只在 context 里确实存了 logger 时返回，否则返回 nil。
+// FromContext 的回退会掩盖「请求有没有带 logger」，需要区分时用这个。
+func FromContextIfPresent(ctx context.Context) *slog.Logger {
+	l, _ := ctx.Value(ctxKey{}).(*slog.Logger)
+	return l
+}
+
 // Discard 返回一个什么也不输出的 logger，测试里用它避免日志刷屏。
 func Discard() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))

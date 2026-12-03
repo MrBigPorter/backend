@@ -2,6 +2,8 @@ package db_test
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"strings"
@@ -16,6 +18,14 @@ import (
 )
 
 func openTestDB(t *testing.T, level slog.Level) (*gorm.DB, *bytes.Buffer) {
+	t.Helper()
+
+	conn, buf, _ := openTestDBWithLogger(t, level)
+	return conn, buf
+}
+
+// openTestDBWithLogger 额外返回底层 logger，用来构造“请求 logger”放进 context。
+func openTestDBWithLogger(t *testing.T, level slog.Level) (*gorm.DB, *bytes.Buffer, *slog.Logger) {
 	t.Helper()
 
 	dsn := os.Getenv("TEST_DATABASE_URL")
@@ -33,7 +43,7 @@ func openTestDB(t *testing.T, level slog.Level) (*gorm.DB, *bytes.Buffer) {
 	if err != nil {
 		t.Fatalf("连接测试库失败: %v", err)
 	}
-	return conn, &buf
+	return conn, &buf, l
 }
 
 func TestWithSlogLoggerParameterizedSQL(t *testing.T) {
@@ -87,6 +97,95 @@ func TestWithSlogLoggerError(t *testing.T) {
 
 	if out := buf.String(); !strings.Contains(out, "level=ERROR") {
 		t.Fatalf("SQL 错误没有记 ERROR: %s", out)
+	}
+}
+
+// context 里带了请求 logger 时，SQL 日志必须用那份 logger，从而带上 request_id。
+func TestSQLLogUsesRequestLogger(t *testing.T) {
+	conn, buf, base := openTestDBWithLogger(t, slog.LevelInfo)
+
+	reqLog := base.With("request_id", "trace-5-7")
+	ctx := logger.WithContext(context.Background(), reqLog)
+
+	var n int64
+	if err := conn.WithContext(ctx).Table("pg_class").Where("oid = ?", int64(987654321)).Count(&n).Error; err != nil {
+		t.Fatalf("查询失败: %v", err)
+	}
+
+	out := buf.String()
+	for _, want := range []string{"request_id=trace-5-7", "component=gorm", "oid = $1"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("SQL 日志缺少 %q: %s", want, out)
+		}
+	}
+	if strings.Contains(out, "987654321") {
+		t.Fatalf("SQL 日志泄露了真实参数值: %s", out)
+	}
+}
+
+// context 里没有请求 logger 时，回退到构造时的全局 logger，不能打 request_id。
+func TestSQLLogFallsBackWithoutRequestLogger(t *testing.T) {
+	conn, buf, _ := openTestDBWithLogger(t, slog.LevelInfo)
+
+	var n int64
+	if err := conn.Table("pg_class").Where("oid = ?", int64(987654321)).Count(&n).Error; err != nil {
+		t.Fatalf("查询失败: %v", err)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "component=gorm") {
+		t.Fatalf("兜底日志缺少 component=gorm: %s", out)
+	}
+	if strings.Contains(out, "request_id=") {
+		t.Fatalf("没有请求上下文却打出了 request_id: %s", out)
+	}
+}
+
+// 客户端断开 / 请求超时都必须让 SQL 随 context 取消，而不是继续跑满。
+func TestQueryCanceledByContext(t *testing.T) {
+	cases := []struct {
+		name    string
+		prepare func() (context.Context, context.CancelFunc)
+		wantErr error
+	}{
+		{
+			name: "客户端断开 context.Canceled",
+			prepare: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				time.AfterFunc(100*time.Millisecond, cancel)
+				return ctx, cancel
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "请求超时 DeadlineExceeded",
+			prepare: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 100*time.Millisecond)
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, _ := openTestDB(t, slog.LevelInfo)
+			ctx, cancel := tc.prepare()
+			defer cancel()
+
+			start := time.Now()
+			err := conn.WithContext(ctx).Exec("SELECT pg_sleep(1)").Error
+			elapsed := time.Since(start)
+
+			if err == nil {
+				t.Fatal("context 取消后查询仍然成功返回")
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v，期望 %v", err, tc.wantErr)
+			}
+			if elapsed > 600*time.Millisecond {
+				t.Fatalf("耗时 %v，查询没有随 context 及时取消", elapsed)
+			}
+		})
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"blog/config"
 )
@@ -16,9 +17,10 @@ func TestBuildWiresDependencies(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	cfg := &config.Config{
-		Env:         "prod", // 用 release 模式，避免 gin debug 输出
-		DatabaseURL: dsn,
-		JWTSecret:   "test-secret",
+		Env:            "prod", // 用 release 模式，避免 gin debug 输出
+		DatabaseURL:    dsn,
+		JWTSecret:      "test-secret",
+		RequestTimeout: 3 * time.Second, // 零值会立刻超时，正常配置由 config.Load 兜底
 	}
 
 	d, err := build(cfg, log, slog.LevelInfo)

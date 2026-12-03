@@ -35,7 +35,8 @@ func RequireAuth(db *gorm.DB, secret string) gin.HandlerFunc {
 
 		// 3. 只查 token_version 一列：鉴权只需要比对版本，不需要整行用户数据。
 		var user models.User
-		err = db.Select("token_version").First(&user, claims.UserID).Error
+		// WithContext 把请求 context 挂到这次查询上：超时/断连能取消 SQL，日志也能带上 request_id。
+		err = db.WithContext(ctx.Request.Context()).Select("token_version").First(&user, claims.UserID).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// 用户已被删除，这个 token 也随之失效。
 			response.Unauthorized(ctx, "登录已失效，请重新登录")

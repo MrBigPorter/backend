@@ -55,3 +55,9 @@
 5. **关闭**：`Close` 先 `close(ch)`，worker 把剩余任务执行完、`range` 结束、`close(done)`，`Close` 的 `<-done` 返回
 
 两个 channel 的分工：`ch` 搬运任务，`done` 通知「worker 已经下班」。
+
+## 5.7 GORM 请求级日志 `db/ctxLogger`
+
+- **解决什么**：SQL 日志由 `gorm.Open` 时的全局 logger 打，拿不到请求的 `request_id`；线上慢查询没法归到具体请求。同时查询必须挂 `WithContext`，否则超时/断开也取消不了 SQL。
+- **怎么做**：用 `ctxLogger` 包一层 `gormlogger.Interface`；`Trace` 里 `logger.FromContextIfPresent(ctx)` 有请求 logger 就 `NewSlogLogger(req.With("component","gorm"), cfg)` 重打，没有就回退 base；额外实现 `ParamsFilter` 转发给 base；所有仓储/鉴权查询显式 `db.WithContext(ctx)`。
+- **被问到怎么讲**：GORM 的 logger 在 `gorm.Open` 时固定，context 是唯一「按请求变化」的通道；`ParamsFilter` 不在 `Interface` 里，GORM 用类型断言找它，漏实现就会把真实参数值拼进 SQL；`WithContext` 既传 logger 又是查询取消的入口。

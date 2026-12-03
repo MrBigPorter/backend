@@ -5,14 +5,18 @@ import (
 	"blog/db"
 	"blog/middleware"
 	"blog/models"
+	applogger "blog/pkg/logger"
 	"blog/pkg/response"
 	"blog/pkg/token"
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +43,13 @@ type apiResponse struct {
 // `go test ./...` 会并行跑 service / handlers 包，它们各自 TRUNCATE 自己的表，
 // 用独立 schema 就不会互相清数据。
 func newTestDB(tb testing.TB) *gorm.DB {
+	tb.Helper()
+
+	return newTestDBWithLogger(tb, nil)
+}
+
+// newTestDBWithLogger 可选传入应用 logger：schema 作用域内的连接会把 SQL 日志写进它。
+func newTestDBWithLogger(tb testing.TB, l *slog.Logger) *gorm.DB {
 	tb.Helper()
 
 	dsn := os.Getenv("TEST_DATABASE_URL")
@@ -68,12 +79,18 @@ func newTestDB(tb testing.TB) *gorm.DB {
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
 
-	conn, err := db.New(u.String())
+	var opts []db.Option
+	if l != nil {
+		opts = append(opts, db.WithSlogLogger(l, slog.LevelInfo))
+	}
+	conn, err := db.New(u.String(), opts...)
 	if err != nil {
 		tb.Fatalf("连接测试数据库失败: %v", err)
 	}
-	// 压测时 GORM 默认会打印每条 SQL，几万行会淹没基准结果。
-	conn.Logger = logger.Discard
+	if l == nil {
+		// 压测时 GORM 默认会打印每条 SQL，几万行会淹没基准结果。
+		conn.Logger = logger.Discard
+	}
 	if err := conn.AutoMigrate(&models.User{}); err != nil {
 		tb.Fatalf("迁移测试表失败: %v", err)
 	}
@@ -179,6 +196,56 @@ func TestRequireAuthPass(t *testing.T) {
 	}
 	if resp.Data["username"] != user.Username {
 		t.Fatalf("username = %v, 期望 %q", resp.Data["username"], user.Username)
+	}
+}
+
+// 带固定 X-Request-ID 请求：鉴权查询的 SQL 日志必须跟着同一个 request_id。
+func TestRequireAuthSQLLogCarriesRequestID(t *testing.T) {
+	var buf bytes.Buffer
+	l, err := applogger.New(applogger.Options{Level: slog.LevelInfo, Format: "text", Writer: &buf})
+	if err != nil {
+		t.Fatalf("创建 logger 失败: %v", err)
+	}
+
+	conn := newTestDBWithLogger(t, l)
+	user := createUser(t, conn, "porter", 1)
+	raw, _, err := token.Sign(testSecret, user.ID, user.TokenVersion, user.Username)
+	if err != nil {
+		t.Fatalf("签发 token 失败: %v", err)
+	}
+	buf.Reset() // 丢掉建表、造用户阶段的 SQL 日志
+
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(middleware.RequestID())
+	engine.Use(middleware.AccessLog(l))
+	engine.Use(middleware.RequireAuth(conn, testSecret))
+	engine.GET("/me", func(c *gin.Context) {
+		response.Ok(c, nil)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/me", nil)
+	req.Header.Set("X-Request-ID", "trace-5-7-auth")
+	req.Header.Set("Authorization", "Bearer "+raw)
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d，期望 200，响应: %s", rec.Code, rec.Body.String())
+	}
+
+	var sqlLine string
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(line, "SQL executed") {
+			sqlLine = line
+			break
+		}
+	}
+	if sqlLine == "" {
+		t.Fatalf("没有 SQL 日志: %s", buf.String())
+	}
+	if !strings.Contains(sqlLine, "request_id=trace-5-7-auth") {
+		t.Fatalf("SQL 日志没有带上请求的 request_id: %s", sqlLine)
 	}
 }
 
