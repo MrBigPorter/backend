@@ -179,6 +179,72 @@ db_conn_max_idle_time: "0s"
 			wantErr: "db_conn_max_idle_time",
 		},
 		{
+			name: "请求超时为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+request_timeout: "0s"
+`,
+			wantErr: "request_timeout",
+		},
+		{
+			name: "请求超时等于关闭等待时间",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+request_timeout: "10s"
+`,
+			wantErr: "request_timeout",
+		},
+		{
+			name: "浏览量 flush 周期为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+view_flush_interval: "0s"
+`,
+			wantErr: "view_flush_interval",
+		},
+		{
+			name: "浏览量 flush 超时为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+view_flush_timeout: "0s"
+`,
+			wantErr: "view_flush_timeout",
+		},
+		{
+			name: "flush 批量为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+view_flush_batch_size: 0
+`,
+			wantErr: "view_flush_batch_size",
+		},
+		{
+			name: "日志队列容量为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+log_queue_size: 0
+`,
+			wantErr: "log_queue_size",
+		},
+		{
 			name: "合法 prod",
 			env:  "prod",
 			body: `
@@ -284,5 +350,71 @@ jwt_secret: "`+devJWTSecret+`"
 	}
 	if cfg.DBConnMaxIdleTime != 90*time.Second {
 		t.Fatalf("DBConnMaxIdleTime = %s，期望 90s", cfg.DBConnMaxIdleTime)
+	}
+}
+
+// 请求超时与后台批处理参数缺省时也要有默认值。
+func TestLoadTaskDefaults(t *testing.T) {
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if cfg.RequestTimeout != 3*time.Second {
+		t.Fatalf("RequestTimeout = %s，期望 3s", cfg.RequestTimeout)
+	}
+	if cfg.ViewFlushInterval != 5*time.Second {
+		t.Fatalf("ViewFlushInterval = %s，期望 5s", cfg.ViewFlushInterval)
+	}
+	if cfg.ViewFlushTimeout != 2*time.Second {
+		t.Fatalf("ViewFlushTimeout = %s，期望 2s", cfg.ViewFlushTimeout)
+	}
+	if cfg.ViewFlushBatchSize != 500 {
+		t.Fatalf("ViewFlushBatchSize = %d，期望 500", cfg.ViewFlushBatchSize)
+	}
+	if cfg.LogQueueSize != 1024 {
+		t.Fatalf("LogQueueSize = %d，期望 1024", cfg.LogQueueSize)
+	}
+}
+
+// 五个新参数都要能被环境变量覆盖。
+func TestLoadTaskEnvOverride(t *testing.T) {
+	t.Setenv("REQUEST_TIMEOUT", "2s")
+	t.Setenv("VIEW_FLUSH_INTERVAL", "7s")
+	t.Setenv("VIEW_FLUSH_TIMEOUT", "1500ms")
+	t.Setenv("VIEW_FLUSH_BATCH_SIZE", "20")
+	t.Setenv("LOG_QUEUE_SIZE", "8")
+
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if cfg.RequestTimeout != 2*time.Second {
+		t.Fatalf("RequestTimeout = %s，期望 2s", cfg.RequestTimeout)
+	}
+	if cfg.ViewFlushInterval != 7*time.Second {
+		t.Fatalf("ViewFlushInterval = %s，期望 7s", cfg.ViewFlushInterval)
+	}
+	if cfg.ViewFlushTimeout != 1500*time.Millisecond {
+		t.Fatalf("ViewFlushTimeout = %s，期望 1500ms", cfg.ViewFlushTimeout)
+	}
+	if cfg.ViewFlushBatchSize != 20 {
+		t.Fatalf("ViewFlushBatchSize = %d，期望 20", cfg.ViewFlushBatchSize)
+	}
+	if cfg.LogQueueSize != 8 {
+		t.Fatalf("LogQueueSize = %d，期望 8", cfg.LogQueueSize)
 	}
 }

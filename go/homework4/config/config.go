@@ -23,6 +23,13 @@ type Config struct {
 	DBMaxIdleConns    int           `mapstructure:"db_max_idle_conns"`
 	DBConnMaxLifetime time.Duration `mapstructure:"db_conn_max_lifetime"`
 	DBConnMaxIdleTime time.Duration `mapstructure:"db_conn_max_idle_time"`
+
+	// 请求超时、后台批处理与日志队列参数
+	RequestTimeout     time.Duration `mapstructure:"request_timeout"`
+	ViewFlushInterval  time.Duration `mapstructure:"view_flush_interval"`
+	ViewFlushTimeout   time.Duration `mapstructure:"view_flush_timeout"`
+	ViewFlushBatchSize int           `mapstructure:"view_flush_batch_size"`
+	LogQueueSize       int           `mapstructure:"log_queue_size"`
 }
 
 func Load() (*Config, error) {
@@ -61,10 +68,20 @@ func Load() (*Config, error) {
 	v.SetDefault("jwt_secret", "dev-secret-change-me-at-least-32-bytes")
 	v.SetDefault("log_level", "info")
 	v.SetDefault("log_format", "text")
+
+	//连接池
 	v.SetDefault("db_max_open_conns", 25)        //MaxOpen < 1 → 启动失败
 	v.SetDefault("db_max_idle_conns", 10)        //MaxIdle < 0 || MaxIdle > MaxOpen → 启动失败
 	v.SetDefault("db_conn_max_lifetime", "30m")  //MaxLifetime <= 0 → 启动失败
 	v.SetDefault("db_conn_max_idle_time", "10m") //MaxIdleTime <= 0 → 启动失败
+
+	// 请求超时与后台任务参数
+	v.SetDefault("request_timeout", "3s")
+	v.SetDefault("view_flush_interval", "5s")
+	v.SetDefault("view_flush_timeout", "2s")
+	v.SetDefault("view_flush_batch_size", 500)
+	v.SetDefault("log_queue_size", 1024)
+
 	// 3. 环境变量覆盖：DATABASE_URL 对应 database_url
 	v.AutomaticEnv()
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
@@ -88,6 +105,7 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("port 必须在 1-65535 之间，当前 %d", cfg.Port)
 	}
 
+	// 数据库连接池
 	if cfg.DBMaxOpenConns < 1 {
 		return nil, fmt.Errorf("db_max_open_conns 必须大于 0，当前 %d", cfg.DBMaxOpenConns)
 	}
@@ -99,6 +117,24 @@ func Load() (*Config, error) {
 	}
 	if cfg.DBConnMaxIdleTime <= 0 {
 		return nil, fmt.Errorf("db_conn_max_idle_time 必须大于 0，当前 %s", cfg.DBConnMaxIdleTime)
+	}
+
+	// 请求超时与后台任务参数
+	if cfg.RequestTimeout <= 0 || cfg.RequestTimeout >= 10*time.Second {
+		// 10s 是优雅关闭等待时间；15s 的 HTTP WriteTimeout 更宽松，10s 校验已覆盖。
+		return nil, fmt.Errorf("request_timeout 必须在 (0, 10s) 之间，当前 %s", cfg.RequestTimeout)
+	}
+	if cfg.ViewFlushInterval <= 0 {
+		return nil, fmt.Errorf("view_flush_interval 必须大于 0，当前 %s", cfg.ViewFlushInterval)
+	}
+	if cfg.ViewFlushTimeout <= 0 {
+		return nil, fmt.Errorf("view_flush_timeout 必须大于 0，当前 %s", cfg.ViewFlushTimeout)
+	}
+	if cfg.ViewFlushBatchSize <= 0 {
+		return nil, fmt.Errorf("view_flush_batch_size 必须大于 0，当前 %d", cfg.ViewFlushBatchSize)
+	}
+	if cfg.LogQueueSize <= 0 {
+		return nil, fmt.Errorf("log_queue_size 必须大于 0，当前 %d", cfg.LogQueueSize)
 	}
 
 	// prod 的 yaml 里 database_url 是空字符串，会覆盖上面的默认值；
