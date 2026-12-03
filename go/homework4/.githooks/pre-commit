@@ -1,0 +1,5 @@
+#!/bin/sh
+# pre-commit：只检查本次提交涉及的 OpenSpec 变更测试矩阵。
+set -e
+PROJECT_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+exec "$PROJECT_ROOT/scripts/check-test-matrix.sh" --staged

@@ -5,10 +5,11 @@
 | 层 | 工具 | 测什么 | 何时写 |
 |---|---|---|---|
 | 单元 | 标准库 testing + 表驱动 | service 业务规则 | 写 service 时 |
+| 组合根 | 标准库 testing + `net.Listen` / `httptest` | `internal/app` 的启动顺序、结构检查、优雅关闭 | 改启动/关闭流程时 |
 | 集成 | httptest + 测试库 | 路由、中间件、状态码 | 每个接口 |
 | 迁移 | golang-migrate + information_schema | up/down/回填/索引 | 每个迁移文件 |
-| 并发 | `go test -race` + 多 goroutine | 计数器、日志队列、缓存 | 并发代码 |
-| 基准 | `go test -bench` + `b.RunParallel` | 中间件附加开销、热点查询 | 性能相关改动 |
+| 并发 | `go test -race` + 多 goroutine | 文章状态机与 repository 竞态（当前）；counter/logqueue（迭代 2 落地后）；缓存（迭代 3） | 并发代码 |
+| 基准 | `go test -bench` + `b.RunParallel` | 当前仅鉴权链路；热点查询基准待补 | 性能相关改动 |
 | 冒烟 | `go test -tags smoke ./smoke`（需先起服务） / Postman | 端到端业务流 | 每轮结束 |
 
 ## 二、测试环境与数据库约定
@@ -23,7 +24,7 @@
   export TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable'
   ```
 
-- 必须是 URL 形式。`handlers`、`middleware`、`migrations` 的 helper 会解析它并追加 `search_path`；`host=... user=...` 形式无法解析。
+- 必须是 URL 形式。`handlers`、`repository`、`middleware`、`migrations` 的 helper 会解析它并追加 `search_path`；`host=... user=...` 形式无法解析。
 - **绝不能指向开发库 `blog`**：测试会 `TRUNCATE` 表、`DROP SCHEMA`。
 - 只有环境变量为空时才 `t.Skip`；DSN 写错会直接 `t.Fatalf`，不会静默跳过。`go test` 显示 `ok` 不代表数据库用例真的跑了，用 `-v` 看 `SKIP`。
 
@@ -35,8 +36,14 @@
 |---|---|---|---|---|
 | service | `newTestAuthService` / `newTestPostService` / `newTestCommentService` | `public` | `migrations.Up` | 用例前后 `TRUNCATE comments, posts, users ...` |
 | handlers | `newTestEngine` | `handlers_test` | 删/建 schema 后 `migrations.Up` | 同上 |
+| repository | `newTestEnv` | `repository_test` | 删/建 schema 后 `migrations.Up` | 同上 |
 | middleware | `newTestDB` | `middleware_test` | `CREATE SCHEMA IF NOT EXISTS` + `AutoMigrate(users)` | `TRUNCATE users ...` |
 | migrations | `setupMigrationSchema` | `migrations_test` | 删/建 schema 后 `Up → Down 1 → Up` | `DROP SCHEMA ... CASCADE` |
+| internal/app | `testDSNWithSchema` | `app_test` | 删/建 schema 后按需 `migrations.Up` | `DROP SCHEMA ... CASCADE` |
+
+- `internal/app` 的 `serve` 用例不连库：用 `net.Listen("tcp", "127.0.0.1:0")` 拿随机端口，验证取消 ctx 后在途请求仍能完成、Listener 错误会向上返回。`Run` 只测试错误返回（非法 `CONFIG_ENV`、非法日志配置），不启动 HTTP。
+- `internal/app` 的结构检查与装配用例需要 `TEST_DATABASE_URL`，复用独立 `app_test` schema；缺 `status`/`view_count`/`deleted_at` 列的用例只在 `app_test` 里 `DROP COLUMN ... CASCADE`。
+- `make test-unit` 只跑 `./config ./pkg/...`，不包含 `internal/app`；本地验证用 `go test -race ./internal/app`。`internal/app` 的 `TestBuild*`/`TestCheck*` 在缺少 `TEST_DATABASE_URL` 时会 skip，加 `-v` 确认真的执行。
 
 - `schema_migrations` 也在各自 schema 里，所以迁移测试不会改到 `public` 的版本记录；middleware 用 AutoMigrate，没有这张表。
 - `db` 包只连库执行 `pg_class` 查询，不建表也不写数据，不参与 schema 隔离。
@@ -44,13 +51,13 @@
 
 ### 2.3 建表方式：以迁移为准
 
-- service / handlers / migrations 一律用 `migrations.Up`，和线上执行同一套 SQL；不要用 `AutoMigrate` 建 `users`、`posts`、`comments`，否则外键、索引、CHECK 会和迁移文件漂移。
-- handlers 和 migrations 每次先删/建 schema，避免旧的 AutoMigrate 结构混进迁移 SQL。
+- service / handlers / repository 一律用 `migrations.Up`，和线上执行同一套 SQL；不要用 `AutoMigrate` 建 `users`、`posts`、`comments`，否则外键、索引、CHECK 会和迁移文件漂移。
+- handlers、repository 和 migrations 每次先删/建 schema，避免旧的 AutoMigrate 结构混进迁移 SQL。
 - 唯一例外是 middleware：它只依赖 `users` 表，所以保留 `AutoMigrate(&models.User{})`。新测试如果用到 posts/comments，应改用 `migrations.Up` 并像 handlers 一样重建 schema，不要扩大这个例外。
 
 ### 2.4 清理策略
 
-- service / handlers：每个用例开始前 `TRUNCATE comments, posts, users RESTART IDENTITY CASCADE`，`t.Cleanup` 再清一次。`CASCADE` 处理外键，`RESTART IDENTITY` 让自增 ID 从 1 开始。
+- service / handlers / repository：每个用例开始前 `TRUNCATE comments, posts, users RESTART IDENTITY CASCADE`，`t.Cleanup` 再清一次。`CASCADE` 处理外键，`RESTART IDENTITY` 让自增 ID 从 1 开始。
 - middleware：只清 `users`。
 - migrations：不 `TRUNCATE`，直接删/建整个 schema，结束后 `DROP SCHEMA ... CASCADE`。
 - helper 里的 cleanup 错误是故意忽略的：故障注入用例会主动关掉连接池，这时清理失败是预期行为。
@@ -59,16 +66,25 @@
 
 ### 2.5 运行、跳过与排错
 
-- 完整命令：`TEST_DATABASE_URL='...' go test -race -count=1 ./...`。`-race` 必开，`-count=1` 避免使用缓存。
+- 完整命令：`TEST_DATABASE_URL='...' make test`（内部是 `go test -race -count=1 ./...`）。`-race` 必开，`-count=1` 避免使用缓存。
 - 包默认并行，正确性靠 schema 隔离，不靠串行。机器慢或日志太乱时可以加 `-p 1`，约定不变。
-- 没有数据库用例却显示 `ok`：检查环境变量是否为空，或加 `-v` 看是否 `SKIP`。`make test` 不带环境变量时同样会跳过。
+- `make test` 在缺少 `TEST_DATABASE_URL` 时**直接失败**并提示，不会假全绿；不依赖数据库的用例用 `make test-unit`（只跑 `./config ./pkg/...`）。
+- 直接执行 `go test ./...` 时数据库用例仍会 `t.Skip`，看到 `ok` 不代表跑了数据库用例；加 `-v` 查 `SKIP`。
 - 常见问题：
   - 旧 schema 残留：handlers/migrations 每次重建；middleware 的 `CREATE IF NOT EXISTS` 不会删旧结构，`public` 也一直保留。结构异常时手动 `DROP SCHEMA middleware_test CASCADE`，或重建 `blog_test`。
   - 修改已执行过的迁移不会自动重跑，需要重置对应 schema。
   - 迁移 `dirty=true`：后续 `up` 都会失败。先修 SQL，再用 `cmd/migrate force <version>` 修正（对测试库执行时加 `DATABASE_URL="$TEST_DATABASE_URL"`，scoped schema 要使用带 `search_path` 的 DSN），或者直接删/建 schema。
-- 手动查看：`\dt public.*`、`\dt handlers_test.*`、`\dt middleware_test.*`、`\dt migrations_test.*`，以及对应 schema 里的 `schema_migrations`。
+- 手动查看：`\dt public.*`、`\dt handlers_test.*`、`\dt repository_test.*`、`\dt middleware_test.*`、`\dt migrations_test.*`，以及对应 schema 里的 `schema_migrations`。
 
-### 2.6 其它测试约定
+### 2.6 repository 层测试
+
+- `repository/` 用独立 schema `repository_test`，由 `newTestEnv` 删/建 schema 后跑正式迁移；与 service 的 `public`、handlers 的 `handlers_test` 并行跑也不会互相清表。
+- 每个 repository 方法都要求传 `ctx`。`TestPostRepositoryContextCanceled`、`TestCommentRepositoryContextCanceled` 传入已取消的 context，断言返回 `context.Canceled` 且不返回业务数据。
+- 公开方法约定：`ListPublished`、`FindPublishedByID` 只返回 `status='published'` 且未软删；列表按 `created_at DESC, id DESC`，空结果为 `[]`；草稿、软删、他人数据一律不可见。`ListByAuthor`、`FindByIDForAuthor` 按 `user_id` 过滤并包含草稿。新增方法同样要覆盖 context 取消与连接池关闭。
+- `TestUserQueryOnlySelectsPublicColumns` 用 `db.WithSlogLogger` + `bytes.Buffer` 捕获 SQL：文章和评论的作者查询必须出现 `username`，不能出现 `password`、`email`、`*`。第三个子用例故意用未加投影的 `Preload("User")`，断言检查函数能识别出 `SELECT *`，防止测试本身失效。
+- 数据库故障用例主动关闭连接池，断言错误原样上抛，不被误判成 404/403/400；唯一约束冲突仍保留 `23505`，由 service 映射成业务错误。
+
+### 2.7 其它测试约定
 
 - service 覆盖率目标 ≥ 70%；不带 `TEST_DATABASE_URL` 时数据库用例会 skip，覆盖率会虚低。
 - Redis 不可用时必须走「降级直查 DB」分支，并有测试覆盖（迭代 3 引入 Redis 后生效）。
@@ -98,27 +114,86 @@
 - 评论 handler：发表 201 与六字段（无 `status`/`deleted_at`）、伪造 `user_id`/`status` 被忽略；400/401/403/404/500 全矩阵；公开列表无 token 200、带坏 token 仍 200；旧 token 401；删除 200/403/404
 - 迁移：空库 up 后三张表、外键、索引、CHECK 齐全；已有库接管不丢数据；down 1 可回退；再 up 一致；未迁移时应用启动快速失败
 - request-id：合法入站值原样回显（响应头、响应体、日志一致）；未带时生成 32 位 hex 且两次不同；非法/超长/空格/尖括号/重复头被替换，响应头只有一个值
-- 结构化日志：`pkg/logger` 的级别/格式解析（非法值报错）、context 往返与回退、`Discard`、并发写 `-race`；访问日志 200 Info、4xx Warn、500 Error，字段含 method/path/status/latency/client_ip/size/request_id；handler 从 context 取到的 logger 带同一 rid；日志不含密码/token/Authorization/请求体
+- 结构化日志：`pkg/logger` 的级别/格式解析（非法值报错）、context 往返与回退、`Discard`；访问日志 200 Info、4xx Warn、500 Error，字段含 method/path/status/latency/client_ip/size/request_id；handler 从 context 取到的 logger 带同一 rid。日志敏感信息与异步并发写入在迭代 2 的 logqueue 用例中覆盖
 - 统一错误出口：未知路由 404/40400、已知路径错误方法 405/40500、panic 500/50000，均为统一 JSON 且带 `request_id`；panic 前已写响应时不重复写 body，panic 后 handler 只执行一次（验证 `Abort`）
 - GORM 日志：同一 slog handler，SQL 含 `$1` 占位符不含参数值；dev Info 输出快查询、prod Warn 静默快查询，`pg_sleep(0.25)` 记 Warn，失败记 Error
 - `23503` 映射：表驱动覆盖文章外键、用户外键、非 PG 错误；确定性 FK 竞态用例（临时 callback/trigger，不用 sleep）返回 404 而不是 500
 - 探针：DB 正常时 healthz 200；关闭 DB 后 healthz 503/50301；免鉴权，带坏 token 仍按探针处理
 - 优雅关闭：SIGTERM 后停止接收新请求、在途请求完成、进程 10s 内退出；`ErrServerClosed` 不记为错误
-- 冒烟：评论流程（发表、公开列表顺序、401、400、404、非作者 403、作者软删除、重复删除 404、删带评论文章 200）、healthz、Request-ID 回显、未知路由 404、错误方法 405
+- 冒烟：评论流程（发表、公开列表顺序、401、400、404、非作者 403、作者软删除、重复删除 404、删带评论文章 200）、healthz（200、坏 token 200、错误方法 405）、Request-ID 回显、未知路由 404、错误方法 405；503 需停库后单跑 `SMOKE_HEALTHZ_DOWN=1 go test -tags smoke -run TestHealthzDatabaseDown ./smoke`
 - 回归：迭代 0 全部用例；登录枚举与冒烟使用固定 `X-Request-ID`，避免响应体随生成值变化
 
 ### 迭代 2 — 文章生命周期
 
-- 状态机：draft 仅作者可见；发布后公开；非法 status 400；草稿不可评论
-- 软删除：删除后列表/详情不可见；作者不能更新已删文章；恢复流程（如实现）
-- 浏览量：100 个 goroutine 并发 +1 最终为 100（`-race`）；Ticker 落库正确；退出前 flush
-- 异步日志：投递条数 = 文件条数；队列满丢弃计数增长；close 后 worker 退出
-- 超时：慢接口 504；正常请求不受影响
-- 迁移：老数据 status 回填 published；down 删列（测试库）后再 up
+执行前提：`TEST_DATABASE_URL` 指向独立库 `blog_test`；各包 schema 隔离见 2.2；数据库用例不加 `t.Parallel()`；统一 `go test -race -count=1 ./...`，加 `-v` 确认没有 skip。以下「断言」均指测试中的显式断言，不是人工观察。
+
+**正例**
+
+- 创建：不带 `status` 或显式 `null` → 201 且落 `draft`；`published` 创建后直接公开；响应 9 个字段（`id/title/content/user_id/username/status/view_count/created_at/updated_at`）逐字段断言类型，无多余键
+- 发布：作者草稿 → 200 且 `status=published`；作者已发布重复 publish → 200 幂等，不重复写 `updated_at`
+- 公开读：列表/详情只返回 `published` 且未删，按 `created_at DESC, id DESC`；空列表 `[]`
+- 作者读：`/users/me/posts` 含自己的草稿与已发布，按 `created_at DESC, id DESC`，空 `[]`；`/users/me/posts/:id` 能读自己的草稿
+- 更新：只改 title / 只改 content / 两者都传；删除后行仍在且 `deleted_at` 非空
+- 评论回归：公开列表只含 `approved` 未删，`created_at ASC, id ASC`，空 `[]`
+- 浏览量：详情响应 `view_count = DB 值 + 进程内 pending`，flush 后仍等于总增量
+- 迁移：空库 up 建三列、两 CHECK、三索引；存量文章回填 `published`、新行默认 `draft`；up→down→up 一致
+- 基础组件单元：counter 100 goroutine × 1000 次求和；logqueue 投递数 = drain 数；config 默认值与环境变量覆盖
+
+**反例**
+
+- 可见性矩阵：草稿对非作者列表不含/详情 404；已发布非作者更新/删除/publish 403；已删一律 404；公开详情带作者 token 仍按公开语义返回
+- 坏输入：`status` 为 `archived`/空串/类型错误 400；id 为 0/负数/非数字/超大数 400 且不查库；请求体非 JSON、超长 title 400
+- 更新伪造 `user_id`/`status` 被忽略，作者与状态不变
+- 公开列表/详情、评论列表带无效或过期 token 仍 200
+- 非作者给 draft 发评论 404；对 draft/软删/不存在文章评论均 404
+- 重复删除 404；作者不能更新已删文章
+- 分页：`limit=2` 仍返回全量 —— 当前未实现分页，记录为迭代 3 遗留，不写成已支持
+
+**并发**
+
+- 20 goroutine 同时 publish 同一草稿：恰好一个 `RowsAffected=1`，全部 200，无 500
+- 100 goroutine 并发访问同一已发布详情：最终 `view_count` 增加 100（`-race`）
+- 两个 goroutine 同时更新同文章不同字段，50 轮：两个字段都是新值
+- 并发 delete 同一文章：一个 200、其余 404、无 500，评论行保留
+- 并发交叉（≥50 轮，屏障同步）：publish+delete、update+delete 不出现 500；delete 200 后最终 404；publish/update 返回 200 不得让已删文章复活
+- 评论创建与文章软删竞态：不 500；201 时评论不可通过已删文章接口访问；后续创建 404
+- logqueue 队列满：投递不阻塞、drop 计数增加；counter `-race` 无竞争
+
+**异常/故障**
+
+- 业务查询（publish/update/公开读/作者读/评论）连接池关闭 → 500/50000，不误判 404/401，响应不含 SQL
+- 鉴权查询故障 → 503/50301，不当作未登录返回 401
+- 浏览量 flush 失败：整批 `Add` 回加，下一周期重试成功，最终值不丢不重；flush 跳过已删文章
+- 超时与客户端断开：下游查询随 context 返回 `context.Canceled`/`DeadlineExceeded`；超时返回 504/50400 且只写一次响应
+- 异步日志：队列满时 5xx/panic 日志仍同步写出；`access_log_dropped_total` 按周期累计输出
+- 配置：`REQUEST_TIMEOUT <= 0`、`>= WriteTimeout(15s)` 或 `>= Shutdown(10s)`，以及非法 `LOG_LEVEL`/`LOG_FORMAT` 时启动失败
+
+**生命周期**
+
+- SIGTERM：在途慢请求完成、访问日志 drain、计数 `FlushAll`、退出码 0
+- SIGKILL 于 flush 周期内：重启后结构完好，计数为最后一次 flush 值、永不为负，丢失不超过一个周期（≤5s）
+- 队列关闭后 worker 退出、channel 不 panic；关闭等待超时（10s）后强制退出
+
+**数据量**
+
+- 10 万篇混合状态文章：公开列表命中 `idx_posts_status_created_at_id`、作者列表命中 `idx_posts_user_id_created_at_id`，`EXPLAIN (ANALYZE, BUFFERS)` 无 seq scan，耗时记录进 test-report
+- 公开列表与作者列表当前无分页，响应大小随数据量线性增长；`limit=2` 不生效，标为迭代 3 遗留
+
+**安全**
+
+- IDOR：用户 B 用 A 的 id 执行 PUT/DELETE/publish → 403/404，响应不泄露标题/内容；遍历 `/users/me/posts/:id` 读他人文章 → 404；公开详情带 A 的 token 读 A 的草稿 → 404
+- token：新接口对 `alg=none`、签名篡改、已过期、改密码前旧 token 均 401
+- SQL 注入：`title`/`content`/`id` 传 `' OR 1=1 --`、`'; DROP TABLE posts; --`，按业务错误处理、不 500、表结构不变（与迭代 3 搜索的 `%`/`_` 转义区分）
+- 日志：`grep -i 'password\|authorization\|token'` 无敏感值，不记录请求体
+- 响应：成功响应无 `password`；500 不泄露 SQL、连接串或堆栈
+
+已知边界：浏览量是近似计数（SIGKILL 丢 ≤5s）；000004 down 有损并连带删除已软删文章的评论；公开列表与作者列表分页未实现（迭代 3 落地）。
 
 ### 迭代 3 — 规模与查询
 
-- 分页：page=0/负数/size>100 归一化；total 正确；空页返回 `[]`
+- 公开列表分页：page=0/负数/size>100 归一化；total 正确；空页返回 `[]`
+- 作者列表分页：同样参数与信封；只统计本人未删除文章；非法参数 400 且不查库
+- 分页切换：迭代 2 的裸数组断言改为 `items`，作者列表同时从全量返回改为分页
 - 搜索：命中/不命中/大小写/`%` `_` 转义/SQL 注入串不报错
 - 缓存：首次 miss、第二次 hit；更新/删除失效；Redis 不可用降级不 500
 - 限流：第 N+1 次 429，窗口过后恢复
@@ -187,7 +262,7 @@ cases := []struct {
 }
 for _, tc := range cases {
 	t.Run(tc.name, func(t *testing.T) {
-		_, err := svc.Register(tc.username, "a@b.com", "123456")
+		_, err := svc.Register(context.Background(), tc.username, "a@b.com", "123456")
 		if !errors.Is(err, tc.wantErr) {
 			t.Fatalf("err = %v, want %v", err, tc.wantErr)
 		}
@@ -204,11 +279,12 @@ for _, tc := range cases {
 3. 建连接、执行 `migrations.Up`、`TRUNCATE`，让用例从空表开始（迁移失败用 `t.Fatalf`）；各包的 schema 与 middleware 的 AutoMigrate 例外见 2.2–2.4
 4. `t.Cleanup` 收尾，用例中途失败也能清
 
-参考 `newTestAuthService`（[service/auth_test.go:21](../service/auth_test.go#L21)）和 `newTestEngine`（[handlers/auth_test.go:40](../handlers/auth_test.go#L40)）。
+参考 `newTestAuthService`（[service/auth_test.go:31](../service/auth_test.go#L31)）和 `newTestEngine`（[handlers/auth_test.go:41](../handlers/auth_test.go#L41)）。
 
 ### 5.3 service 层：用真实数据库，不 mock
 
-- 直接 `db.New(TEST_DATABASE_URL)`，不 mock GORM：注册依赖唯一索引，mock 掉就测不到并发冲突
+- 直接 `db.New(TEST_DATABASE_URL)`，把 repository 注入 service，不 mock GORM：注册依赖唯一索引，mock 掉就测不到并发冲突
+- service 测试 helper 返回嵌入 service 的 fixture（如 `authTestEnv{*AuthService; db *gorm.DB}`），既保留 `svc.db` 造数据，也保留 `svc.Register(ctx, ...)` 这类调用点
 - 断言用 `errors.Is`，不比字符串
 - 并发用例：两个 goroutine 同时注册同名，`WaitGroup` 等齐后断言恰好 1 个成功、1 个 `ErrUsernameTaken`，再查 `COUNT(*)=1`；必须带 `-race`
 - 模拟数据库故障：从 `svc.db.DB()` 拿到 `*sql.DB` 后 `Close()`，断言返回错误而不是“可注册”
@@ -216,7 +292,7 @@ for _, tc := range cases {
 ### 5.4 handler 层：httptest 走完整链路
 
 - 文件用 `package handlers_test`：测试要 import `router`，而 `router` import `handlers`，用内部测试包会循环依赖
-- helper 按 main 的顺序组装 `db → service → handler → router.New`，测到的是真实路由与中间件
+- helper 按 `internal/app.build` 的顺序组装 `db → service → handler → router.New`，测到的是真实路由与中间件
 - 发请求不用起服务器：
 
 ```go
@@ -238,6 +314,7 @@ engine.ServeHTTP(w, req)
 
 ### 5.6 新增一个测试的步骤
 
+0. 先过 [adversarial-checklist.md](adversarial-checklist.md)：并发 100、数据 10 万、进程被 kill 三问，以及权限、坏输入、依赖故障等适用项；把结论写进对应 tasks，不适用项写明原因
 1. 选层：纯规则 → service；状态码/参数绑定/响应结构 → handler
 2. 复制最近的同类测试，按第四节改名
 3. 用 helper 拿依赖，表驱动列输入

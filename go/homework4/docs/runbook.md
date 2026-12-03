@@ -53,7 +53,7 @@ air
 [GIN-debug] Listening and serving HTTP on :8080
 ```
 
-> 若日志提示「数据库未迁移：请先执行 make migrate-up」，说明跳过迁移直接启动了应用。应用只校验表是否存在，不会自动建表。
+> 若日志提示「数据库未迁移：请先执行 make migrate-up」，说明跳过迁移直接启动了应用。应用只校验 `comments` 表以及 `posts` 的 `status`、`view_count`、`deleted_at` 列是否存在，不会自动建表。
 
 > 两种方式都会占用 8080。同时开会报 `bind: address already in use`，先停掉旧的：
 > `lsof -iTCP:8080 -sTCP:LISTEN` 找到 PID 后 `kill <pid>`。
@@ -91,7 +91,7 @@ curl -s -X POST http://localhost:8080/api/v1/login \
 
 成功响应带 `Cache-Control: no-store`，用 `curl -si` 可看到；token 用 `jq -r .data.token` 取出。错误码见 [errors.md](errors.md)。
 
-> `/healthz` 计划在迭代 1 提供（tasks 5.1，含数据库 ping）：`curl -si localhost:8080/healthz` 返回 200；数据库断开时返回 503/`50301`。实现后响应头与响应体都带同一个 `X-Request-ID`/`request_id`，可用 `curl -si -H 'X-Request-ID: trace-123' ...` 验证回显。
+> `/healthz` 已实现（迭代 1，tasks 5.1，含 2 秒数据库 ping）：`curl -si localhost:8080/healthz` 返回 200；数据库断开时返回 503/`50301`，响应不包含 SQL 或连接细节。响应头与响应体都带同一个 `X-Request-ID`/`request_id`，可用 `curl -si -H 'X-Request-ID: trace-123' ...` 验证回显。`/readyz` 的拆分留到迭代 6。
 
 ### 1.5 看日志
 
@@ -174,8 +174,10 @@ docker exec blog-db psql -U blog -d postgres -c "CREATE DATABASE blog_test;"
 
 ```bash
 TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
-  go test -race -count=1 ./...
+  make test
 ```
+
+`make test` 内部是 `go test -race -count=1 ./...`；缺少 `TEST_DATABASE_URL` 时会直接失败并提示，不会假全绿。不依赖数据库的用例用 `make test-unit`。
 
 预期：
 
@@ -189,15 +191,21 @@ ok  blog/handlers
 - `-count=1`：不用上次的缓存结果
 - DSN 必须是 **URL 形式**（handler 测试要解析它并追加 `search_path`），不要用 `host=... port=...` 那种
 
-### 2.3 没设置环境变量会怎样
+### 2.3 缺少环境变量会怎样
 
-不设 `TEST_DATABASE_URL` 时，测试不会失败，而是 **skip**：
+- 走 `make test`：缺少 `TEST_DATABASE_URL` 时直接失败并提示，不会执行测试：
 
-```
---- SKIP: TestRegister_Success (未设置 TEST_DATABASE_URL，跳过数据库测试)
-```
+  ```
+  TEST_DATABASE_URL 未设置，数据库用例会全部 skip；请指向独立测试库 blog_test
+  ```
 
-看到一片 SKIP 就是命令里漏了环境变量。
+- 直接执行 `go test ./...`：数据库用例仍会 **skip**，终端显示 `ok` 但没测数据库：
+
+  ```
+  --- SKIP: TestRegister_Success (未设置 TEST_DATABASE_URL，跳过数据库测试)
+  ```
+
+  看到一片 SKIP 就是命令里漏了环境变量；不依赖数据库的部分可以单独跑 `make test-unit`。
 
 ### 2.4 只跑某类用例
 
@@ -319,7 +327,7 @@ JWT_SECRET="$(openssl rand -base64 32)" \
 |---|---|---|
 | `CONFIG_ENV=prod` | 是（否则读 dev 配置） | 用开发默认值连本地 5433 |
 | `DATABASE_URL` | 是 | 连库失败，启动退出：`连接数据库失败: ...` |
-| `JWT_SECRET` | 是（目标 ≥32 字节；当前代码仅校验非空） | 为空时启动退出：`jwt_secret 不能为空` |
+| `JWT_SECRET` | 是（目标 ≥32 字节；prod 拒绝开发默认值，长度尚未校验） | 为空、或 prod 使用开发默认值时启动退出 |
 | `PORT` | 否 | 默认 8080，可用 `PORT=9000 ./blog` 覆盖 |
 
 > 二进制也要在**有 `config/` 目录的位置**运行（项目根目录，或把 `config/` 一起拷到二进制旁边），否则 `load config` 直接失败。
@@ -350,8 +358,8 @@ JWT_SECRET="$(openssl rand -base64 32)" \
 | 镜像 | 多阶段 Dockerfile，builder 编译 → 运行镜像非 root | 后续迭代 |
 | 容器编排 | compose 增加 `app` 服务，`depends_on: db healthy`，`docker compose logs -f app` | 后续迭代 |
 | 迁移 | golang-migrate 独立步骤：备份 → migrate up → 启 app；不再用 AutoMigrate | 迭代 1 已实现（`make migrate-*` / `cmd/migrate`） |
-| 探针 | `/healthz` 含 DB ping（迭代 1）；`/readyz` 拆分（迭代 6，与指标一起） | 计划：tasks 5.1 |
-| 关闭 | `signal.NotifyContext` + `http.Server.Shutdown`，在途请求上限 10s | 计划：tasks 8.1（当前仍 `r.Run`） |
+| 探针 | `/healthz` 含 2 秒 DB ping（迭代 1，已实现）；`/readyz` 拆分（迭代 6，与指标一起） | 已实现：tasks 5.1；`/readyz` 计划迭代 6 |
+| 关闭 | `signal.NotifyContext` + `http.Server.Shutdown`，在途请求上限 10s | 已实现：tasks 8.1（四个 HTTP 超时 + 10s Shutdown，先关 DB 后退出） |
 | 可观测 | Request-ID、结构化日志（迭代 1 已实现）、指标（迭代 6） | 指标计划：迭代 6 |
 | 密钥 | 来自平台 Secret，不进镜像、不进仓库 | 后续迭代 |
 
@@ -382,7 +390,7 @@ JWT_SECRET="$(openssl rand -base64 32)" \
 | `port is already allocated` / 5433 冲突 | 端口被占 | `lsof -iTCP:5433 -sTCP:LISTEN` 查占用 |
 | `bind: address already in use`（8080） | 旧的 `go run`/`air` 还在 | 杀掉旧进程再启动 |
 | `load config: jwt_secret 不能为空` | `CONFIG_ENV=prod` 但没给 `JWT_SECRET` | 注入随机值：`export JWT_SECRET="$(openssl rand -base64 32)"` |
-| 生产密钥太短 | 当前代码只校验非空，不会报错（既有文档偏差） | 启动前自行确认 ≥32 字节；代码校验留待后续迭代 |
+| 生产密钥太短 | 代码只拒绝开发默认值，不校验长度 | 启动前自行确认 ≥32 字节；长度校验留待后续迭代 |
 | `连接数据库失败` | `DATABASE_URL` 空或地址/密码错 | 检查连接串；本地确认 db 是 healthy |
 | `open config/config.*.yaml: no such file` | 不在项目根目录运行 | `cd` 回项目根目录，或把 `config/` 放二进制旁 |
 | 接口返回 404（`/healthz`） | 运行的是迭代 1 之前的旧二进制，或路由未注册 | 重新构建并启动；迭代 1 起应返回 200 |

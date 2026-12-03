@@ -1,0 +1,362 @@
+# 踩坑本
+
+记录项目中遇到的、值得下次先查的 bug。按时间倒序，最新在最上面。
+
+## 收录标准
+
+- 排查超过 30 分钟，或根因反直觉；
+- 与并发、环境、数据量相关，普通测试不容易发现；
+- 容易复发，下次遇到类似现象时应该先翻这里。
+
+普通拼写错误、一眼能看出的编译错误不记。团队式的 postmortem（影响范围、时间线、行动项）也不在这里写，那是另一套文档。
+
+## 条目模板
+
+```markdown
+## YYYY-MM-DD 标题
+
+- **现象**：报错或错误数据长什么样，附关键输出。
+- **影响**：哪些请求、数据或用户受影响。
+- **原因**：根因，必要时附最小代码 / SQL。
+- **解法**：改了什么，为什么这样改。
+- **怎么提前发现**：对应的测试、probe 或静态检查。
+- **关联**：测试文件、提交或 OpenSpec 变更。
+```
+
+## 2026-12-02 连接池无上限：1000 并发开始报错，10000 压垮 Docker 运行时
+
+- **现象**：用 100 / 1000 / 10000 并发压 publish、get、list 三个路径。100 全部成功；1000 开始出现连接失败；10000 直接把本地 colima 里的 dockerd 压垮，之后所有请求都是 `connection refused`，只能 `colima restart` 恢复。
+
+  ```text
+  publish n=1000   ok=939   fail=61
+  get     n=1000   ok=976   fail=24
+  list    n=1000   ok=885   fail=115
+  firstErr: failed to connect to `user=blog database=blog_test`:
+            127.0.0.1:5433: connect: connection refused
+  ```
+
+  同一台机器把池上限设为 20 后，10000 并发三个路径全部成功（publish 424ms、get 798ms、list 986ms），代价是请求排队。
+
+- **影响**：并发上来后客户端看到 500，而不是「等一会儿成功」；极端情况下数据库守护进程被连接风暴拖垮，同机其他容器一起受影响。100 的余量看起来很大，但 PG `max_connections=100`、`superuser_reserved_connections=3`，留给我们的大约只有 87 个槽位。
+
+- **原因**：`db.New` 没有设置连接池参数，`database/sql` 默认 `MaxOpenConns=0`（不限制）、`MaxIdleConns=2`。需要连接时它不停新建，超过 PG 上限后直接返回错误；并发越高，dial 风暴越猛。
+
+  ```go
+  // 旧写法：只有 gorm.Open，没有任何池参数
+  conn, err := gorm.Open(postgres.Open(databaseURL), &gorm.Config{Logger: gormLog})
+  ```
+
+  测试侧还有一个放大因素：`newTestPostService` 的 cleanup 只 `TRUNCATE`，不关闭 `sql.DB`，同一个进程里串行跑多个测试时，前一个池的空闲连接会一直占着 PG 槽位，失败率被抬高。
+
+- **解法**（已实施，对应任务 5.10）：给连接池加上限并走配置：
+
+  ```go
+  // db.WithPool 在 gorm.Open 之后作用于底层 sql.DB
+  sqlDB.SetMaxOpenConns(25)        // 默认值；PG max_connections=100，多实例按实例数分摊
+  sqlDB.SetMaxIdleConns(10)
+  sqlDB.SetConnMaxLifetime(30 * time.Minute)
+  sqlDB.SetConnMaxIdleTime(10 * time.Minute) // 空闲连接到期归还 PG 槽位
+  ```
+
+  参数通过 `DB_MAX_OPEN_CONNS` / `DB_MAX_IDLE_CONNS` / `DB_CONN_MAX_LIFETIME` / `DB_CONN_MAX_IDLE_TIME` 覆盖，启动时校验 `0 <= idle <= open`、`lifetime > 0`、`idle_time > 0`。测试 helper 的 cleanup 补了 `sqlDB.Close()`。压测时用 `STRESS_POOL` 对比「无上限失败」与「有上限排队」，不要长期留在仓库里。
+
+- **怎么提前发现**：压测至少覆盖 100 / 1000 两级，断言 0 失败；池命中上限时应表现为 `WaitCount` 增加、请求变慢，而不是返回错误。单测 `TestWithPoolSetsLimit`、`TestWithPoolQueuesConcurrentQueries` 覆盖上限生效与排队，`TestWithPoolStatsTrace`（`go test -v` 运行）直接打印 `Open/InUse/Idle/WaitCount` 的变化；配置侧由 `TestLoadPoolDefaults`、`TestLoadPoolEnvOverride` 与 `TestLoadValidation` 的非法值用例守门。同时观察 `pg_stat_activity` 连接数是否贴近 `max_connections`。
+
+- **关联**：[db/db.go](../db/db.go) 的 `WithPool`；[config/config.go](../config/config.go)；[service/post_test.go](../service/post_test.go) 的 `newTestPostService`；`openspec/changes/add-post-lifecycle/tasks.md` 的 5.10、6.1；[adversarial-checklist.md](adversarial-checklist.md) 的并发项。
+
+### 附：连接池是什么（第一次接触时的笔记）
+
+- **不是缓存**：缓存存查询结果，连接池存可复用的数据库连接；借到连接后仍然要执行 SQL。
+- **为什么建连接贵**：TCP 三次握手 + 数据库认证；PostgreSQL 每条连接还对应一个服务端后端进程，占几 MB 内存和进程槽位。每个请求都重建的话，100 QPS 就是每秒上百次握手和认证。
+- **一条因果链**：建连接贵 → 复用连接 → 必须有上限（否则并发把 PG 的 `max_connections` 打满）→ 上限满了排队 → 对外表现为延迟升高，而不是 503 雪崩。
+- **两量两时**：
+
+  | 参数 | 值 | 记法 | 理由 |
+  |---|---|---|---|
+  | `MaxOpenConns` | 25 | 最多几条 | PG 全局 100，按实例数分摊，留迁移/运维余量；`0` 表示无限制 |
+  | `MaxIdleConns` | 10 | 闲时留几条 | 保留热连接，避免用完就关、下次重连 |
+  | `ConnMaxLifetime` | 30m | 总寿命 | 链路上的空闲超时可能单方面断开连接，主动换掉 |
+  | `ConnMaxIdleTime` | 10m | 空闲寿命 | 空闲连接到期关闭，归还 PG 槽位 |
+
+- **池满与观测**：请求在池里排队，`WaitCount` 只增不减、`WaitDuration` 累计增长；采样能看到 `Open=3 InUse=3 Idle=0 WaitCount=6`（上限 3、9 个并发），活干完后收敛到 `Open=1 Idle=1`（只留 `MaxIdleConns` 条）。等太久由请求超时截成 504。
+- **事务与连接**：`Begin` 借走一条，`Commit`/`Rollback` 才归还；漏 rollback、`rows` 没 `Close` 都会一直占着连接。
+- **30 秒口述版**：`sql.DB` 本身就是连接池。建连接要握手、认证，PG 还要为每条连接起后端进程，所以请求借连接、用完归还。我们设了最多 25、闲时留 10、寿命 30 分钟、空闲 10 分钟回收；25 是按 PG 的 100 个全局连接除以实例数留余量算的。池满时请求排队，超过请求超时返回 504，而不是把数据库打崩。观测看 `Stats()` 的 `Open/InUse/Idle/WaitCount`。
+
+## 2026-12-02 非作者访问一律 403，泄漏草稿存在性
+
+- **现象**：非作者对一篇 `draft` 调用发布、更新或删除接口时返回 403；对不存在的 id 返回 404。攻击者可以据此枚举出哪些 id 是草稿。
+
+  ```text
+  PATCH /posts/7/publish  (B 的 token，7 是 A 的草稿)  -> 403 code=40300
+  PATCH /posts/99999/publish                           -> 404 code=40400
+  ```
+
+- **影响**：草稿的「存在性」被泄露。按规格，草稿对非作者应该伪装成 404；403 等于告诉对方「这篇存在，只是不给你看」。
+
+- **原因**：发布功能的预查询只取了 `id`、`user_id`，没有 `status`，无法区分「他人的已发布文章」和「他人的草稿」，于是所有非作者都被统一判成 403：
+
+  ```go
+  // 旧写法：预查询拿不到状态，只能一刀切
+  err := r.db.WithContext(ctx).
+      Select("id", "user_id").
+      First(&post, "id = ?", id).Error
+  ```
+
+  更新和删除也各写了一份 `if existing.UserID != userID { return ErrForbidden }`，三处规则不一致。
+
+- **解法**：预查询补上 `status`，抽出 `checkAuthor` 统一定义：
+
+  ```go
+  func (s *PostService) checkAuthor(post *models.Post, userID uint) error {
+      if post.UserID == userID {
+          return nil
+      }
+      if post.Status == models.PostStatusPublished {
+          return ErrForbidden // 已发布本来公开，403 不泄露额外信息
+      }
+      return ErrPostNotFound // 草稿/已删除一律 404，不暴露存在
+  }
+  ```
+
+  Update、Delete、Publish 三处都改为调用它，规则只有一份。
+
+  顺带一个易错点：`FindByIDForAuthor(ctx, postID, userID)` 两个参数都是 `uint`，调用时写成 `(ctx, userID, postID)` 编译不会报错，只会稳定返回 404。接口注释里的参数名当时也是反的。
+
+- **怎么提前发现**：可见性矩阵，逐行断言状态码：非作者读/改/删草稿 → 404，非作者改/删已发布 → 403，作者操作自己的草稿 → 200，已删除文章 → 404。
+
+- **关联**：[service/post.go](../service/post.go) 的 `checkAuthor`、`loadPublishTarget`；[repository/post.go](../repository/post.go) 的 `FindForAuth`；[service/post_test.go](../service/post_test.go) 的 `TestPublishPost`、`TestUpdatePostVisibility`、`TestDeletePostVisibility`；提交 `07e810a`、`df996dc`。
+
+## 2026-12-02 UPDATE 影响行数为 0 ≠ 没有变化
+
+- **现象**：更新接口偶尔返回 404，作者确认自己没删过文章；也有人以为「提交的值和数据库一样，所以影响 0 行」。两种理解都不对。
+
+- **影响**：如果按「0 行 = 值没变，可以当成功」处理，会把并发软删后的更新伪装成 200；如果按「0 行 = 数据库故障」处理，又会返回 500。状态码和实际结果对不上。
+
+- **原因**：PostgreSQL 的 `UPDATE` 返回的是**匹配到的行数**，即使新旧值完全相同也会写一个新版本并计 1（MySQL 默认才是 changed rows 语义）。影响 0 行只说明预查询之后这一行不再满足 `WHERE`：
+
+  ```sql
+  -- 0 行意味着：行不存在、已软删，或 user_id 已经不是当前用户（预查询之后的 TOCTOU）
+  UPDATE posts SET title = $1
+  WHERE id = $2 AND user_id = $3 AND deleted_at IS NULL;
+  ```
+
+- **解法**：`WHERE` 里的所有权/删除条件是并发正确性的真正防线；预查询只负责给出友好状态码。0 行按上下文处理：
+
+  - 更新/删除：直接 `ErrPostNotFound`（文章已被并发删除或易主）；
+  - 发布：重读一次，若已 `published` 视为幂等成功（别人先发布了），否则 404（被删了）。
+
+  ```go
+  rows, err := s.posts.Publish(ctx, postID, userID)
+  if err != nil {
+      return err
+  }
+  if rows == 1 {
+      return nil
+  }
+  // rows == 0：重读判断是「别人先发布」还是「文章被删」
+  post, err = s.loadPublishTarget(ctx, postID, userID)
+  ```
+
+  另外，本项目没有转让作者的接口，「易主」只是防御性考虑；真正会发生的竞争是并发软删。
+
+- **怎么提前发现**：并发测试必须循环多轮，并在查询和写入之间用另一条连接制造删除（GORM 查询回调），断言 `RowsAffected == 0` 的分支返回 404 而不是 500。
+
+- **关联**：上文「2026-12-01 并发更新丢字段（lost update）」——同一段更新逻辑的另一个坑（整行写回）；[service/post_test.go](../service/post_test.go) 的 `TestUpdatePostConcurrent`、`TestDeletePostConcurrentDelete`、`TestPublishPostConcurrent`；[adversarial-checklist.md](adversarial-checklist.md) 的并发项。
+
+## 2026-12-02 公开读路径未收口：草稿可读、列表全量拉 content
+
+- **现象**：公开列表 `GET /posts` 能返回 `draft`；列表每条都带完整 `content`，数据量大时响应体线性膨胀。收紧成只读 published 后，10 个 service 测试和 11 个 handler 测试集体失败——它们的夹具默认创建的是草稿。
+
+  ```text
+  # 收紧前：列表里的 status 可能是 draft
+  {"id":3,"title":"草稿","content":"..."}
+
+  # 收紧后：列表八字段摘要，不含 content
+  {"id":3,"title":"...","status":"published","view_count":12,...}
+  ```
+
+- **影响**：草稿内容泄露给匿名用户；列表响应随正文大小和条数线性增长，10 万行时既占带宽又占内存。
+
+- **原因**：handler 一直复用「查全部」的 repository 方法，没有 `status` 过滤；查询用 `Select *`，把正文也读了出来。测试夹具沿用迭代 1 的「创建即草稿」假设，没有随可见性规则更新。
+
+- **解法**：公开入口统一走 repository 的公开方法，列表只取摘要列：
+
+  ```go
+  // repository：公开读
+  r.db.WithContext(ctx).
+      Where("status = ?", models.PostStatusPublished).
+      Preload("User", selectUserPublic).
+      Find(&posts)
+
+  // 列表只 Select 摘要列，不读 content
+  Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at")
+  ```
+
+  响应改用八字段 `postSummaryResponse`（id/title/user_id/username/status/view_count/created_at/updated_at），详情接口才返回 `content`。评论的存在性检查也从「任何文章」改为 `FindPublishedByID`。夹具统一改为创建后置为 `published`。
+
+- **怎么提前发现**：列表测试断言响应不含 `content`、只含 published；repository 测试断言摘要字段为空、`User` 只加载 id/username；数据量验收时用 `EXPLAIN (ANALYZE, BUFFERS)` 和响应字节数观察。
+
+- **关联**：[repository/post.go](../repository/post.go) 的 `ListPublished`、`FindPublishedByID`；[handlers/post_dto.go](../handlers/post_dto.go) 的 `postSummaryResponse`；[repository/post_test.go](../repository/post_test.go) 的 `TestPostRepositoryListPublished`、`TestPostRepositoryListByAuthor`；[handlers/post_test.go](../handlers/post_test.go) 的 `TestListPostHandler`；提交 `c1f38f4`。
+
+## 2026-12-02 批量 UPDATE ... FROM (VALUES ...) 的占位符类型推断
+
+- **现象**：批量增加浏览量的 SQL 报类型错误；即使类型对了，拼出来的语句也可能是非法的：
+
+  ```text
+  ERROR: operator does not exist: bigint + text
+  UPDATE posts SET view_count = view_count + v.deltaFROM (VALUES ...) AS v(id, delta)WHERE ...
+  ```
+
+- **影响**：浏览量 flush 整批失败，计数无法落库；拼接错误会直接变成 500。
+
+- **原因**：`VALUES` 里不带类型标注的占位符被 PostgreSQL 推断成 `text`，`view_count + text` 没有对应运算符。字符串拼接又容易漏空格（`v.deltaFROM`、`IS NUL`）。此外空 map 没有提前返回，会拼出 `VALUES )` 这种非法 SQL。
+
+- **解法**：每个占位符显式 `?::bigint`，空 map 提前返回，SQL 常量分段拼接并保留空格：
+
+  ```go
+  if len(deltas) == 0 {
+      return nil
+  }
+
+  for id, delta := range deltas {
+      values = append(values, "(?::bigint, ?::bigint)")
+      args = append(args, int64(id), delta)
+  }
+
+  sql := "UPDATE posts SET view_count = view_count + v.delta " +
+      "FROM (VALUES " + strings.Join(values, ", ") + ") AS v(id, delta) " +
+      "WHERE posts.id = v.id AND posts.deleted_at IS NULL"
+  ```
+
+  这样一条语句更新全部文章，已删除的文章被 `deleted_at IS NULL` 自然跳过。
+
+- **怎么提前发现**：repository 集成测试覆盖三 ID 各自累加、第二批累加而非覆盖、软删跳过、不存在的 ID 忽略、空 map 不发 SQL、context 取消、连接池关闭。
+
+- **关联**：[repository/post.go](../repository/post.go) 的 `BatchIncrementViewCount`；[repository/post_test.go](../repository/post_test.go) 的 `TestPostRepositoryBatchIncrementViewCount`；提交 `c1f38f4`。
+
+## 2026-12-02 可选枚举字段：缺失 / null / 空串不是一回事
+
+- **现象**：创建文章时 `status` 默认为 `draft`，但最初实现用了评论的状态常量 `models.CommentStatusPending`，被 posts 表的 CHECK 约束拒绝；handler 也没映射新增的 `ErrInvalidStatus`，错误最终变成 500。同时 `status` 缺失、`"status":null`、`"status":""` 三种输入无法区分。
+
+  ```text
+  # 期望：缺失/null -> 201 draft；空串/未知值 -> 400 code=40001
+  ```
+
+- **影响**：合法请求可能被 `binding:"required"` 误挡；非法值落库失败返回 500；空串被当成「没传」静默变成 draft，掩盖客户端错误。
+
+- **原因**：可选字段用 `string` 表达不了「没传」，零值和显式空串混在一起；`binding:"required"` 又会把合法的缺省值挡掉。枚举常量直接复制粘贴自评论模块，没有对照 posts 的 CHECK。
+
+- **解法**：请求字段用 `*string`，nil 表示缺失或显式 null，指针指向 `""` 表示显式空串；service 统一校验：
+
+  ```go
+  postStatus := models.PostStatusDraft
+  if status != nil {
+      if *status != models.PostStatusDraft && *status != models.PostStatusPublished {
+          return nil, ErrInvalidStatus
+      }
+      postStatus = *status
+  }
+  ```
+
+  handler 补两个分支：`ErrInvalidInput -> 400/40000`，`ErrInvalidStatus -> 400/40001`（新增 `response.BusinessBadRequest`）。
+
+- **怎么提前发现**：表驱动测试覆盖缺失/null/draft/published 成功，空串/`archived`/`DRAFT` 返回 40001；handler 测试直接查库确认落库状态。
+
+- **关联**：[service/post.go](../service/post.go) 的 `Create`；[service/errors.go](../service/errors.go) 的 `ErrInvalidStatus`；[handlers/post.go](../handlers/post.go)；[handlers/post_dto.go](../handlers/post_dto.go)；[pkg/response/response.go](../pkg/response/response.go)；[service/post_test.go](../service/post_test.go) 的 `TestCreatePostStatus`；[handlers/post_test.go](../handlers/post_test.go) 的 `TestCreatePostHandlerStatus`。
+
+  同类的错误映射问题：`Create` 创建后的回查曾把 `repository.ErrNotFound` 误映射成 `ErrCommentNotFound`（评论错误跑进文章 service），handler 认不出来会落到 500。修复后由 `TestCreatePostRequeryNotFound` 用 GORM 查询回调模拟回查 miss 来兜底。
+
+## 2026-12-02 SIGTERM 直接切断在途请求（无优雅关闭）
+
+- **现象**：一个 900KB 的慢上传还在进行时对进程执行 `kill -TERM`，客户端立刻报错，进程被信号直接终止：
+
+  ```text
+  curl: (55) Send failure: Broken pipe
+  慢请求结束后 http=000
+  app 退出码=143（128+15）
+  日志里没有任何关闭记录
+  ```
+
+- **影响**：发布、滚动重启、`docker stop`、K8s 删除 Pod 都会发 SIGTERM；每次都会把在途请求硬切断，客户端看到连接重置或半截响应。请求可能已经写了一半数据库，也可能完全没执行，行为不可预期。
+
+- **原因**：`main` 直接阻塞在 `http.ListenAndServe`，没有注册信号处理。Go 进程对 SIGTERM 的默认行为是立即退出，监听套接字和在途连接随进程一起消失，`defer` 和清理逻辑都不会执行。
+
+  ```go
+  // 旧写法：进程收到 SIGTERM 时没有任何机会收尾
+  if err := r.Run(fmt.Sprintf(":%d", cfg.Port)); err != nil {
+      log.Fatal(err)
+  }
+  ```
+
+- **解法**：改用 `http.Server`，用 `signal.NotifyContext` 把 SIGINT/SIGTERM 转成 context 取消；`ListenAndServe` 放进 goroutine，主流程用 `select` 等「服务器报错」或「收到信号」；收到信号后调用 `Shutdown`（最多 10 秒）停止接收新请求并等待在途请求，返回后再关闭数据库连接池。`http.ErrServerClosed` 视为正常关闭。
+
+  ```go
+  ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+  defer stop()
+
+  serveErr := make(chan error, 1)
+  go func() { serveErr <- srv.ListenAndServe() }()
+
+  select {
+  case err := <-serveErr:
+      if !errors.Is(err, http.ErrServerClosed) { /* 启动失败，退出 */ }
+  case <-ctx.Done():
+      // 收到信号，走 Shutdown
+  }
+
+  shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+  defer cancel()
+  _ = srv.Shutdown(shutdownCtx)
+  _ = sqlDB.Close()
+  ```
+
+  修复后同一场景：请求正常完成（HTTP 201）、进程退出码 0，日志出现「收到退出信号，开始优雅关闭」→「server 已退出」。
+
+- **怎么提前发现**：按 [adversarial-checklist.md](adversarial-checklist.md) 的「生命周期」项做 probe：发一个限速的慢请求，在请求进行中 `kill -TERM`，断言在途请求完成且退出码为 0。普通单元测试覆盖不到，必须真起进程。演示脚本与二进制放在 `/tmp`，不入库；现已抽成 `internal/app/server.go` 的 `serve(ctx, srv, ln, ...)`，由 `internal/app/server_test.go` 覆盖取消与在途请求。
+
+- **关联**：[internal/app/server.go](../internal/app/server.go)、[internal/app/app.go](../internal/app/app.go)；[test-report.md](test-report.md) 第十四节 14.3；`openspec/changes/archive/2026-12-02-add-comments-and-production-baseline/` 任务 8.1。
+
+## 2026-12-01 并发更新丢字段（lost update）
+
+- **现象**：两个请求同时更新同一篇文章，一个只改 `title`，一个只改 `content`。50 轮里有 27 轮 title 丢失、22 轮 content 丢失，最终总是一个字段新、一个字段旧。两个请求都返回 200，没有报错。
+
+  ```text
+  第 1 轮丢字段: title="新标题" content="旧内容", 期望 "新标题"/"新内容"
+  ```
+
+- **影响**：用户的修改看起来保存成功，实际被另一个请求覆盖；错误静默发生，不会自动恢复。
+
+- **原因**：`PostService.Update` 先 `First` 查出整行，改动内存中的字段，再用 `Save()` 写回整行。两个请求的「读 → 改 → 写」交错时，后写的请求把自己读到的旧快照写回，覆盖了对方刚改的列。
+
+  ```go
+  // 旧写法：整行写回，content 即使是旧值也会被写入
+  if title != nil {
+      post.Title = newTitle
+  }
+  if content != nil {
+      post.Content = *content
+  }
+  if err := s.db.Omit("User").Save(&post).Error; err != nil {
+      return nil, err
+  }
+  ```
+
+- **解法**：只把本次传入的字段放进 `map`，用 `Updates(map[string]any{...})` 生成只含这些列的 `UPDATE`；`WHERE` 带上 `user_id`；`RowsAffected == 0` 按 404 处理；更新后重新查询再返回。
+
+  ```go
+  updates := map[string]any{}
+  if title != nil {
+      updates["title"] = newTitle
+  }
+  if content != nil {
+      updates["content"] = *content
+  }
+
+  res := s.db.Model(&models.Post{}).
+      Where("id = ? AND user_id = ?", postID, userID).
+      Updates(updates)
+  ```
+
+- **怎么提前发现**：写并发测试，两个 goroutine 用 `start` channel 同时放行，循环 50 轮，每轮断言两个字段都是新值。单轮测试不够，必须循环统计。对应 [adversarial-checklist.md](adversarial-checklist.md) 里「并发 100 个会怎样」。
+
+- **关联**：[service/post_test.go](../service/post_test.go) 的 `TestUpdatePostConcurrent`；`openspec/changes/fix-audit-findings/`。

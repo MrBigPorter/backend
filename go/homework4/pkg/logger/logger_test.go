@@ -156,6 +156,23 @@ func TestFromContextFallback(t *testing.T) {
 	}
 }
 
+// FromContextIfPresent 不回退：没存 logger 时必须返回 nil，存了则返回同一个。
+func TestFromContextIfPresent(t *testing.T) {
+	if got := FromContextIfPresent(context.Background()); got != nil {
+		t.Fatalf("没有 logger 时应返回 nil，实际 %v", got)
+	}
+
+	var buf bytes.Buffer
+	want, err := New(Options{Format: "text", Writer: &buf})
+	if err != nil {
+		t.Fatalf("New 失败: %v", err)
+	}
+	ctx := WithContext(context.Background(), want)
+	if got := FromContextIfPresent(ctx); got != want {
+		t.Fatalf("FromContextIfPresent 取到的 logger 与存入的不一致")
+	}
+}
+
 func TestDiscard(t *testing.T) {
 	l := Discard()
 	if l == nil {

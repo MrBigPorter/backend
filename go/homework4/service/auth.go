@@ -3,13 +3,14 @@ package service
 import (
 	"blog/models"
 	"blog/pkg/token"
+	"blog/repository"
+	"context"
 	"errors"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
-	"gorm.io/gorm"
 )
 
 // dummyHash 是预生成的 bcrypt 哈希，cost 与注册时一致。
@@ -19,19 +20,20 @@ var dummyHash = []byte("$2a$10$AxxNvADpy/HDexVfDzB7Cu5U8QFd0VVMgOS43/vXO1VkLlGo2
 
 // AuthService 负责注册、登录等账号相关业务。
 type AuthService struct {
-	db        *gorm.DB
+	users     repository.UserRepository
 	jwtSecret string
 }
 
-// NewAuthService 注入数据库连接和 JWT 密钥。
-func NewAuthService(db *gorm.DB, jwtSecret string) *AuthService {
-	return &AuthService{db: db, jwtSecret: jwtSecret}
+// NewAuthService 注入用户仓库和 JWT 密钥。
+// service 不再直接持有 *gorm.DB，SQL 由 repository 负责。
+func NewAuthService(users repository.UserRepository, jwtSecret string) *AuthService {
+	return &AuthService{users: users, jwtSecret: jwtSecret}
 }
 
 // Register 注册新用户。
 // 用户名和邮箱会先归一化（去空格、转小写），再校验格式与唯一性；
 // 密码只存 bcrypt 哈希，不存明文。
-func (s *AuthService) Register(username, email, password string) (*models.User, error) {
+func (s *AuthService) Register(ctx context.Context, username, email, password string) (*models.User, error) {
 	// 用户名、邮箱统一成小写并去掉首尾空格；密码不做处理。
 	username, email = normalize(username, email)
 	if err := validateRegisterInput(username, email, password); err != nil {
@@ -39,8 +41,8 @@ func (s *AuthService) Register(username, email, password string) (*models.User, 
 	}
 
 	// 一次查询同时检查用户名和邮箱是否已被占用。
-	var existing models.User
-	err := s.db.Where("username = ? OR email = ?", username, email).First(&existing).Error
+	// 仓库只读 id、username、email，不把 password 读进内存。
+	existing, err := s.users.FindByUsernameOrEmail(ctx, username, email)
 
 	var user models.User
 
@@ -51,7 +53,7 @@ func (s *AuthService) Register(username, email, password string) (*models.User, 
 			return nil, ErrUsernameTaken
 		}
 		return nil, ErrEmailTaken
-	case errors.Is(err, gorm.ErrRecordNotFound):
+	case errors.Is(err, repository.ErrNotFound):
 		// 可以注册：生成 bcrypt 哈希后插入。
 		hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 		if err != nil {
@@ -59,7 +61,7 @@ func (s *AuthService) Register(username, email, password string) (*models.User, 
 		}
 
 		user = models.User{Username: username, Email: email, Password: string(hash)}
-		if err := s.db.Create(&user).Error; err != nil {
+		if err := s.users.Create(ctx, &user); err != nil {
 			// 并发注册时唯一索引会兜底，这里把约束错误翻译成业务错误。
 			return nil, mapUniqueViolation(err)
 		}
@@ -80,19 +82,18 @@ type LoginResult struct {
 // Login 校验账号密码并签发 token。
 // account 可以是用户名或邮箱；登录成功会自增 token_version，
 // 使该用户之前签发的 token 立即失效（单端登录）。
-func (s *AuthService) Login(account, password string) (*LoginResult, error) {
+func (s *AuthService) Login(ctx context.Context, account, password string) (*LoginResult, error) {
 	// account 可能是用户名或邮箱，统一去空格并转小写。
 	account = normalizeAccount(account)
 	if err := validateLoginInput(account, password); err != nil {
 		return nil, err
 	}
 
-	// 两个 ? 都绑定同一个 account：用户名和邮箱各匹配一次。
-	var existing models.User
-	err := s.db.Where("username =? OR email = ?", account, account).First(&existing).Error
+	// 唯一允许读取密码的查询：登录需要 bcrypt 比对。
+	existing, err := s.users.FindByAccount(ctx, account)
 
 	// 用户不存在时也执行一次 bcrypt，抹平与“密码错误”的时间差。
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if errors.Is(err, repository.ErrNotFound) {
 		bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
 		return nil, ErrInvalidCredentials
 	}
@@ -108,14 +109,13 @@ func (s *AuthService) Login(account, password string) (*LoginResult, error) {
 	}
 
 	// 原子自增并取回新版本号；每成功登录一次，旧 token 就失效。
-	var newVersion uint
-	result := s.db.Raw("UPDATE users SET token_version = token_version + 1 WHERE id = ? RETURNING token_version", existing.ID).Scan(&newVersion)
-	if result.Error != nil {
-		return nil, result.Error
-	}
-	// 更新时用户已被删除，按凭据错误处理。
-	if result.RowsAffected == 0 {
+	newVersion, err := s.users.IncrementTokenVersion(ctx, existing.ID)
+	if errors.Is(err, repository.ErrNotFound) {
+		// 更新时用户已被删除，按凭据错误处理。
 		return nil, ErrInvalidCredentials
+	}
+	if err != nil {
+		return nil, err
 	}
 	existing.TokenVersion = newVersion
 
@@ -128,7 +128,7 @@ func (s *AuthService) Login(account, password string) (*LoginResult, error) {
 	return &LoginResult{
 		Token:     rawToken,
 		ExpiresAt: expiresAt,
-		User:      &existing,
+		User:      existing,
 	}, nil
 }
 

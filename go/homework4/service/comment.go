@@ -1,39 +1,41 @@
 package service
 
 import (
-	"blog/models"
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
 
+	"blog/models"
+	"blog/repository"
+
 	"github.com/jackc/pgx/v5/pgconn"
-	"gorm.io/gorm"
 )
 
-// CommentService 提供评论相关的业务逻辑
+// CommentService 提供评论相关的业务逻辑。
+// 评论读写走 CommentRepository，文章存在性判断走 PostRepository。
 type CommentService struct {
-	db *gorm.DB
+	comments repository.CommentRepository
+	posts    repository.PostRepository
 }
 
-// NewCommentService 创建一个新的 CommentService 实例
-func NewCommentService(db *gorm.DB) *CommentService {
-	return &CommentService{db: db}
+// NewCommentService 注入评论与文章 repository。
+func NewCommentService(comments repository.CommentRepository, posts repository.PostRepository) *CommentService {
+	return &CommentService{comments: comments, posts: posts}
 }
 
 // Create 创建评论
-func (s *CommentService) Create(userID uint, postID uint, content string) (*models.Comment, error) {
+func (s *CommentService) Create(ctx context.Context, userID uint, postID uint, content string) (*models.Comment, error) {
 	// 校验内容合法性
 	content = strings.TrimSpace(content)
 	//不要用 len，否则中文按字节算会误判
 	if n := utf8.RuneCountInString(content); n < 1 || n > 1000 {
 		return nil, ErrInvalidInput
 	}
-	//查文章是否存在
-	post := &models.Post{}
-	err := s.db.First(&post, "id = ?", postID).Error
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+	//查文章是否存在：权限/正文都不需要，只有存在性影响 404
+	if _, err := s.posts.FindPublishedByID(ctx, postID); err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
 			return nil, ErrPostNotFound
 		}
 		return nil, fmt.Errorf("query post: %w", err)
@@ -46,16 +48,15 @@ func (s *CommentService) Create(userID uint, postID uint, content string) (*mode
 		Status:  models.CommentStatusApproved, //默认审核通过
 	}
 	//保存评论
-	if err := s.db.Create(comment).Error; err != nil {
+	if err := s.comments.Create(ctx, comment); err != nil {
 		return nil, mapCommentCreateError(err)
 	}
 	//查找评论和用户信息
-	if err := s.db.Preload("User").First(comment, comment.ID).Error; err != nil {
+	created, err := s.comments.FindByID(ctx, comment.ID)
+	if err != nil {
 		return nil, fmt.Errorf("load comment: %w", err)
 	}
-
-	return comment, nil
-
+	return created, nil
 }
 
 // mapCommentCreateError 把评论创建的数据库错误翻译成领域错误。
@@ -73,51 +74,46 @@ func mapCommentCreateError(err error) error {
 }
 
 // 返回文章下已通过的评论
-func (s *CommentService) ListByPost(postID uint) ([]models.Comment, error) {
-	// 查找文章 -> 不存在 -> 404，内部报错
-	post := &models.Post{}
-	if err := s.db.First(post, "id = ?", postID).Error; err != nil {
+func (s *CommentService) ListByPost(ctx context.Context, postID uint) ([]models.Comment, error) {
+	// 查找文章 -> 不存在/未发布/已删除 -> 404，内部报错
+	if _, err := s.posts.FindPublishedByID(ctx, postID); err != nil {
 		//文章不存在
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, repository.ErrNotFound) {
 			return nil, ErrPostNotFound
 		}
 		return nil, fmt.Errorf("query post: %w", err)
 	}
-	//初始化评论列表
-	comments := []models.Comment{}
-	// 查找comment -> 不存在 -> 404，内部报错,排序先发的在前面
-	if err := s.db.Preload("User").Where("post_id = ? AND status = ?", postID, models.CommentStatusApproved).Order("created_at ASC, id ASC").Find(&comments).Error; err != nil {
+	// 查找 comment：过滤 approved、按 created_at 正序、软删除排除都在 repository 里；
+	// 无数据时返回非 nil 空切片，JSON 才是 []。
+	comments, err := s.comments.ListApprovedByPost(ctx, postID)
+	if err != nil {
 		return nil, fmt.Errorf("query comments: %w", err)
 	}
-	// 查找评论列表 -> 返回
 	return comments, nil
 }
 
 // 删除评论
-func (s *CommentService) Delete(userID, commentID uint) error {
+func (s *CommentService) Delete(ctx context.Context, userID, commentID uint) error {
 	// 查找评论 -> 不存在 -> 404，内部报错
-	comment := &models.Comment{}
-	if err := s.db.First(comment, "id = ?", commentID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrCommentNotFound
-		}
+	existing, err := s.comments.FindForAuth(ctx, commentID)
+	if errors.Is(err, repository.ErrNotFound) {
+		return ErrCommentNotFound
+	}
+	if err != nil {
 		return fmt.Errorf("query comment: %w", err)
 	}
 	// 查找权限 -> 不允许 -> 403，内部报错
-	if comment.UserID != userID {
+	if existing.UserID != userID {
 		return ErrForbidden
 	}
-	// 删除评论 -> 内部报错,影响的行数为0也算成功
-	res := s.db.Delete(comment)
-	if res.Error != nil {
-		return fmt.Errorf("delete comment: %w", res.Error)
+	// 软删除；WHERE 再带一次 user_id，防止判断之后评论易主。
+	// 并发删除导致 RowsAffected 为 0 时按“评论不存在”处理。
+	rows, err := s.comments.Delete(ctx, commentID, userID)
+	if err != nil {
+		return fmt.Errorf("delete comment: %w", err)
 	}
-
-	// 如果没有影响的行数，说明评论不存在
-	if res.RowsAffected == 0 {
+	if rows == 0 {
 		return ErrCommentNotFound
 	}
-
-	// 返回	nil
 	return nil
 }

@@ -165,11 +165,11 @@ func (e Employee) PrintInfo() {
 
 // 同名，同参数，同返回值 实现接口
 func (r Rectangle) Area() float64 {
-	return r.Width * r.Width
+	return r.Width * r.Height
 }
 
 func (r Rectangle) Perimeter() float64 {
-	return 2 * (r.Width + r.Width)
+	return 2 * (r.Width + r.Height)
 }
 
 func (c Circle) Area() float64 {

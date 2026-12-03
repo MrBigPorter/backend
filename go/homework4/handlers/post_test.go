@@ -11,8 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"blog/models"
+
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
+
+// handlerTestDB 由 newTestEngine 设置，供 createPostByToken 发布文章。
+// 所有 handler 测试串行执行，没有 t.Parallel，用包级变量可以接受。
+var handlerTestDB *gorm.DB
 
 // rawResponse 是统一响应体的“原始”版本：data 先保留成 RawMessage。
 // auth_test.go 里的 apiResponse 把 data 固定成 map[string]any，
@@ -120,7 +127,8 @@ func registerAndLogin(t *testing.T, engine *gin.Engine, username string) (string
 	return loginToken(t, engine, username)
 }
 
-// createPostByToken 用给定 token 创建一篇文章，失败直接 Fatal。
+// createPostByToken 用给定 token 创建一篇文章并置为已发布，失败直接 Fatal。
+// 迭代 2 的公开读路径只返回 published，草稿夹具在 4.5 单独加。
 func createPostByToken(t *testing.T, engine *gin.Engine, token, title, content string) postBody {
 	t.Helper()
 
@@ -135,6 +143,14 @@ func createPostByToken(t *testing.T, engine *gin.Engine, token, title, content s
 
 	var post postBody
 	decodeData(t, rec, &post)
+
+	if handlerTestDB == nil {
+		t.Fatal("handlerTestDB 未初始化，createPostByToken 需要先调用 newTestEngine")
+	}
+	if err := handlerTestDB.Model(&models.Post{}).Where("id = ?", post.ID).
+		Update("status", models.PostStatusPublished).Error; err != nil {
+		t.Fatalf("发布测试文章失败: %v", err)
+	}
 	return post
 }
 
@@ -224,6 +240,57 @@ func TestCreatePostHandlerBadRequest(t *testing.T) {
 	}
 }
 
+func TestCreatePostHandlerStatus(t *testing.T) {
+	engine, conn := newTestEngine(t)
+	token, _ := registerAndLogin(t, engine, "alice")
+
+	statusInDB := func(t *testing.T, title string) string {
+		t.Helper()
+		var p models.Post
+		if err := conn.Where("title = ?", title).First(&p).Error; err != nil {
+			t.Fatalf("读取文章 %q 失败: %v", title, err)
+		}
+		return p.Status
+	}
+
+	cases := []struct {
+		name   string
+		body   string
+		title  string
+		status string
+	}{
+		{"缺失默认 draft", `{"title":"无状态","content":"内容"}`, "无状态", models.PostStatusDraft},
+		{"null 默认 draft", `{"title":"空状态","content":"内容","status":null}`, "空状态", models.PostStatusDraft},
+		{"显式 draft", `{"title":"草稿","content":"内容","status":"draft"}`, "草稿", models.PostStatusDraft},
+		{"显式 published", `{"title":"发布","content":"内容","status":"published"}`, "发布", models.PostStatusPublished},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := sendJSON(t, engine, http.MethodPost, "/api/v1/posts", tc.body, token)
+			assertStatus(t, rec, http.StatusCreated, 0)
+			if got := statusInDB(t, tc.title); got != tc.status {
+				t.Fatalf("落库 status = %q, 期望 %q", got, tc.status)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		body string
+	}{
+		{"空串", `{"title":"非法空","content":"内容","status":""}`},
+		{"未知值", `{"title":"非法值","content":"内容","status":"archived"}`},
+		{"大小写敏感", `{"title":"非法大写","content":"内容","status":"DRAFT"}`},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name+"返回 40001", func(t *testing.T) {
+			rec := sendJSON(t, engine, http.MethodPost, "/api/v1/posts", tc.body, token)
+			assertStatus(t, rec, http.StatusBadRequest, 40001)
+		})
+	}
+}
+
 func TestCreatePostHandlerUnauthorized(t *testing.T) {
 	engine, _ := newTestEngine(t)
 	body := `{"title":"title","content":"body"}`
@@ -285,6 +352,21 @@ func TestListPostHandler(t *testing.T) {
 	decodeData(t, rec, &posts)
 	if len(posts) != 3 {
 		t.Fatalf("列表长度 = %d, 期望 3", len(posts))
+	}
+
+	// 列表是摘要：不能带 content，但要有 status/view_count。
+	var rawList []map[string]any
+	decodeData(t, rec, &rawList)
+	for i, item := range rawList {
+		if _, ok := item["content"]; ok {
+			t.Fatalf("第 %d 条列表项不应包含 content: %+v", i, item)
+		}
+		if _, ok := item["status"]; !ok {
+			t.Fatalf("第 %d 条列表项缺少 status: %+v", i, item)
+		}
+		if _, ok := item["view_count"]; !ok {
+			t.Fatalf("第 %d 条列表项缺少 view_count: %+v", i, item)
+		}
 	}
 	// created_at DESC, id DESC：同一秒创建时靠 id 倒序兜底。
 	wantOrder := []uint{p3.ID, p2.ID, p1.ID}

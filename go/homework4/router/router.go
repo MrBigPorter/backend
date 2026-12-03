@@ -1,11 +1,13 @@
 // Package router 负责 HTTP 层装配：创建 gin.Engine、挂中间件、注册路由。
-// 它不负责启动服务，启动和生命周期由 main 管理。
+// 它不负责启动服务，启动和生命周期由 internal/app 管理。
 package router
 
 import (
 	"log/slog"
+	"time"
 
 	"blog/middleware"
+	"blog/pkg/logqueue"
 	"blog/pkg/response"
 
 	"github.com/gin-gonic/gin"
@@ -28,19 +30,28 @@ type CommentRouter interface {
 	CommentRoutes(public, protected *gin.RouterGroup)
 }
 
+// 健康监测路由
+type HealthRouter interface {
+	HealthRoutes(*gin.Engine)
+}
+
 // Handlers 汇总所有 HTTP handler。
 // 新增业务时加字段即可，New 的签名不用改。
 type Handlers struct {
 	Auth    AuthRouter
 	Post    PostRouter
 	Comment CommentRouter
+	Health  HealthRouter
 }
 
 // Option 配置 router 的行为。
 type Option func(*options)
 
 type options struct {
-	logger *slog.Logger
+	logger   *slog.Logger
+	env      string
+	timeout  time.Duration
+	logQueue *logqueue.Queue
 }
 
 // WithLogger 指定访问日志和 panic 日志使用的 logger。
@@ -51,15 +62,47 @@ func WithLogger(l *slog.Logger) Option {
 	}
 }
 
-// New 创建并配置 gin.Engine，供 main 启动，测试时也可以直接拿来起 httptest。
+func WithEnv(env string) Option {
+	return func(o *options) {
+		o.env = env
+	}
+}
+
+// WithLogQueue 指定访问日志的异步队列；不传则访问日志同步写。
+func WithLogQueue(q *logqueue.Queue) Option {
+	return func(o *options) {
+		o.logQueue = q
+	}
+}
+
+// WithRequestTimeout 指定单个请求的处理时限，默认 3s。
+// handler、service、repository 通过 c.Request.Context() 继承同一个 deadline。
+func WithRequestTimeout(d time.Duration) Option {
+	return func(o *options) {
+		o.timeout = d
+	}
+}
+
+// New 创建并配置 gin.Engine，供 internal/app 启动，测试时也可以直接拿来起 httptest。
 func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine {
-	o := options{logger: slog.Default()}
+	o := options{logger: slog.Default(), timeout: 3 * time.Second}
 	for _, opt := range opts {
 		opt(&o)
 	}
 
+	// gin 的 mode 是全局状态，必须在 gin.New() 之前设置。
+	// 只处理明确的环境值；没有传 WithEnv（比如测试已设 TestMode）时保持原样。
+	switch o.env {
+	case "prod":
+		gin.SetMode(gin.ReleaseMode)
+	case "dev", "test":
+		gin.SetMode(gin.DebugMode)
+	}
+
 	// gin.New 创建空引擎，中间件显式注册，顺序一目了然。
 	r := gin.New()
+	_ = r.SetTrustedProxies(nil) // 不信任任何代理
+
 	// 打开后 Gin 才会对「路径存在、方法不对」返回 405；默认是 404。
 	r.HandleMethodNotAllowed = true
 	// 未知路由和错误方法也走统一 JSON，而不是 Gin 默认的纯文本。
@@ -70,10 +113,13 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 	r.Use(middleware.RequestID())
 	// AccessLog 记录结构化访问日志；Recovery 把 panic 转成 500，避免进程退出。
 	// AccessLog 必须在 Recovery 外层，才能记录 panic 后的 500。
-	r.Use(middleware.AccessLog(o.logger))
+	r.Use(middleware.AccessLog(o.logger, o.logQueue))
 	r.Use(middleware.Recovery())
 	// 全局限制请求体为 1MB（1 << 20 字节），登录/注册共用。
 	r.Use(middleware.BodyLimit(1 << 20))
+	// 单请求处理时限：handler、鉴权查询、DB 操作共享同一个 deadline。
+	// 放在 BodyLimit 之后（读请求体也受约束）、鉴权之前（鉴权查询也受保护）。
+	r.Use(middleware.Timeout(o.timeout))
 
 	// 所有业务接口统一挂在 /api/v1 下，handler 内只写相对路径。
 	v1 := r.Group("/api/v1")
@@ -84,6 +130,8 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 	protected := v1.Group("", middleware.RequireAuth(db, jwtSecret))
 
 	// 路由由各 handler 自己声明，router 只负责分组和中间件。
+	// 健康检查在根路径，免鉴权、不挂 RequireAuth。
+	h.Health.HealthRoutes(r)
 	h.Auth.AuthRoutes(v1)
 	h.Post.PostRoutes(public, protected)
 	h.Comment.CommentRoutes(public, protected)

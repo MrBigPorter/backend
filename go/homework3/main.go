@@ -97,10 +97,30 @@ func (p *Post) AfterCreate(tx *gorm.DB) error {
 		UpdateColumn("post_count", gorm.Expr("post_count + 1")).Error
 }
 
+// AfterDelete 文章删除（含软删）时，把作者的文章数减一。
+func (p *Post) AfterDelete(tx *gorm.DB) error {
+	return tx.Model(&User{}).
+		Where("id = ?", p.UserID).
+		UpdateColumn("post_count", gorm.Expr("post_count - 1")).Error
+}
+
+// AfterCreate 评论创建时，把所属文章的评论数加一。
+func (c *Comment) AfterCreate(tx *gorm.DB) error {
+	return tx.Model(&Post{}).
+		Where("id = ?", c.PostID).
+		UpdateColumn("comment_count", gorm.Expr("comment_count + 1")).Error
+}
+
 func (c *Comment) AfterDelete(tx *gorm.DB) error {
 	//先查着文章的评论数量
 	var count int64
 	if err := tx.Model(&Comment{}).Where("post_id = ?", c.PostID).Count(&count).Error; err != nil {
+		return err
+	}
+
+	// 重算后写回，顺便自愈历史漂移
+	if err := tx.Model(&Post{}).Where("id = ?", c.PostID).
+		UpdateColumn("comment_count", count).Error; err != nil {
 		return err
 	}
 
@@ -109,5 +129,4 @@ func (c *Comment) AfterDelete(tx *gorm.DB) error {
 	}
 
 	return nil
-
 }

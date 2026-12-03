@@ -100,6 +100,20 @@ func tableExists(t *testing.T, conn *gorm.DB, table string) bool {
 	return n == 1
 }
 
+func indexExists(t *testing.T, conn *gorm.DB, table, index string) bool {
+	t.Helper()
+
+	var n int64
+	err := conn.Raw(`
+		SELECT count(*) FROM pg_indexes
+		WHERE schemaname = ? AND tablename = ? AND indexname = ?`,
+		testSchema, table, index).Scan(&n).Error
+	if err != nil {
+		t.Fatalf("查询索引 %s 失败: %v", index, err)
+	}
+	return n == 1
+}
+
 func assertTables(t *testing.T, conn *gorm.DB, want map[string]bool) {
 	t.Helper()
 
@@ -214,42 +228,317 @@ func assertCommentsSchema(t *testing.T, conn *gorm.DB) {
 	}
 }
 
+func columnExists(t *testing.T, conn *gorm.DB, table, column string) bool {
+	t.Helper()
+
+	var n int64
+	err := conn.Raw(`
+		SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = ? AND table_name = ? AND column_name = ?`,
+		testSchema, table, column).Scan(&n).Error
+	if err != nil {
+		t.Fatalf("查询列 %s.%s 失败: %v", table, column, err)
+	}
+	return n == 1
+}
+
+type columnInfo struct {
+	DataType      string
+	IsNullable    string
+	ColumnDefault string
+}
+
+func getColumn(t *testing.T, conn *gorm.DB, table, column string) columnInfo {
+	t.Helper()
+
+	var info columnInfo
+	err := conn.Raw(`
+		SELECT data_type, is_nullable, coalesce(column_default, '') AS column_default
+		FROM information_schema.columns
+		WHERE table_schema = ? AND table_name = ? AND column_name = ?`,
+		testSchema, table, column).Scan(&info).Error
+	if err != nil {
+		t.Fatalf("查询列 %s.%s 失败: %v", table, column, err)
+	}
+	if info.DataType == "" {
+		t.Fatalf("列 %s.%s 不存在", table, column)
+	}
+	return info
+}
+
+// assertPostsLifecycleSchema 断言 000004 加出来的三列、CHECK 和三个部分索引。
+func assertPostsLifecycleSchema(t *testing.T, conn *gorm.DB) {
+	t.Helper()
+
+	status := getColumn(t, conn, "posts", "status")
+	if status.DataType != "text" {
+		t.Fatalf("posts.status 类型 = %q，期望 text", status.DataType)
+	}
+	if status.IsNullable != "NO" {
+		t.Fatalf("posts.status 可空，期望 NOT NULL")
+	}
+	if !strings.Contains(status.ColumnDefault, "draft") {
+		t.Fatalf("posts.status 默认值 = %q，期望 draft", status.ColumnDefault)
+	}
+
+	viewCount := getColumn(t, conn, "posts", "view_count")
+	if viewCount.DataType != "bigint" {
+		t.Fatalf("posts.view_count 类型 = %q，期望 bigint", viewCount.DataType)
+	}
+	if viewCount.IsNullable != "NO" {
+		t.Fatalf("posts.view_count 可空，期望 NOT NULL")
+	}
+	if !strings.Contains(viewCount.ColumnDefault, "0") {
+		t.Fatalf("posts.view_count 默认值 = %q，期望 0", viewCount.ColumnDefault)
+	}
+
+	deletedAt := getColumn(t, conn, "posts", "deleted_at")
+	if deletedAt.DataType != "timestamp with time zone" {
+		t.Fatalf("posts.deleted_at 类型 = %q，期望 timestamptz", deletedAt.DataType)
+	}
+	if deletedAt.IsNullable != "YES" {
+		t.Fatalf("posts.deleted_at 不可空，软删除要求可空")
+	}
+
+	// status 只能是 draft / published。
+	var checkDef string
+	err := conn.Raw(`
+		SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conname = 'posts_status_check' AND conrelid = ?::regclass`,
+		testSchema+".posts").Scan(&checkDef).Error
+	if err != nil {
+		t.Fatalf("查询 posts_status_check 失败: %v", err)
+	}
+	if !strings.Contains(checkDef, "draft") || !strings.Contains(checkDef, "published") {
+		t.Fatalf("posts_status_check 定义 = %q，期望包含 draft 与 published", checkDef)
+	}
+
+	for _, idx := range []string{
+		"idx_posts_status_created_at_id",
+		"idx_posts_user_id_created_at_id",
+		"idx_posts_deleted_at",
+	} {
+		if !indexExists(t, conn, "posts", idx) {
+			t.Fatalf("缺少索引 %s", idx)
+		}
+	}
+}
+
+// insertUser 插入一个最小可用的用户，返回 id。posts.user_id 有外键。
+func insertUser(t *testing.T, conn *gorm.DB, username string) uint {
+	t.Helper()
+
+	var id uint
+	err := conn.Raw(`
+		INSERT INTO users (username, email, password)
+		VALUES (?, ?, 'hash') RETURNING id`,
+		username, username+"@example.com").Scan(&id).Error
+	if err != nil {
+		t.Fatalf("插入用户失败: %v", err)
+	}
+	return id
+}
+
 // TestMigrationUpDownUp 走一次完整生命周期：
-// up 建全表 → down 1 只删 comments → up 再建回来。
+// up 建全表/索引/生命周期列 → down 1 回滚 000004 → up 恢复；
+// down 2 再回滚 000003 → up 恢复。
 func TestMigrationUpDownUp(t *testing.T) {
 	dsn := setupMigrationSchema(t)
 	conn := openScopedDB(t, dsn)
 
-	// 1. up：两个版本都执行，版本应为 2。
+	// 1. up：四个版本都执行，版本应为 4。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 2)
+	assertVersion(t, dsn, 4)
 	assertTables(t, conn, map[string]bool{
 		"users":    true,
 		"posts":    true,
 		"comments": true,
 	})
 	assertCommentsSchema(t, conn)
-
-	// 2. down 1：只回滚 000002，users/posts 必须保留。
-	if err := migrations.Down(dsn, 1); err != nil {
-		t.Fatalf("回滚一步失败: %v", err)
+	assertPostsLifecycleSchema(t, conn)
+	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
+		t.Fatal("up 后缺少索引 idx_posts_created_at_id")
 	}
-	assertVersion(t, dsn, 1)
+
+	// 2. down 1：只回滚 000004，生命周期列/CHECK/索引删除，表和数据保留。
+	if err := migrations.Down(dsn, 1); err != nil {
+		t.Fatalf("回滚 000004 失败: %v", err)
+	}
+	assertVersion(t, dsn, 3)
 	assertTables(t, conn, map[string]bool{
 		"users":    true,
 		"posts":    true,
-		"comments": false,
+		"comments": true,
 	})
+	for _, col := range []string{"status", "view_count", "deleted_at"} {
+		if columnExists(t, conn, "posts", col) {
+			t.Fatalf("down 1 后 posts.%s 仍然存在", col)
+		}
+	}
+	for _, idx := range []string{
+		"idx_posts_status_created_at_id",
+		"idx_posts_user_id_created_at_id",
+		"idx_posts_deleted_at",
+	} {
+		if indexExists(t, conn, "posts", idx) {
+			t.Fatalf("down 1 后索引 %s 仍然存在", idx)
+		}
+	}
+	// 000003 的索引不受 000004 down 影响。
+	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
+		t.Fatal("down 1 误删了 idx_posts_created_at_id")
+	}
 
-	// 3. 再 up：comments 能重新建出来，结构不变。
+	// 3. 再 up：结构恢复。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
+	assertVersion(t, dsn, 4)
+	assertPostsLifecycleSchema(t, conn)
+
+	// 4. down 2：先回滚 000004，再回滚 000003。
+	if err := migrations.Down(dsn, 2); err != nil {
+		t.Fatalf("回滚两步失败: %v", err)
+	}
 	assertVersion(t, dsn, 2)
-	if !tableExists(t, conn, "comments") {
-		t.Fatal("重新 up 后 comments 表没有恢复")
+	if indexExists(t, conn, "posts", "idx_posts_created_at_id") {
+		t.Fatal("down 2 后索引 idx_posts_created_at_id 仍然存在")
+	}
+
+	// 5. 最后再 up，恢复全量结构。
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("最后 up 失败: %v", err)
+	}
+	assertVersion(t, dsn, 4)
+	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
+		t.Fatal("重新 up 后索引 idx_posts_created_at_id 没有恢复")
 	}
 	assertCommentsSchema(t, conn)
+	assertPostsLifecycleSchema(t, conn)
+}
+
+// TestMigration000004Backfill 验证存量回填和新行默认值：
+// 先退到版本 3 插入旧文章，再 up；旧行应为 published，新行不传 status 应为 draft。
+func TestMigration000004Backfill(t *testing.T) {
+	dsn := setupMigrationSchema(t)
+	conn := openScopedDB(t, dsn)
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行 up 失败: %v", err)
+	}
+	// 退掉 000004，回到「没有 status 列」的版本 3。
+	if err := migrations.Down(dsn, 1); err != nil {
+		t.Fatalf("回滚 000004 失败: %v", err)
+	}
+	assertVersion(t, dsn, 3)
+
+	userID := insertUser(t, conn, "legacy")
+	var postID uint
+	err := conn.Raw(`
+		INSERT INTO posts (title, content, user_id)
+		VALUES ('旧文章', '迁移前写入', ?) RETURNING id`, userID).Scan(&postID).Error
+	if err != nil {
+		t.Fatalf("插入旧文章失败: %v", err)
+	}
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("应用 000004 失败: %v", err)
+	}
+
+	var legacy struct {
+		Status    string
+		ViewCount int64
+	}
+	err = conn.Raw(`SELECT status, view_count FROM posts WHERE id = ?`, postID).Scan(&legacy).Error
+	if err != nil {
+		t.Fatalf("查询旧文章失败: %v", err)
+	}
+	if legacy.Status != "published" {
+		t.Fatalf("旧文章 status = %q，期望回填为 published", legacy.Status)
+	}
+	if legacy.ViewCount != 0 {
+		t.Fatalf("旧文章 view_count = %d，期望 0", legacy.ViewCount)
+	}
+
+	// 新插入且不指定 status：数据库默认值应给 draft。
+	var fresh struct {
+		Status    string
+		ViewCount int64
+	}
+	err = conn.Raw(`
+		INSERT INTO posts (title, content, user_id)
+		VALUES ('新文章', '迁移后写入', ?) RETURNING status, view_count`, userID).Scan(&fresh).Error
+	if err != nil {
+		t.Fatalf("插入新文章失败: %v", err)
+	}
+	if fresh.Status != "draft" {
+		t.Fatalf("新文章 status = %q，期望默认 draft", fresh.Status)
+	}
+	if fresh.ViewCount != 0 {
+		t.Fatalf("新文章 view_count = %d，期望默认 0", fresh.ViewCount)
+	}
+}
+
+// TestPostsStatusCheck status 只允许 draft / published。
+func TestPostsStatusCheck(t *testing.T) {
+	dsn := setupMigrationSchema(t)
+	conn := openScopedDB(t, dsn)
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行 up 失败: %v", err)
+	}
+
+	userID := insertUser(t, conn, "checkuser")
+
+	err := conn.Exec(`
+		INSERT INTO posts (title, content, user_id, status)
+		VALUES ('坏状态', 'x', ?, 'archived')`, userID).Error
+	if err == nil {
+		t.Fatal("status='archived' 插入成功，期望被 CHECK 拒绝")
+	}
+	if !strings.Contains(err.Error(), "posts_status_check") {
+		t.Fatalf("错误 = %v，期望提到 posts_status_check", err)
+	}
+
+	for _, status := range []string{"draft", "published"} {
+		if err := conn.Exec(`
+			INSERT INTO posts (title, content, user_id, status)
+			VALUES (?, 'x', ?, ?)`, status+"-post", userID, status).Error; err != nil {
+			t.Fatalf("status=%q 插入失败: %v", status, err)
+		}
+	}
+}
+
+// TestMigration000004DownIsLossy down 是破坏性的：软删除的文章会被物理删除。
+func TestMigration000004DownIsLossy(t *testing.T) {
+	dsn := setupMigrationSchema(t)
+	conn := openScopedDB(t, dsn)
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行 up 失败: %v", err)
+	}
+
+	userID := insertUser(t, conn, "lossy")
+	var postID uint
+	err := conn.Raw(`
+		INSERT INTO posts (title, content, user_id)
+		VALUES ('将被删除', 'x', ?) RETURNING id`, userID).Scan(&postID).Error
+	if err != nil {
+		t.Fatalf("插入文章失败: %v", err)
+	}
+	if err := conn.Exec(`UPDATE posts SET deleted_at = now() WHERE id = ?`, postID).Error; err != nil {
+		t.Fatalf("软删除文章失败: %v", err)
+	}
+
+	if err := migrations.Down(dsn, 1); err != nil {
+		t.Fatalf("回滚 000004 失败: %v", err)
+	}
+
+	var n int64
+	if err := conn.Raw(`SELECT count(*) FROM posts WHERE id = ?`, postID).Scan(&n).Error; err != nil {
+		t.Fatalf("查询文章失败: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("down 后软删文章仍有 %d 行，期望被物理删除", n)
+	}
 }

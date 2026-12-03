@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -122,7 +123,7 @@ func TestCreateCommentMapsForeignKeyRace(t *testing.T) {
 		svc.db.Callback().Create().Remove("test:delete_post_before_comment")
 	})
 
-	_, err = svc.Create(author.ID, post.ID, "竞态评论")
+	_, err = svc.Create(context.Background(), author.ID, post.ID, "竞态评论")
 	if !errors.Is(err, ErrPostNotFound) {
 		t.Fatalf("err = %v，期望 ErrPostNotFound", err)
 	}

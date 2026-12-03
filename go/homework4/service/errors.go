@@ -9,5 +9,6 @@ var (
 	ErrInvalidCredentials = errors.New("invalid credentials")
 	ErrPostNotFound       = errors.New("not found the post")
 	ErrCommentNotFound    = errors.New("comment not found")
-	ErrForbidden          = errors.New("the post if for forbidden")
+	ErrForbidden          = errors.New("forbidden")
+	ErrInvalidStatus      = errors.New("invalid status")
 )

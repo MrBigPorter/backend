@@ -4,6 +4,7 @@ package response
 
 import (
 	"blog/pkg/requestid"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
 )
@@ -18,6 +19,10 @@ type response struct {
 
 // write 是包内唯一的 JSON 输出入口，负责状态码、业务码和响应体的拼装。
 func write(c *gin.Context, httpStatus int, code int, msg string, data any) {
+	//c.Writer.Written() 返回 true = 状态码已经发给客户端了
+	if c.Writer.Written() {
+		return
+	}
 	c.JSON(httpStatus, response{
 		Code:      code,
 		Message:   msg,
@@ -74,4 +79,14 @@ func Created(c *gin.Context, data any) {
 // Unavailable 返回 503，用于依赖（数据库等）暂时不可用，客户端可重试。
 func Unavailable(c *gin.Context, msg string) {
 	write(c, 503, 50301, msg, nil)
+}
+
+// BusinessBadRequest 参数解析通过，但业务取值非法（400/40001）。
+func BusinessBadRequest(c *gin.Context, msg string) {
+	write(c, http.StatusBadRequest, 40001, msg, nil)
+}
+
+// Timeout 返回 504，用于请求超过 deadline 且响应尚未写出。
+func Timeout(c *gin.Context, msg string) {
+	write(c, http.StatusGatewayTimeout, 50400, msg, nil)
 }

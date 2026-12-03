@@ -4,6 +4,7 @@ context: |
   Language: 简体中文
   All artifacts must be written in 简体中文.
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+  每个 tasks.md 必须内联「测试矩阵」，不能只写「已参考 docs/adversarial-checklist.md」。
 
 # Per-artifact rules (optional)
 # Add custom rules for specific artifacts.
@@ -14,6 +15,12 @@ context: |
 #       - Always state what is out of scope
 #     tasks:
 #       - Break tasks into chunks of max 2 hours
+
+rules:
+  tasks:
+    - 每个新功能/变更的 tasks.md 必须在「集成验收与对抗性反查」下新增 `### 测试矩阵`，逐行覆盖七个维度：正例、反例、并发、异常故障、生命周期、数据量、安全。
+    - 每行状态只能写「覆盖」或「不适用」；「覆盖」须给出测试名、命令或 tasks 编号；「不适用」须给出非空且具体的原因。
+    - 完成后运行 `make check-matrix` 并通过；全量审计用 `make check-matrix ALL=1`。
 
 # Per-operation guidance (optional)
 # Add advisory guidance for how apply and archive work should be conducted.

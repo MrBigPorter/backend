@@ -1,0 +1,70 @@
+package response_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"blog/pkg/response"
+
+	"github.com/gin-gonic/gin"
+)
+
+type body struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func doGet(engine *gin.Engine, path string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+	return w
+}
+
+func TestTimeoutWrites504(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/timeout", func(c *gin.Context) {
+		response.Timeout(c, "请求超时")
+	})
+
+	w := doGet(r, "/timeout")
+	if w.Code != http.StatusGatewayTimeout {
+		t.Fatalf("状态码 = %d，期望 504", w.Code)
+	}
+
+	var got body
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v，body=%q", err, w.Body.String())
+	}
+	if got.Code != 50400 {
+		t.Errorf("code = %d，期望 50400", got.Code)
+	}
+	if got.Message != "请求超时" {
+		t.Errorf("message = %q，期望 %q", got.Message, "请求超时")
+	}
+}
+
+func TestWriteSkipsSecondWrite(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/dup", func(c *gin.Context) {
+		response.Ok(c, gin.H{"ok": true})
+		// 模拟 handler 忘了 return：第二次写必须被丢弃，body 不能拼成两段。
+		response.Internal(c, "boom")
+	})
+
+	w := doGet(r, "/dup")
+	if w.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d，期望 200（以第一次写入为准）", w.Code)
+	}
+
+	var got body
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("响应出现了两段 JSON: %v，body=%q", err, w.Body.String())
+	}
+	if got.Code != 0 {
+		t.Errorf("code = %d，期望 0（第一次 Ok 的响应）", got.Code)
+	}
+}

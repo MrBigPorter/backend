@@ -48,7 +48,7 @@ func (h *CommentHandler) Create(c *gin.Context) {
 		return
 	}
 	// 调用service
-	comment, err := h.comment.Create(userID, uint(id), req.Content)
+	comment, err := h.comment.Create(c.Request.Context(), userID, uint(id), req.Content)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidInput) {
 			response.BadRequest(c, "参数不合法")
@@ -59,7 +59,7 @@ func (h *CommentHandler) Create(c *gin.Context) {
 			return
 		}
 		logger.FromContext(c.Request.Context()).Error("create comment failed", "err", err)
-		response.Internal(c, "系统出错，请稍后再试")
+		respondInternal(c, err, "服务器内部错误")
 		return
 	}
 	//返回结果
@@ -75,14 +75,14 @@ func (h *CommentHandler) List(c *gin.Context) {
 		return
 	}
 	// 调用service.ListByPost
-	comments, err := h.comment.ListByPost(uint(id))
+	comments, err := h.comment.ListByPost(c.Request.Context(), uint(id))
 	if err != nil {
 		if errors.Is(err, service.ErrPostNotFound) {
 			response.NotFound(c, "文章不存在")
 			return
 		}
 		logger.FromContext(c.Request.Context()).Error("list comments failed", "err", err)
-		response.Internal(c, "系统出错，请稍后再试")
+		respondInternal(c, err, "服务器内部错误")
 		return
 	}
 	// 返回结果
@@ -104,7 +104,7 @@ func (h *CommentHandler) Delete(c *gin.Context) {
 		return
 	}
 	// 调用service.Delete
-	err = h.comment.Delete(userID, uint(id))
+	err = h.comment.Delete(c.Request.Context(), userID, uint(id))
 	if err != nil {
 		if errors.Is(err, service.ErrCommentNotFound) {
 			response.NotFound(c, "评论不存在")
@@ -115,7 +115,7 @@ func (h *CommentHandler) Delete(c *gin.Context) {
 			return
 		}
 		logger.FromContext(c.Request.Context()).Error("delete comment failed", "err", err)
-		response.Internal(c, "系统出错，请稍后再试")
+		respondInternal(c, err, "服务器内部错误")
 		return
 	}
 	// 返回结果

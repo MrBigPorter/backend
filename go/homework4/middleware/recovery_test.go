@@ -26,7 +26,7 @@ func newRecoveryEngine(t *testing.T, buf *bytes.Buffer) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.Use(middleware.RequestID())
-	r.Use(middleware.AccessLog(l))
+	r.Use(middleware.AccessLog(l, nil))
 	r.Use(middleware.Recovery())
 
 	r.GET("/boom", func(c *gin.Context) {

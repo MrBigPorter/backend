@@ -490,7 +490,7 @@ ok  	blog/smoke	0.918s
 
 ## 十一、未覆盖说明
 
-- 500 分支没有放进 curl 冒烟：需要停掉数据库才能触发，属于破坏性操作；由 `TestRegisterHandlerInternalError`、`TestPostHandlerReadInternalError` 自动化覆盖。
+- 500 分支没有放进 curl 冒烟：需要停掉数据库才能触发，属于破坏性操作；由 `TestRegisterHandlerInternalError`、`TestPostHandlerReadInternalError`、`TestCommentHandlerInternalError`、`TestListCommentsHandlerInternalError`、`TestPostWriteInternalError` 自动化覆盖。
 - 注册限流不在迭代 0 范围（见 `openspec/changes/add-user-registration/proposal.md` 的 Non-Goals）；请求体上限已在登录迭代落地，见第四节。
 - 受保护文章接口在数据库故障时返回 503（中间件行为），由 `TestPostHandlerAuthDBUnavailable` 覆盖；公开读接口的 500 由 `TestPostHandlerReadInternalError` 覆盖。
 
@@ -603,4 +603,139 @@ SMOKE_BASE_URL=http://localhost:8080 go test -tags smoke -count=1 -v ./smoke
 - SQL 日志暂不带 `request_id`：service 尚未接收 `context.Context`，列为迭代 2。
 - prod `LOG_LEVEL=warn` 会隐藏 2xx 访问日志；需要全量访问日志时临时设 `LOG_LEVEL=info`。
 - panic 的 HTTP 路径未放进 curl 冒烟（需要专门路由），由 `router`/`middleware` 自动化测试覆盖。
-- `/healthz`、优雅关闭与评论冒烟仍未实现，见 tasks.md 第 5、8、9 节。
+- 评论、`/healthz`、优雅关闭的测试结果见第十三、十四节；`/readyz` 留到迭代 6。
+
+## 十三、评论 CRUD（2026-12-01）
+
+### 13.1 自动化测试
+
+```bash
+cd go/homework4
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race -count=1 -p 1 ./...
+```
+
+本轮相关包结果（全量包均 ok，无 `DATA RACE`）：
+
+```text
+ok  	blog/handlers	44.674s
+ok  	blog/service	18.234s
+```
+
+service 层（`service/comment_test.go`，11 个）：
+
+| 测试 | 覆盖点 | 结果 |
+|---|---|---|
+| `TestCreateComment` | 内容 trim、状态固定 `approved`、ID/CreatedAt 回填、落库一致 | PASS |
+| `TestCreateCommentInvalidContent` | 空串、纯空白、换行制表符、1001 字符 → `ErrInvalidInput`，均不落库 | PASS |
+| `TestCreateCommentLengthBoundary` | 1000 个汉字（rune 计数）允许 | PASS |
+| `TestCreateCommentPostNotFound` | 文章不存在 → `ErrPostNotFound`，不落库 | PASS |
+| `TestListCommentsByPost` | 只返回 `approved` 且未软删除；按文章隔离；`Preload("User")` 带回 username | PASS |
+| `TestListCommentsOrder` | 按 `created_at ASC` 返回 | PASS |
+| `TestListCommentsEmpty` | 空结果是 `[]` 而非 `null` | PASS |
+| `TestListCommentsPostNotFound` | 文章不存在 → `ErrPostNotFound` | PASS |
+| `TestDeleteComment` | 非作者 403；作者软删除且 `deleted_at` 写入；重复删除/不存在 404 | PASS |
+| `TestDeleteCommentConcurrent` | 两个 goroutine 同时删除，恰好一个成功、一个 404 | PASS |
+| `TestDeletePostCascadesComments` | 硬删除文章后评论被 `ON DELETE CASCADE` 带走 | PASS |
+
+handler 层（`handlers/comment_test.go` + `handlers/handler_edge_test.go`，15 个）：
+
+| 测试 | 覆盖点 | 结果 |
+|---|---|---|
+| `TestCreateCommentHandler` | 201、六字段响应、trim、作者取自 token、不暴露 `status` | PASS |
+| `TestCreateCommentHandlerBadRequest` | 路径 id 非数字/0/负数、缺 content、空白、1001 字符、非法 JSON、空体、内容校验先于文章存在性（10 个子用例） | PASS |
+| `TestCreateCommentHandlerUnauthorized` | 无 token → 401/`40100` | PASS |
+| `TestCreateCommentHandlerPostNotFound` | 文章不存在 → 404/`40400` | PASS |
+| `TestListCommentsHandler` | 公开可读、只含 approved、按时间排序、username 正确、每条不带 `status` | PASS |
+| `TestListCommentsEmptyHandler` | `data` 为 `[]` | PASS |
+| `TestListCommentsHandlerBadRequest` | 路径 id 非法 → 400/`40000` | PASS |
+| `TestListCommentsHandlerPostNotFound` | 文章不存在 → 404/`40400` | PASS |
+| `TestDeleteCommentHandler` | 未登录 401、id 非法 400、非作者 403、作者 200 且无 `data`、库内为软删除 | PASS |
+| `TestPublicReadIgnoresBadToken` | 文章/评论公开读带坏 token 仍 200 | PASS |
+| `TestCreateCommentIgnoresForgedFields` | 请求体伪造 `user_id`/`post_id`/`status`/`username` 全部忽略，作者与状态由服务端决定 | PASS |
+| `TestCommentHandlerOldToken` | 二次登录后旧 token 因 `token_version` 递增返回 401，新 token 201 | PASS |
+| `TestCommentHandlerInternalError` | 重命名 comments 表制造 DB 故障：创建/删除 → 500 且文案为「服务器内部错误」 | PASS |
+| `TestListCommentsHandlerInternalError` | 关闭连接池后公开列表 → 500 | PASS |
+| `TestPostWriteInternalError` | 重命名 posts 表：文章创建/更新/删除 → 500 | PASS |
+
+### 13.2 冒烟测试
+
+```bash
+SMOKE_BASE_URL=http://localhost:18081 go test -tags smoke -count=1 -v ./smoke
+```
+
+结果：
+
+```text
+--- PASS: TestSmoke (0.64s)
+    --- PASS: TestSmoke/评论流程 (0.18s)
+    --- PASS: TestSmoke/健康检查 (0.00s)
+    ...（全部 12 个子用例 PASS）
+```
+
+评论冒烟覆盖：无 token 401、空白内容 400、1001 字符 400、文章不存在 404、两条评论按发表顺序返回、伪造 `user_id`/`status` 被忽略、非作者删除 403、作者删除 200、删除后列表不可见、重复删除 404、删除带评论文章 200 且评论级联消失。
+
+### 13.3 结论
+
+评论三个接口的成功与失败矩阵全部有自动化覆盖；service 并发删除、外键竞态和 handler DB 故障路径均已验证。已知边界：`status` 审核流未开放（40900 预留），评论列表暂不分页，均按 roadmap 留到后续迭代。
+
+## 十四、生产基线：健康检查与优雅关闭（2026-12-02）
+
+### 14.1 健康检查自动化
+
+`handlers/health_test.go`（3 个）：
+
+| 测试 | 覆盖点 | 结果 |
+|---|---|---|
+| `TestHealthHandlerOK` | DB 正常 → 200、`code=0`、`data.status=ok` | PASS |
+| `TestHealthHandlerDatabaseDown` | 关闭连接池 → 503/`50301`、无 `data`、响应不含内部错误 | PASS |
+| `TestHealthHandlerIgnoresAuthorization` | 带伪造 Bearer → 仍 200（healthz 不挂鉴权） | PASS |
+
+### 14.2 健康检查冒烟
+
+正常路径随 `TestSmoke/健康检查` 一起跑：200、`request_id` 响应头与响应体一致、伪造 token 仍 200、`POST /healthz` → 405/`40500`、带查询参数仍 200。
+
+故障路径（与正常冒烟互斥，停库单跑）：
+
+```bash
+docker compose stop db
+SMOKE_BASE_URL=http://localhost:18081 SMOKE_HEALTHZ_DOWN=1 \
+  go test -tags smoke -count=1 -run TestHealthzDatabaseDown -v ./smoke
+docker compose start db
+```
+
+结果：
+
+```text
+--- PASS: TestHealthzDatabaseDown (0.00s)
+```
+
+断言 503/`50301`、`message=服务器不可用`、无 `data`、响应中不含 `sql`/`dial`/`connection`/`refused`/`postgres`/`gorm`/`password`；恢复数据库后 `/healthz` 回到 200。
+
+### 14.3 优雅关闭复现
+
+用同一份慢上传请求（900KB）在请求进行中发送 `SIGTERM`，对比改前（8.1 之前）与改后：
+
+| 观察点 | 改前（普通 `ListenAndServe`） | 改后（`http.Server` + `Shutdown`） |
+|---|---|---|
+| 在途请求 | `curl` 退出码 55（Broken pipe），HTTP 000 | `curl` 退出码 0，HTTP 201 |
+| 进程退出码 | 143（128+15，被信号直接杀掉） | 0 |
+| 日志 | 无关闭记录 | 「收到退出信号，开始优雅关闭」→「server 已退出」 |
+
+改后实际输出（节选）：
+
+```text
+[new] curl 退出码=0
+[new] curl=201
+[new] app 退出码=0
+time=... level=INFO msg=收到退出信号，开始优雅关闭
+time=... level=INFO msg="server 已退出"
+```
+
+验证顺序符合设计：停止接收新连接 → 等在途请求完成 → 最多 10 秒 → 关闭数据库连接池 → 正常退出。演示用的二进制和脚本放在 `/tmp`，不入库。
+
+### 14.4 结论
+
+`/healthz` 的 200/503 两条路径、免鉴权与不泄露内部细节均有自动化与冒烟双重覆盖；优雅关闭从「请求被切断、退出码 143」变为「在途请求完成、退出码 0」。
+
+已知边界：`/readyz` 留到迭代 6；8.2 的 `serve(ctx, srv)` 抽取为可选任务，未做。

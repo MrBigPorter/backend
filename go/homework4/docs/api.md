@@ -119,11 +119,13 @@ Content-Type: application/json
 GET /api/v1/posts
 ```
 
-成功返回 200，data 为数组，按 `created_at` 倒序、同一时间按 `id` 倒序；无数据时是 `[]`，不是 `null`。迭代 0 不分页，列表与详情用同一个文章结构。
+成功返回 200，data 为数组，按 `created_at` 倒序、同一时间按 `id` 倒序；无数据时是 `[]`，不是 `null`。迭代 0 不分页。
+
+列表只返回摘要字段，**不包含 `content`**（数据库也不会查询正文列）；正文只在详情接口返回。
 
 ```json
 {"code":0,"message":"ok","data":[
-  {"id":2,"title":"第二篇","content":"world","user_id":1,"username":"porter","created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"}
+  {"id":2,"title":"第二篇","user_id":1,"username":"porter","status":"published","view_count":12,"created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"}
 ]}
 ```
 
@@ -135,7 +137,7 @@ GET /api/v1/posts
 GET /api/v1/posts/1
 ```
 
-- 200：data 为单个文章，字段同上
+- 200：data 为单个文章，比列表多一个 `content` 字段
 - 400：`:id` 为 `0`、负数或非数字（`code=40000`），不查库
 - 404：文章不存在（`code=40400`，「资源不存在」）
 - 500：数据库错误（`code=50000`）
@@ -262,6 +264,14 @@ GET /api/v1/posts?page=2&size=10&q=gorm&tag=go
 ```
 
 `page` 默认 1，`size` 默认 10、上限 100，越界自动归一化；空结果返回 `[]`。
+
+作者列表复用同一套参数与六字段信封：
+
+```http
+GET /api/v1/users/me/posts?page=2&size=10
+```
+
+需要登录，只返回当前用户的 `draft` 与 `published` 文章，每项是不含 `content` 的八字段摘要。
 
 ## 四、迭代 0 冒烟脚本
 

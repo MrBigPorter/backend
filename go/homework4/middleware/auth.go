@@ -15,7 +15,6 @@ import (
 // RequireAuth 返回鉴权中间件：校验 Bearer token 和用户当前的 token_version。
 // 通过后把 user_id、username 写入上下文，供后续 handler 使用。
 // 失败统一 401「登录已失效，请重新登录」；数据库故障返回 503，不当作未登录。
-// 注意：本轮只实现并测试，尚未挂载到任何业务路由（任务 6.2）。
 func RequireAuth(db *gorm.DB, secret string) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		// 1. 取 Authorization，要求 "Bearer <token>"；缺头或格式不对都算无效。
@@ -36,7 +35,8 @@ func RequireAuth(db *gorm.DB, secret string) gin.HandlerFunc {
 
 		// 3. 只查 token_version 一列：鉴权只需要比对版本，不需要整行用户数据。
 		var user models.User
-		err = db.Select("token_version").First(&user, claims.UserID).Error
+		// WithContext 把请求 context 挂到这次查询上：超时/断连能取消 SQL，日志也能带上 request_id。
+		err = db.WithContext(ctx.Request.Context()).Select("token_version").First(&user, claims.UserID).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// 用户已被删除，这个 token 也随之失效。
 			response.Unauthorized(ctx, "登录已失效，请重新登录")

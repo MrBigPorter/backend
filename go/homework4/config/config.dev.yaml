@@ -3,3 +3,8 @@ database_url: "host=localhost port=5433 user=blog password=blog dbname=blog sslm
 jwt_secret: "dev-secret-change-me-at-least-32-bytes"
 log_level: info
 log_format: text
+# 连接池上限：PostgreSQL max_connections=100，单实例留 25 给迁移/监控/psql 余量
+db_max_open_conns: 25
+db_max_idle_conns: 10
+db_conn_max_lifetime: 30m
+db_conn_max_idle_time: 10m
