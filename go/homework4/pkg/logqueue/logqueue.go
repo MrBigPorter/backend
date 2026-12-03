@@ -49,21 +49,17 @@ type Queue struct {
 	done    chan struct{}
 }
 
-// New 创建队列并启动唯一的 worker；size 来自配置 log_queue_size（默认 1024）。
 func New(size int) *Queue {
 	q := &Queue{
 		ch:   make(chan func(), size),
-		done: make(chan struct{}),
+		done: make(chan struct{}), //done不需值
 	}
-	go q.worker()
+	go q.worker() // 没有这行，没人消费，Enqueue 满了永远丢
 	return q
 }
 
 // Enqueue 非阻塞投递：队列满时丢弃并计数，绝不阻塞调用方。
 func (q *Queue) Enqueue(f func()) bool {
-	// TODO(你): 用 select 做非阻塞投递
-	//   case q.ch <- f:   // 投递成功
-	//   default:          // 队列满：dropped 加一，然后返回
 	select {
 	//放进队列
 	case q.ch <- f:
@@ -77,22 +73,21 @@ func (q *Queue) Enqueue(f func()) bool {
 
 // Dropped 返回累计丢弃条数。
 func (q *Queue) Dropped() int64 {
-	// TODO(你): 原子读 dropped
 	return q.dropped.Load()
 }
 
 // Close 关闭队列，并等待 worker 把剩余任务全部执行完。
 // 只能在停止接收新请求之后调用，且全局只调一次。
 func (q *Queue) Close() {
-	// TODO(你): close(q.ch) 之后等 <-q.done，保证返回时日志已经写完
 	close(q.ch)
+	//取得，不给任何人，扔掉
 	<-q.done
 }
 
 // worker 唯一的消费者：按投递顺序执行函数，直到 channel 关闭且取空。
 func (q *Queue) worker() {
-	// TODO(你): for f := range q.ch { f() }
 	//   循环结束后 close(q.done)，告诉 Close “我已经退出了”
+	//range默认就是一一直 <- ch取得 给f
 	for f := range q.ch {
 		f()
 	}
