@@ -42,7 +42,7 @@
 
 ## 5. 基础设施：计数、异步日志、超时、SQL 日志
 
-- [ ] 5.1 新增 `pkg/counter`：`map[uint]*atomic.Int64` + RWMutex，提供 `Inc`/`Pending`/`TakeBatch`/`Add`。验证：100 goroutine × 1000 次 `Inc` 后总和为 100000，`-race` 无竞争。
+- [x] 5.1 新增 `pkg/counter`：`map[uint]*atomic.Int64` + RWMutex，提供 `Inc`/`Pending`/`TakeBatch`/`Add`。验证：100 goroutine × 1000 次 `Inc` 后总和为 100000，`-race` 无竞争。→ `TestCounterConcurrentInc`、`TestCounterConcurrentTakeBatchNoLoss`（取走 + 剩余 = 总 Inc）等 8 个用例全绿；笔记见 `docs/learning-notes.md`
 - [ ] 5.2 接入浏览量：公开详情成功后 `Inc`，响应值 = DB 值 + `Pending`；后台 ticker 5s flush（批量上限 500、超时 2s），失败整批 `Add` 回加。验证：ticker 到点后 DB 值正确；响应值在 flush 前包含 pending；已删除文章的 pending 被消费但不增加 DB、不回加；注入 DB 故障后计数回加，下一轮重试成功。
 - [ ] 5.3 `main.go` 关闭顺序：`Shutdown` 返回 → drain 访问日志（带超时）→ `FlushAll` → `sqlDB.Close()`。验证：在途慢请求进行中 `kill -TERM`，请求完成、计数落库、退出码 0。
 - [ ] 5.4 新增 `pkg/logqueue`：有界 `chan func()`（容量 1024）、单 worker、非阻塞投递、满则 `atomic` 丢弃计数。验证：投递 N 条后 drain 计数为 N；填满队列后 drop 计数增加且投递不阻塞；关闭后 worker 退出、channel 不 panic。
