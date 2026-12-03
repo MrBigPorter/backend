@@ -218,7 +218,7 @@ func TestRequireAuthSQLLogCarriesRequestID(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
 	engine.Use(middleware.RequestID())
-	engine.Use(middleware.AccessLog(l))
+	engine.Use(middleware.AccessLog(l, nil))
 	engine.Use(middleware.RequireAuth(conn, testSecret))
 	engine.GET("/me", func(c *gin.Context) {
 		response.Ok(c, nil)

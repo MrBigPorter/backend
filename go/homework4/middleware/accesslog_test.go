@@ -2,23 +2,50 @@ package middleware_test
 
 import (
 	"bytes"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"blog/middleware"
 	"blog/pkg/logger"
+	"blog/pkg/logqueue"
 	"blog/pkg/response"
 
 	"github.com/gin-gonic/gin"
 )
 
-func newAccessLogEngine(t *testing.T, buf *bytes.Buffer) *gin.Engine {
+// syncBuffer 给异步日志用：worker goroutine 写、测试 goroutine 读，bytes.Buffer 不安全。
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func newAccessLogEngine(t *testing.T, w io.Writer) *gin.Engine {
+	t.Helper()
+	return newAccessLogEngineWithQueue(t, w, nil)
+}
+
+func newAccessLogEngineWithQueue(t *testing.T, w io.Writer, q *logqueue.Queue) *gin.Engine {
 	t.Helper()
 
-	l, err := logger.New(logger.Options{Level: slog.LevelInfo, Format: "text", Writer: buf})
+	l, err := logger.New(logger.Options{Level: slog.LevelInfo, Format: "text", Writer: w})
 	if err != nil {
 		t.Fatalf("创建 logger 失败: %v", err)
 	}
@@ -26,7 +53,7 @@ func newAccessLogEngine(t *testing.T, buf *bytes.Buffer) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.Use(middleware.RequestID())
-	r.Use(middleware.AccessLog(l))
+	r.Use(middleware.AccessLog(l, q))
 
 	r.GET("/ok", func(c *gin.Context) {
 		response.Ok(c, gin.H{"ok": true})
@@ -84,6 +111,108 @@ func TestAccessLogLevels(t *testing.T) {
 			}
 		})
 	}
+}
+
+// 启用队列后访问日志由 worker 异步写出：请求返回后轮询等待日志出现。
+func TestAccessLogAsyncEnqueued(t *testing.T) {
+	buf := &syncBuffer{}
+	q := logqueue.New(8)
+	t.Cleanup(q.Close)
+
+	engine := newAccessLogEngineWithQueue(t, buf, q)
+	doAccessLogGet(t, engine, "/ok")
+
+	waitForLog(t, buf, "msg=http_request")
+	out := buf.String()
+	if !strings.Contains(out, "status=200") {
+		t.Fatalf("异步访问日志缺少 status=200: %s", out)
+	}
+	if n := q.Dropped(); n != 0 {
+		t.Fatalf("容量充足却丢弃了 %d 条", n)
+	}
+}
+
+// 队列满时请求必须照常成功，丢弃由 Queue 内部计数。
+func TestAccessLogDroppedWhenQueueFull(t *testing.T) {
+	buf := &syncBuffer{}
+	q := logqueue.New(1)
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		close(release)
+		q.Close()
+	})
+
+	// 先塞一个阻塞任务，并等 worker 真正进入它，再用一个任务占满缓冲。
+	started := make(chan struct{})
+	q.Enqueue(func() {
+		close(started)
+		<-release
+	})
+	<-started
+	q.Enqueue(func() {})
+
+	engine := newAccessLogEngineWithQueue(t, buf, q)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/ok", nil)
+	engine.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("队列满时请求状态码 = %d，期望 200", rec.Code)
+	}
+	if n := q.Dropped(); n == 0 {
+		t.Fatal("队列满时 Dropped 没有增加")
+	}
+}
+
+// 队列满时 5xx 日志仍必须同步写出，不能被丢弃。
+func TestAccessLogServerErrorSyncWhenQueueFull(t *testing.T) {
+	buf := &syncBuffer{}
+	q := logqueue.New(1)
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		close(release)
+		q.Close()
+	})
+
+	started := make(chan struct{})
+	q.Enqueue(func() {
+		close(started)
+		<-release
+	})
+	<-started
+	q.Enqueue(func() {})
+
+	engine := newAccessLogEngineWithQueue(t, buf, q)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/err", nil)
+	engine.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("状态码 = %d，期望 500", rec.Code)
+	}
+	// 同步路径：ServeHTTP 返回时日志一定已经写出，不需要等待。
+	out := buf.String()
+	for _, want := range []string{"msg=http_request", "level=ERROR", "status=500"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("队列满时 5xx 日志缺少 %q: %s", want, out)
+		}
+	}
+}
+
+// waitForLog 轮询等待异步日志出现，避免依赖 worker 的调度时机。
+func waitForLog(t *testing.T, buf interface{ String() string }, substr string) {
+	t.Helper()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), substr) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("等待日志 %q 超时，当前内容: %s", substr, buf.String())
 }
 
 func TestAccessLogHandlerUsesSameLogger(t *testing.T) {

@@ -33,7 +33,7 @@ func newTimeoutEngine(t *testing.T, d time.Duration, buf *bytes.Buffer) *gin.Eng
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.Use(middleware.RequestID())
-	r.Use(middleware.AccessLog(l))
+	r.Use(middleware.AccessLog(l, nil))
 	r.Use(middleware.Timeout(d))
 
 	// 慢 handler：不写响应，超时后由中间件补 504。

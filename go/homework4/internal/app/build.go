@@ -9,6 +9,7 @@ import (
 	"blog/config"
 	"blog/db"
 	"blog/handlers"
+	"blog/pkg/logqueue"
 	"blog/repository"
 	"blog/router"
 	"blog/service"
@@ -18,9 +19,10 @@ import (
 
 // deps 是启动后要一直持有的东西：Run 用它起服务、关库。
 type deps struct {
-	db      *gorm.DB
-	sqlDB   *sql.DB
-	handler http.Handler
+	db       *gorm.DB
+	sqlDB    *sql.DB
+	handler  http.Handler
+	logQueue *logqueue.Queue // 访问日志异步队列；nil 表示同步写
 }
 
 // build 从配置开始完成连库、结构检查和全部装配。
@@ -45,7 +47,17 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 		return nil, fmt.Errorf("获取底层 sql.DB 失败: %w", err)
 	}
 
-	d := &deps{db: dbConn, sqlDB: sqlDB}
+	// 访问日志队列：容量来自配置；手工构造的 Config 没设时退化为同步写（nil）。
+	// logqueue.New 内部做两件事：建带缓冲的 channel，并 `go worker()` 启动
+	// 唯一的消费者 goroutine——New 返回时它已经在 channel 上等任务了。
+	var logQueue *logqueue.Queue
+	if cfg.LogQueueSize > 0 {
+		logQueue = logqueue.New(cfg.LogQueueSize)
+	}
+
+	// 队列同时交给 router（请求侧入队）和 deps（关闭时排空），
+	// 两边持有的是同一个实例，所以 Close 一定能等到所有已入队闭包执行完。
+	d := &deps{db: dbConn, sqlDB: sqlDB, logQueue: logQueue}
 
 	// 结构不对就快速失败；先把刚打开的连接池关掉，旧代码是直接 os.Exit 走人。
 	if err := checkSchema(dbConn); err != nil {
@@ -79,14 +91,27 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 		router.WithLogger(log),
 		router.WithEnv(cfg.Env),
 		router.WithRequestTimeout(cfg.RequestTimeout),
+		// 队列经 router 传给 AccessLog：2xx/4xx 入队异步写，
+		// 5xx（含 panic 转 500）仍由请求线程同步写，不经过队列。
+		router.WithLogQueue(logQueue),
 	)
 
 	return d, nil
 }
 
-// close 只关底层连接池；GORM 句柄共用同一个池，不用单独关。
+// close 先排空访问日志队列，再关底层连接池；GORM 句柄共用同一个池，不用单独关。
+// 队列必须在 HTTP server 停止收新请求之后才关，否则会丢最后一批日志。
 func (d *deps) close(log *slog.Logger) {
-	if d == nil || d.sqlDB == nil {
+	if d == nil {
+		return
+	}
+	if d.logQueue != nil {
+		// Close 先 close(ch)，worker 把剩余闭包全部执行完才返回。
+		// 必须在 HTTP Shutdown 之后调用：那时不再有新请求 Enqueue，
+		// 既不会 send on closed channel，也不会丢掉最后一批日志。
+		d.logQueue.Close()
+	}
+	if d.sqlDB == nil {
 		return
 	}
 	if err := d.sqlDB.Close(); err != nil {

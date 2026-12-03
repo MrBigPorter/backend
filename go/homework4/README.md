@@ -8,6 +8,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 |---|---|
 | [docs/requirements.md](docs/requirements.md) | 作业要求映射、功能与非功能需求 |
 | [docs/architecture.md](docs/architecture.md) | 技术选型、分层、部署与请求链路、并发设计 |
+| [docs/logging-flow.md](docs/logging-flow.md) | 日志全链路时序图（请求日志、异步队列、丢弃上报、关闭排空） |
 | [docs/database.md](docs/database.md) | ER 图、表结构、Schema 演进、迁移规范 |
 | [docs/environment.md](docs/environment.md) | Viper 配置、环境变量与工具清单 |
 | [docs/runbook.md](docs/runbook.md) | 开发 / 测试 / 生产环境的启动、验证与排错命令 |

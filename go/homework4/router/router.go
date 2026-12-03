@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"blog/middleware"
+	"blog/pkg/logqueue"
 	"blog/pkg/response"
 
 	"github.com/gin-gonic/gin"
@@ -47,9 +48,10 @@ type Handlers struct {
 type Option func(*options)
 
 type options struct {
-	logger  *slog.Logger
-	env     string
-	timeout time.Duration
+	logger   *slog.Logger
+	env      string
+	timeout  time.Duration
+	logQueue *logqueue.Queue
 }
 
 // WithLogger 指定访问日志和 panic 日志使用的 logger。
@@ -63,6 +65,13 @@ func WithLogger(l *slog.Logger) Option {
 func WithEnv(env string) Option {
 	return func(o *options) {
 		o.env = env
+	}
+}
+
+// WithLogQueue 指定访问日志的异步队列；不传则访问日志同步写。
+func WithLogQueue(q *logqueue.Queue) Option {
+	return func(o *options) {
+		o.logQueue = q
 	}
 }
 
@@ -104,7 +113,7 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 	r.Use(middleware.RequestID())
 	// AccessLog 记录结构化访问日志；Recovery 把 panic 转成 500，避免进程退出。
 	// AccessLog 必须在 Recovery 外层，才能记录 panic 后的 500。
-	r.Use(middleware.AccessLog(o.logger))
+	r.Use(middleware.AccessLog(o.logger, o.logQueue))
 	r.Use(middleware.Recovery())
 	// 全局限制请求体为 1MB（1 << 20 字节），登录/注册共用。
 	r.Use(middleware.BodyLimit(1 << 20))

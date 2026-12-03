@@ -27,8 +27,13 @@ func Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// defer 保证 serve（含 Shutdown）返回后才关连接池。
+	// defer 保证 serve（含 Shutdown）返回后才收尾：d.close 先排空日志队列，再关连接池。
 	defer d.close(appLog)
+
+	// 定期上报访问日志丢弃数；defer 顺序保证先停上报，再关队列。
+	dropStop := make(chan struct{})
+	defer close(dropStop)
+	go reportDroppedLogs(dropStop, d.logQueue, appLog, dropReportInterval)
 
 	srv := newServer(fmt.Sprintf(":%d", cfg.Port), d.handler)
 
