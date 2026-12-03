@@ -47,7 +47,7 @@
 - [ ] 5.3 `main.go` 关闭顺序：`Shutdown` 返回 → drain 访问日志（带超时）→ `FlushAll` → `sqlDB.Close()`。验证：在途慢请求进行中 `kill -TERM`，请求完成、计数落库、退出码 0。
 - [x] 5.4 新增 `pkg/logqueue`：有界 `chan func()`（容量 1024）、单 worker、非阻塞投递、满则 `atomic` 丢弃计数。验证：投递 N 条后 drain 计数为 N；填满队列后 drop 计数增加且投递不阻塞；关闭后 worker 退出、channel 不 panic。→ `TestQueueDeliversAll`（按序执行全部）、`TestQueueDropsWhenFull`（容量 1 时满队列不阻塞、dropped 递增）、`TestQueueConcurrentEnqueue`（50×40 并发不丢）；`Close` 等 `done` 保证 drain 完成后返回
 - [ ] 5.5 接入异步访问日志：仅访问日志入队，错误/panic/启停日志同步；按固定周期输出累计 `access_log_dropped_total`。验证：日志测试断言访问日志字段齐全；队列满时请求仍成功且 drop 计数增加并周期性输出；队列满时 5xx/panic 错误日志仍同步写出；日志不含密码、token、Authorization 头与请求体。
-- [ ] 5.6 新增 `middleware/timeout.go`（3s，BodyLimit 之后、Auth 之前），超时且未写出时返回 504/50400；所有 `response.*` 写前检查 `c.Writer.Written()`。验证：慢 handler 测试返回 504、响应体只出现一次、访问日志 `status=504`。
+- [x] 5.6 新增 `middleware/timeout.go`（3s，BodyLimit 之后、Auth 之前），超时且未写出时返回 504/50400；所有 `response.*` 写前检查 `c.Writer.Written()`。验证：慢 handler 测试返回 504、响应体只出现一次、访问日志 `status=504`。→ `TestTimeoutSlowHandlerReturns504`（504/50400 + 日志 `status=504`）、`TestTimeoutFastHandlerUnaffected`、`TestTimeoutKeepsHandlerFirstWrite`（先写 200 不被覆盖）、`TestTimeoutHandlerWritten504NotDuplicated`（handler 先写 504，body 只一段）、`TestWriteSkipsSecondWrite`（`response.write` 守卫）、`TestRespondInternalMapsDeadlineExceeded`（handler 映射 504/500）
 - [ ] 5.7 在 `db/db.go` 包一层 `gormlogger.Interface`，从 `logger.FromContext(ctx)` 取请求 logger；修复 `middleware/auth.go` 查询补 `.WithContext`。验证：带固定 `X-Request-ID` 发请求，SQL 日志含同一 `request_id`；超时与客户端断开（`context.Canceled`）都让查询随 context 取消；`pg_sleep(0.25)` 记 warn，prod 快查询静默，执行失败记 error，SQL 不含参数值。
 - [x] 5.8 `config/config.go` 新增 `RequestTimeout`、`ViewFlushInterval`、`ViewFlushTimeout`、`ViewFlushBatchSize`、`LogQueueSize`，Viper 支持环境变量覆盖。验证：默认值与覆盖测试通过；`REQUEST_TIMEOUT <= 0`、`>= WriteTimeout(15s)` 或 `>= Shutdown(10s)` 时启动失败；非法 `LOG_LEVEL`/`LOG_FORMAT` 启动失败。→ `TestLoadTaskDefaults`、`TestLoadTaskEnvOverride`、`TestLoadValidation` 新增 5 个非法值子用例；`internal/app/app_test.go` 已有 bad level/bad format 用例
 - [ ] 5.9 更新 `docs/architecture.md` 与 `docs/environment.md`：中间件顺序、关闭顺序、新配置项与默认值。验证：文档描述与 `router`/`main`/`config` 实际一致。
@@ -64,7 +64,7 @@
 | 正例 | 覆盖 | 发布、可见性、作者列表、迁移回填；tasks 3.1、3.3、4.3、6.9 |
 | 反例 | 覆盖 | 非法 status/id、403/404 矩阵、重复删除；tasks 3.2、3.3、6.5、6.6 |
 | 并发 | 覆盖 | 20 并发发布、100 并发浏览、50 轮更新、并发交叉、连接池排队；tasks 6.1、6.12、5.10 |
-| 异常故障 | 覆盖 | 连接池关闭、超时/客户端断开、flush 失败回加；tasks 5.2、5.7、6.7 |
+| 异常故障 | 覆盖 | 连接池关闭、超时/客户端断开、flush 失败回加、504 单次响应；tasks 5.2、5.6、5.7、6.7 |
 | 生命周期 | 覆盖 | SIGTERM 落库、SIGKILL 丢 ≤5s；tasks 5.3、6.4 |
 | 数据量 | 覆盖 | 10 万行 `EXPLAIN`、`limit=2` 现状；tasks 6.2、6.3 |
 | 安全 | 覆盖 | IDOR、坏 token、SQL 注入、日志敏感值；tasks 6.5、6.8、6.13 |

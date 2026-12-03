@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"blog/pkg/response"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -64,7 +66,7 @@ func Timeout(d time.Duration) gin.HandlerFunc {
 		//   - Canceled：客户端断开等，连接可能已经没了，不写响应，交给访问日志记录
 		//   - Written()：handler 已经写过，直接跳过，避免双写
 		if tctx.Err() == context.DeadlineExceeded && !ctx.Writer.Written() {
-			ctx.AbortWithStatusJSON(504, gin.H{"code": 50400, "message": "请求超时"})
+			response.Timeout(ctx, "请求超时")
 		}
 	}
 }

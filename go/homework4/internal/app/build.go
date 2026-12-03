@@ -78,6 +78,7 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 		cfg.JWTSecret,
 		router.WithLogger(log),
 		router.WithEnv(cfg.Env),
+		router.WithRequestTimeout(cfg.RequestTimeout),
 	)
 
 	return d, nil

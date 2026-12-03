@@ -58,7 +58,7 @@ func (h *PostHandler) Create(c *gin.Context) {
 		}
 		logger.FromContext(c.Request.Context()).Error("create post failed", "err", err)
 		//内部报错
-		response.Internal(c, "服务器内部错误")
+		respondInternal(c, err, "服务器内部错误")
 		return
 
 	}
@@ -85,7 +85,7 @@ func (h *PostHandler) Get(c *gin.Context) {
 			return
 		}
 		logger.FromContext(c.Request.Context()).Error("get post failed", "err", err)
-		response.Internal(c, "服务器内部错误")
+		respondInternal(c, err, "服务器内部错误")
 		return
 	}
 	//返回信息
@@ -99,7 +99,7 @@ func (h *PostHandler) List(c *gin.Context) {
 	//2.只有数据库报错
 	if err != nil {
 		logger.FromContext(c.Request.Context()).Error("get post list failed", "err", err)
-		response.Internal(c, "服务器内部错误")
+		respondInternal(c, err, "服务器内部错误")
 		return
 	}
 	// 3. 转换 + 返回
@@ -145,7 +145,7 @@ func (h *PostHandler) Update(c *gin.Context) {
 			return
 		}
 		logger.FromContext(c.Request.Context()).Error("update post failed", "err", err)
-		response.Internal(c, "服务器内部错误")
+		respondInternal(c, err, "服务器内部错误")
 		return
 	}
 	//3.返回文章信息
@@ -178,7 +178,7 @@ func (h *PostHandler) Delete(c *gin.Context) {
 			return
 		}
 		logger.FromContext(c.Request.Context()).Error("delete post failed", "err", err)
-		response.Internal(c, "服务器内部错误")
+		respondInternal(c, err, "服务器内部错误")
 		return
 	}
 	//返回 nil

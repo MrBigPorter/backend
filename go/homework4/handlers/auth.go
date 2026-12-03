@@ -57,7 +57,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 
 		//  兜底：未知错误只记日志，响应里不暴露内部细节。
 		logger.FromContext(c.Request.Context()).Error("register failed", "err", err)
-		response.Internal(c, "服务器内部错误")
+		respondInternal(c, err, "服务器内部错误")
 		return
 	}
 
@@ -91,7 +91,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		}
 
 		logger.FromContext(c.Request.Context()).Error("login failed", "err", err)
-		response.Internal(c, "服务器内部错误")
+		respondInternal(c, err, "服务器内部错误")
 		return
 	}
 

@@ -4,6 +4,7 @@ package router
 
 import (
 	"log/slog"
+	"time"
 
 	"blog/middleware"
 	"blog/pkg/response"
@@ -46,8 +47,9 @@ type Handlers struct {
 type Option func(*options)
 
 type options struct {
-	logger *slog.Logger
-	env    string
+	logger  *slog.Logger
+	env     string
+	timeout time.Duration
 }
 
 // WithLogger 指定访问日志和 panic 日志使用的 logger。
@@ -64,9 +66,17 @@ func WithEnv(env string) Option {
 	}
 }
 
+// WithRequestTimeout 指定单个请求的处理时限，默认 3s。
+// handler、service、repository 通过 c.Request.Context() 继承同一个 deadline。
+func WithRequestTimeout(d time.Duration) Option {
+	return func(o *options) {
+		o.timeout = d
+	}
+}
+
 // New 创建并配置 gin.Engine，供 internal/app 启动，测试时也可以直接拿来起 httptest。
 func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine {
-	o := options{logger: slog.Default()}
+	o := options{logger: slog.Default(), timeout: 3 * time.Second}
 	for _, opt := range opts {
 		opt(&o)
 	}
@@ -98,6 +108,9 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 	r.Use(middleware.Recovery())
 	// 全局限制请求体为 1MB（1 << 20 字节），登录/注册共用。
 	r.Use(middleware.BodyLimit(1 << 20))
+	// 单请求处理时限：handler、鉴权查询、DB 操作共享同一个 deadline。
+	// 放在 BodyLimit 之后（读请求体也受约束）、鉴权之前（鉴权查询也受保护）。
+	r.Use(middleware.Timeout(o.timeout))
 
 	// 所有业务接口统一挂在 /api/v1 下，handler 内只写相对路径。
 	v1 := r.Group("/api/v1")
