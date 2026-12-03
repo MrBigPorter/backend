@@ -46,6 +46,30 @@ func TestTimeoutWrites504(t *testing.T) {
 	}
 }
 
+func TestBusinessBadRequestWrites40001(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/business", func(c *gin.Context) {
+		response.BusinessBadRequest(c, "状态不合法")
+	})
+
+	w := doGet(r, "/business")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d，期望 400", w.Code)
+	}
+
+	var got body
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v，body=%q", err, w.Body.String())
+	}
+	if got.Code != 40001 {
+		t.Errorf("code = %d，期望 40001", got.Code)
+	}
+	if got.Message != "状态不合法" {
+		t.Errorf("message = %q，期望 %q", got.Message, "状态不合法")
+	}
+}
+
 func TestWriteSkipsSecondWrite(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()

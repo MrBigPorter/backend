@@ -30,13 +30,15 @@ type rawResponse struct {
 	Data    json.RawMessage `json:"data"`
 }
 
-// postBody 对应文章响应契约的 7 个字段，用来反序列化和断言。
+// postBody 对应文章响应契约的 9 个字段，用来反序列化和断言。
 type postBody struct {
 	ID        uint      `json:"id"`
 	Title     string    `json:"title"`
 	Content   string    `json:"content"`
 	UserID    uint      `json:"user_id"`
 	Username  string    `json:"username"`
+	Status    string    `json:"status"`
+	ViewCount int64     `json:"view_count"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -127,12 +129,25 @@ func registerAndLogin(t *testing.T, engine *gin.Engine, username string) (string
 	return loginToken(t, engine, username)
 }
 
-// createPostByToken 用给定 token 创建一篇文章并置为已发布，失败直接 Fatal。
-// 迭代 2 的公开读路径只返回 published，草稿夹具在 4.5 单独加。
+// createPostByToken 用给定 token 显式创建一篇已发布文章，失败直接 Fatal。
+// 迭代 2 的公开读路径只返回 published，所以夹具必须显式带 status。
 func createPostByToken(t *testing.T, engine *gin.Engine, token, title, content string) postBody {
 	t.Helper()
+	return createPostByTokenWithStatus(t, engine, token, title, content, models.PostStatusPublished)
+}
 
-	body, err := json.Marshal(map[string]string{"title": title, "content": content})
+// createDraftPostByToken 创建草稿夹具，供可见性/作者入口用例使用。
+func createDraftPostByToken(t *testing.T, engine *gin.Engine, token, title, content string) postBody {
+	t.Helper()
+	return createPostByTokenWithStatus(t, engine, token, title, content, models.PostStatusDraft)
+}
+
+func createPostByTokenWithStatus(t *testing.T, engine *gin.Engine, token, title, content, status string) postBody {
+	t.Helper()
+
+	body, err := json.Marshal(map[string]string{
+		"title": title, "content": content, "status": status,
+	})
 	if err != nil {
 		t.Fatalf("构造请求体失败: %v", err)
 	}
@@ -143,14 +158,6 @@ func createPostByToken(t *testing.T, engine *gin.Engine, token, title, content s
 
 	var post postBody
 	decodeData(t, rec, &post)
-
-	if handlerTestDB == nil {
-		t.Fatal("handlerTestDB 未初始化，createPostByToken 需要先调用 newTestEngine")
-	}
-	if err := handlerTestDB.Model(&models.Post{}).Where("id = ?", post.ID).
-		Update("status", models.PostStatusPublished).Error; err != nil {
-		t.Fatalf("发布测试文章失败: %v", err)
-	}
 	return post
 }
 
@@ -197,10 +204,13 @@ func TestCreatePostHandler(t *testing.T) {
 		t.Fatalf("content = %q, 期望保留原文", post.Content)
 	}
 
-	// 响应字段必须正好是契约里的 7 个，不能多也不能少。
+	// 响应字段必须正好是契约里的 9 个，不能多也不能少。
 	var fields map[string]any
 	decodeData(t, rec, &fields)
-	wantKeys := []string{"id", "title", "content", "user_id", "username", "created_at", "updated_at"}
+	wantKeys := []string{
+		"id", "title", "content", "user_id", "username",
+		"status", "view_count", "created_at", "updated_at",
+	}
 	if len(fields) != len(wantKeys) {
 		t.Fatalf("响应字段数 = %d, 期望 %d, 实际: %+v", len(fields), len(wantKeys), fields)
 	}

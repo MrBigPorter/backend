@@ -42,7 +42,9 @@
 | 1 | GET | /api/v1/posts/:id/comments | 否 | 某文章评论列表 |
 | 1 | POST | /api/v1/posts/:id/comments | 是 | 发表评论 |
 | 1 | DELETE | /api/v1/comments/:id | 是 | 删除评论，仅评论作者 |
-| 2 | PATCH | /api/v1/posts/:id/publish | 是 | 草稿发布 |
+| 2 | PATCH | /api/v1/posts/:id/publish | 是 | 草稿发布，重复发布幂等 |
+| 2 | GET | /api/v1/users/me/posts | 是 | 作者文章列表，含草稿（本迭代全量） |
+| 2 | GET | /api/v1/users/me/posts/:id | 是 | 作者文章详情，含草稿 |
 | 3 | GET | /api/v1/posts?page=&size=&q=&tag= | 否 | 分页/搜索/标签筛选 |
 | 4 | GET | /api/v1/users/me | 是 | 当前用户资料 |
 | 4 | PUT | /api/v1/users/me | 是 | 更新昵称/头像 |
@@ -113,15 +115,33 @@ Content-Type: application/json
 
 完整错误码见 [errors.md](errors.md)。
 
+### 文章响应字段（迭代 2）
+
+创建、公开详情、更新和作者详情成功返回的 `data` 恰好包含九个字段，多一个都没有（发布与删除成功时只返回 `code`/`message`，不带 `data`）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| id | 整数 | 文章 ID |
+| title | 字符串 | 标题 |
+| content | 字符串 | 正文；列表类接口不返回 |
+| user_id | 整数 | 作者用户 ID |
+| username | 字符串 | 作者归一化后的用户名 |
+| status | 字符串 | `draft` 或 `published` |
+| view_count | 整数 | 浏览量 |
+| created_at | 时间字符串 | 创建时间 |
+| updated_at | 时间字符串 | 更新时间 |
+
+列表类接口（公开列表、作者列表）返回不含 `content` 的八字段摘要。响应不包含 `email`、`password`、`token_version`、`deleted_at`。
+
 ### 文章列表（迭代 0，公开）
 
 ```http
 GET /api/v1/posts
 ```
 
-成功返回 200，data 为数组，按 `created_at` 倒序、同一时间按 `id` 倒序；无数据时是 `[]`，不是 `null`。迭代 0 不分页。
+成功返回 200，data 为数组，按 `created_at` 倒序、同一时间按 `id` 倒序；无数据时是 `[]`，不是 `null`。本迭代不分页。
 
-列表只返回摘要字段，**不包含 `content`**（数据库也不会查询正文列）；正文只在详情接口返回。
+列表只返回摘要字段，**不包含 `content`**；正文只在详情接口返回。只包含 `status=published` 且未软删除的文章，草稿和已删除文章一律不可见。
 
 ```json
 {"code":0,"message":"ok","data":[
@@ -137,10 +157,12 @@ GET /api/v1/posts
 GET /api/v1/posts/1
 ```
 
-- 200：data 为单个文章，比列表多一个 `content` 字段
-- 400：`:id` 为 `0`、负数或非数字（`code=40000`），不查库
-- 404：文章不存在（`code=40400`，「资源不存在」）
+- 200：data 为单个文章，比列表多一个 `content` 字段，包含 `status` 与 `view_count`
+- 400：`:id` 为 `0`、负数、非数字或超大数（`code=40000`），不查库
+- 404：文章不存在、已软删除，或目标是草稿（`code=40400`，「资源不存在」）
 - 500：数据库错误（`code=50000`）
+
+公开接口只返回 `published` 且未删除的文章；即使带上作者本人的 token，草稿仍返回 404，公开语义不因身份改变。浏览量计数在 tasks 5.2 接入：公开详情成功返回时计数，作者入口和 404 不计数。
 
 ### 创建文章（迭代 0，需登录）
 
@@ -155,11 +177,21 @@ Authorization: Bearer <token>
 |---|---|
 | title | 必填；trim 后按字符（rune）计 1–200；存 trim 后的值 |
 | content | 必填；trim 后非空；存原值，不 trim |
+| status | 可选；缺失或 `null` 默认为 `draft`；显式只接受 `draft` / `published`，其他值（含空串、`archived`、`DRAFT`）返回 400/`40001` |
 | user_id | 不接受，传了也忽略；作者取自 token |
 
-成功返回 201，data 为完整文章结构（含 `user_id`、`username`）。`username` 是注册时归一化后的用户名。
+成功返回 201，data 为九字段完整文章结构。显式 `published` 的文章立刻出现在公开列表；默认 `draft` 只在作者入口可见。
+
+```json
+{"code":0,"message":"ok","data":{
+  "id":1,"title":"第一篇","content":"hello","user_id":1,"username":"porter",
+  "status":"draft","view_count":0,
+  "created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"
+}}
+```
 
 - 400 缺字段 / 非法 JSON / 标题为空或超过 200 字符 / 内容为空 / body 超过 1MB（`code=40000`）
+- 400 `status` 非法（`code=40001`，「状态不合法」），不写库
 - 401 无 token / token 无效、过期、版本失效（`code=40100`，「登录已失效，请重新登录」）
 - 503 鉴权时数据库不可用（`code=50301`）
 - 500 数据库错误（`code=50000`）
@@ -173,13 +205,13 @@ Authorization: Bearer <token>
 {"title":"新标题"}
 ```
 
-局部更新：`title`、`content` 至少传一个；传了就必须非空。未传的字段保持不变。
+局部更新：`title`、`content` 至少传一个；传了就必须非空。未传的字段保持不变。请求体里的 `user_id`、`status` 会被忽略，作者和状态不会被改写。
 
-- 200：data 为更新后的文章
-- 400 两个字段都没传 / 传了空值 / 非法 JSON / `:id` 非法（`code=40000`），数据不变
+- 200：data 为更新后的九字段文章
+- 400 两个字段都没传 / 传了空值 / 非法 JSON / `:id` 为 `0`、负数、非数字或超大数（`code=40000`），数据不变
 - 401 未登录或 token 失效（`code=40100`）
-- 403 文章存在但不是作者（`code=40300`，「无权限」），数据不变
-- 404 文章不存在（`code=40400`），优先于作者判断
+- 403 文章已发布但不是作者（`code=40300`，「无权限」），数据不变
+- 404 文章不存在、已软删除（优先于作者判断），或目标是他人的草稿（`code=40400`）
 - 500 数据库错误（`code=50000`）
 
 ### 删除文章（迭代 0，需登录，仅作者）
@@ -189,11 +221,70 @@ DELETE /api/v1/posts/1
 Authorization: Bearer <token>
 ```
 
+软删除：数据行保留并写入 `deleted_at`；删除后公开列表、公开详情和作者入口都不再可见，评论行保留。重复删除返回 404。
+
 - 200：`{"code":0,"message":"ok"}`，统一结构，不使用 204
-- 400 `:id` 非法（`code=40000`）
+- 400 `:id` 为 `0`、负数、非数字或超大数（`code=40000`）
 - 401 未登录或 token 失效（`code=40100`）
-- 403 文章存在但不是作者（`code=40300`）
-- 404 文章不存在或已删除（`code=40400`）
+- 403 文章已发布但不是作者（`code=40300`，「无权限」）
+- 404 文章不存在、已删除，或目标是他人的草稿（`code=40400`）
+- 500 数据库错误（`code=50000`）
+
+### 发布文章（迭代 2，需登录，仅作者）
+
+```http
+PATCH /api/v1/posts/1/publish
+Authorization: Bearer <token>
+```
+
+把草稿置为 `published`。只接受状态迁移 `draft → published`；对已发布文章重复调用返回 200，不报 409。
+
+成功返回 200、`code=0`，响应体只有 `code`/`message`（`data` 省略，与删除接口一致）。发布后文章立即出现在公开列表与公开详情。
+
+- 200 发布成功，或文章本来就是 `published`（幂等）
+- 400 `:id` 为 `0`、负数、非数字或超大数（`code=40000`），不查库
+- 401 未登录或 token 失效（`code=40100`）
+- 403 文章已发布但不是作者（`code=40300`，「无权限」）
+- 404 文章不存在、已软删除，或目标是他人的草稿（`code=40400`），不泄露草稿存在
+- 500 数据库错误（`code=50000`）
+
+### 作者文章列表（迭代 2，需登录）
+
+```http
+GET /api/v1/users/me/posts
+Authorization: Bearer <token>
+```
+
+返回当前用户所有未删除文章，**包含草稿**，不包含他人文章。按 `created_at DESC, id DESC` 排序；无文章时 `data` 为 `[]`。
+
+每项是不含 `content` 的八字段摘要，包含 `status` 与 `view_count`：
+
+```json
+{"code":0,"message":"ok","data":[
+  {"id":3,"title":"草稿","user_id":1,"username":"porter","status":"draft","view_count":0,"created_at":"2026-11-29T11:00:00Z","updated_at":"2026-11-29T11:00:00Z"}
+]}
+```
+
+本迭代全量返回，不分页；分页在迭代 3 接入。
+
+- 200 成功；无文章时为 `[]`
+- 401 未登录或 token 失效（`code=40100`）
+- 503 鉴权时数据库不可用（`code=50301`）
+- 500 数据库错误（`code=50000`）
+
+### 作者文章详情（迭代 2，需登录）
+
+```http
+GET /api/v1/users/me/posts/1
+Authorization: Bearer <token>
+```
+
+作者查看自己的文章，草稿也返回完整九字段内容。访问他人文章一律 404，响应不包含标题或内容；发布与查看作者详情都不增加 `view_count`。
+
+- 200：data 为九字段完整文章，含 `status`；已发布文章还带当前 `view_count`
+- 400 `:id` 为 `0`、负数、非数字或超大数（`code=40000`），不查库
+- 401 未登录或 token 失效（`code=40100`）
+- 404 文章不存在、已软删除，或属于他人（`code=40400`）
 - 500 数据库错误（`code=50000`）
 
 ### 评论列表（迭代 1，公开）
@@ -265,13 +356,13 @@ GET /api/v1/posts?page=2&size=10&q=gorm&tag=go
 
 `page` 默认 1，`size` 默认 10、上限 100，越界自动归一化；空结果返回 `[]`。
 
-作者列表复用同一套参数与六字段信封：
+作者列表计划复用同一套参数与六字段信封：
 
 ```http
 GET /api/v1/users/me/posts?page=2&size=10
 ```
 
-需要登录，只返回当前用户的 `draft` 与 `published` 文章，每项是不含 `content` 的八字段摘要。
+需要登录，只返回当前用户的 `draft` 与 `published` 文章，每项是不含 `content` 的八字段摘要。**迭代 2 尚未分页**，作者列表当前全量返回；上表参数在迭代 3 接入，不要按已支持分页使用。
 
 ## 四、迭代 0 冒烟脚本
 

@@ -26,6 +26,9 @@ func (h *PostHandler) PostRoutes(public, protected *gin.RouterGroup) {
 	protected.POST("/posts", h.Create)
 	protected.PUT("/posts/:id", h.Update)
 	protected.DELETE("/posts/:id", h.Delete)
+	protected.PATCH("posts/:id/publish", h.Publish)
+	protected.GET("/users/me/posts", h.ListMine)
+	protected.GET("/users/me/posts/:id", h.GetMine)
 	public.GET("/posts/:id", h.Get)
 	public.GET("/posts", h.List)
 }
@@ -177,10 +180,81 @@ func (h *PostHandler) Delete(c *gin.Context) {
 			response.Forbidden(c, "无权限")
 			return
 		}
-		logger.FromContext(c.Request.Context()).Error("delete post failed", "err", err)
+		logger.FromContext(c.Request.Context()).Error("删除post失败", "err", err)
 		respondInternal(c, err, "服务器内部错误")
 		return
 	}
 	//返回 nil
 	response.Ok(c, nil)
+}
+
+// Publish 文章
+func (h *PostHandler) Publish(c *gin.Context) {
+	//校验postID
+	id, ok := pathID(c)
+	if !ok {
+		return
+	}
+
+	userID, ok := currentUserID(c)
+	if !ok {
+		return
+	}
+
+	if err := h.post.Publish(c, userID, id); err != nil {
+		if errors.Is(err, service.ErrPostNotFound) {
+			response.NotFound(c, "资源不存在")
+			return
+		}
+		if errors.Is(err, service.ErrForbidden) {
+			response.Forbidden(c, "无权限")
+			return
+		}
+		logger.FromContext(c.Request.Context()).Error("更新post失败", "err", err)
+		respondInternal(c, err, "服务器内部错误")
+		return
+	}
+	response.Ok(c, nil)
+}
+
+// ListMine自己的文章列
+func (h *PostHandler) ListMine(c *gin.Context) {
+	//获取userID
+	userID, ok := currentUserID(c)
+	if !ok {
+		return
+	}
+	posts, err := h.post.ListMine(c, userID)
+	if err != nil {
+		//报错的加logger
+		logger.FromContext(c.Request.Context()).Error("获取我的文章列表失败", "err", err)
+		respondInternal(c, err, "服务器内部错误")
+		return
+	}
+	response.Ok(c, toPostResponses(posts))
+}
+
+// GetMine自己的某一篇文章
+func (h *PostHandler) GetMine(c *gin.Context) {
+	//获取ID
+	id, ok := pathID(c)
+	if !ok {
+		return
+	}
+	//获取userID
+	userID, ok := currentUserID(c)
+	if !ok {
+		return
+	}
+	post, err := h.post.GetMine(c, userID, id)
+	if err != nil {
+		if errors.Is(err, service.ErrPostNotFound) {
+			response.NotFound(c, "资源不存在")
+			return
+		}
+		logger.FromContext(c.Request.Context()).Error("获取我的文章失败", "err", err)
+		respondInternal(c, err, "服务器报错")
+		return
+	}
+	response.Ok(c, toPostResponse(post))
 }

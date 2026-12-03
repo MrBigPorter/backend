@@ -17,6 +17,8 @@ type postResponse struct {
 	Content   string    `json:"content"`
 	UserID    uint      `json:"user_id"`
 	Username  string    `json:"username"`
+	Status    string    `json:"status"`
+	ViewCount int64     `json:"view_count"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -46,6 +48,8 @@ func toPostResponse(p *models.Post) postResponse {
 		Content:   p.Content,
 		UserID:    p.UserID,
 		Username:  p.User.Username,
+		Status:    p.Status,
+		ViewCount: p.ViewCount,
 		CreatedAt: p.CreatedAt,
 		UpdatedAt: p.UpdatedAt,
 	}

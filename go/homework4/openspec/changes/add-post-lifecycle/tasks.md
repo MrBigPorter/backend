@@ -21,7 +21,7 @@
 
 ## 3. Service 状态机与业务规则
 
-- [ ] 3.1 `service/post.go` 新增 `Publish`：不存在/已删 404、已发布幂等 200、草稿执行条件 UPDATE、并发下 `RowsAffected=0` 重读后按 200。验证：状态机测试覆盖七个路径——draft→published、已发布幂等、非作者草稿 404、非作者已发布 403、不存在/已删 404、未登录 401、非法 id 400；其中 401/400 由 handler 层断言。
+- [x] 3.1 `service/post.go` 新增 `Publish`：不存在/已删 404、已发布幂等 200、草稿执行条件 UPDATE、并发下 `RowsAffected=0` 重读后按 200。验证：状态机测试覆盖七个路径——draft→published、已发布幂等、非作者草稿 404、非作者已发布 403、不存在/已删 404、未登录 401、非法 id 400；其中 401/400 由 handler 层断言。→ handler 层 `TestPublishPostHandlerSuccess/Visibility/Auth/InvalidIDNoQuery` 覆盖 401/400 与状态机。
 - [x] 3.2 `Create` 增加 `status` 校验，只接受 `draft`/`published`，其余返回 `ErrInvalidStatus`；未传或显式 `null` 默认 `draft`，显式空串仍非法。验证：表驱动测试 `""`、`archived`、`DRAFT` 均返回错误，缺失与 `null` 成功为 draft，合法值成功。
 - [x] 3.3 `Get`/`List` 拆分为公开与作者路径；`Update`/`Delete` 接入可见性规则（草稿对非作者 404、已发布非作者 403、已删一律 404）。验证：可见性矩阵测试逐行断言状态码；更新请求体带 `user_id`/`status` 时两个字段被忽略，作者与状态保持不变。（service 侧 `ListMine`/`GetMine` + `checkAuthor` 已完成，测试 `TestListMine`/`TestGetMine`/`TestUpdatePostVisibility`/`TestDeletePostVisibility`；请求体字段忽略由 4.1/4.4 handler 层覆盖）
 - [x] 3.4 修复 `service/post.go` 回查 miss 误映射：`ErrCommentNotFound` → `ErrPostNotFound`。验证：回归测试 `TestCreatePostRequeryNotFound` 用 GORM 查询回调模拟回查 miss，断言返回 `ErrPostNotFound`；handler 对 `ErrPostNotFound` 已有 404 映射。
@@ -33,12 +33,12 @@
 
 ## 4. Handlers、路由与响应码
 
-- [ ] 4.1 `handlers/post_dto.go`：`postResponse` 7→9 字段（加 `status`、`view_count`），`createPostRequest` 的 `status` 用指针或自定义解码，区分「缺失/null」与「显式空串」。验证：handler 测试逐字段断言九个键名与类型、额外键为 0；缺失/null 创建为 draft，空串返回 400。
-- [ ] 4.2 `handlers/post.go` 新增 `Publish`、`ListMine`、`GetMine`，错误映射补 `ErrInvalidStatus→400/40001`、`context.DeadlineExceeded→504/50400`。验证：handler 测试覆盖成功与各错误分支；PUT/DELETE/作者详情的 id 为 0/负数/非数字/超大数时返回 400/40000 且不查询数据库。
-- [ ] 4.3 `router/router.go` 注册：公开组 `GET /posts`、`GET /posts/:id`；保护组 `PATCH /posts/:id/publish`、`GET /users/me/posts`、`GET /users/me/posts/:id`。验证：路由测试断言未登录访问 `/users/me/posts` 返回 401，公开接口无需 token。
-- [ ] 4.4 `pkg/response` 新增 `Timeout`（504/50400）与 `BusinessBadRequest`（400/40001）。验证：单元测试断言状态码、code 与 message。
-- [ ] 4.5 更新现有 handler 测试 helper：默认创建 `published` 文章，另加 `draft` helper；`wantKeys` 7→9。验证：`go test ./handlers` 全绿。
-- [ ] 4.6 更新 `docs/api.md` 与 `docs/errors.md`：新接口、9 字段响应、40001/50400、默认 draft 与可见性；作者列表本迭代全量返回，注明分页在迭代 3 落地。验证：文档中的示例字段与 handler 测试一致。
+- [x] 4.1 `handlers/post_dto.go`：`postResponse` 7→9 字段（加 `status`、`view_count`），`createPostRequest` 的 `status` 用指针或自定义解码，区分「缺失/null」与「显式空串」。验证：handler 测试逐字段断言九个键名与类型、额外键为 0；缺失/null 创建为 draft，空串返回 400。→ `postBody`/`authorPost` 9 字段，`TestCreatePostHandler` 与 `TestGetMineHandler` 断言九个键。
+- [x] 4.2 `handlers/post.go` 新增 `Publish`、`ListMine`、`GetMine`，错误映射补 `ErrInvalidStatus→400/40001`、`context.DeadlineExceeded→504/50400`。验证：handler 测试覆盖成功与各错误分支；PUT/DELETE/作者详情的 id 为 0/负数/非数字/超大数时返回 400/40000 且不查询数据库。→ `handlers/params.go` 统一 `pathID`/`currentUserID`；`TestPostHandlerInvalidIDNoQuery` 用 GORM 查询回调断言 posts 表 0 次查询。
+- [x] 4.3 `router/router.go` 注册：公开组 `GET /posts`、`GET /posts/:id`；保护组 `PATCH /posts/:id/publish`、`GET /users/me/posts`、`GET /users/me/posts/:id`。验证：路由测试断言未登录访问 `/users/me/posts` 返回 401，公开接口无需 token。→ `TestAuthorRoutesRequireAuth`、`TestPublicPostRoutesIgnoreBadToken`。
+- [x] 4.4 `pkg/response` 新增 `Timeout`（504/50400）与 `BusinessBadRequest`（400/40001）。验证：单元测试断言状态码、code 与 message。→ `TestTimeoutWrites504`、`TestBusinessBadRequestWrites40001`。
+- [x] 4.5 更新现有 handler 测试 helper：默认创建 `published` 文章，另加 `draft` helper；`wantKeys` 7→9。验证：`go test ./handlers` 全绿。→ `createPostByToken` 显式 published，新增 `createDraftPostByToken`，`go test ./handlers` 通过。
+- [x] 4.6 更新 `docs/api.md` 与 `docs/errors.md`：新接口、9 字段响应、40001/50400、默认 draft 与可见性；作者列表本迭代全量返回，注明分页在迭代 3 落地。验证：文档中的示例字段与 handler 测试一致。→ 新增发布/作者列表/作者详情三节与九字段契约；错误矩阵扩为八列并补 403/404 可见性行。
 
 ## 5. 基础设施：计数、异步日志、超时、SQL 日志
 
