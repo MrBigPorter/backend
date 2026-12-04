@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -123,4 +124,151 @@ func TestEx5DoneSignalWaits(t *testing.T) {
 		t.Errorf("耗时 %v 太短：<-done 应该等约 1 秒", elapsed)
 	}
 	assertOrder(t, out, "开始等", "等到了")
+}
+
+// waitForCondition 轮询等待条件成立，超时则让测试失败。
+func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("等待条件成立超时（%v）", timeout)
+}
+
+func TestEx6WaitDoneReturnsTrueWhenClosed(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		close(done)
+	}()
+
+	start := time.Now()
+	if ok := waitDone(done, 2*time.Second); !ok {
+		t.Fatal("done 已关闭，waitDone 应返回 true")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("返回耗时 %v，期望约 100ms", d)
+	}
+}
+
+func TestEx6WaitDoneReturnsFalseOnTimeout(t *testing.T) {
+	done := make(chan struct{}) // 永不关闭
+
+	start := time.Now()
+	if ok := waitDone(done, 200*time.Millisecond); ok {
+		t.Fatal("done 没关闭，waitDone 应返回 false")
+	}
+	if d := time.Since(start); d < 150*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("超时耗时 %v，期望约 200ms", d)
+	}
+}
+
+func TestEx7QueueCloseDrains(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	q := NewQueue(10, func(line string) {
+		mu.Lock()
+		lines = append(lines, line)
+		mu.Unlock()
+	})
+
+	for _, line := range []string{"a", "b", "c"} {
+		if !q.Enqueue(line) {
+			t.Fatalf("Enqueue(%q) 返回 false，缓冲没满不该丢", line)
+		}
+	}
+	if !q.Close(time.Second) {
+		t.Fatal("writer 正常时 Close 应返回 true")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(lines) != 3 {
+		t.Fatalf("写完 %d 条，期望 3 条", len(lines))
+	}
+}
+
+func TestEx7QueueEnqueueDropsWhenFull(t *testing.T) {
+	gate := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate) }) }
+	defer release()
+
+	started := make(chan struct{}, 1)
+	q := NewQueue(1, func(string) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-gate // 卡住 worker，让缓冲区可控
+	})
+
+	if !q.Enqueue("a") {
+		t.Fatal("第一个 Enqueue 应成功")
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker 没有取到第一个任务")
+	}
+
+	// worker 卡在写 a，缓冲区空；放 b 后满，c 应被丢弃。
+	if !q.Enqueue("b") {
+		t.Fatal("缓冲有空位，b 应成功")
+	}
+	if q.Enqueue("c") {
+		t.Fatal("缓冲已满，c 应被丢弃返回 false")
+	}
+	release()
+	q.Close(time.Second)
+}
+
+func TestEx7QueueCloseTimesOutWhenWriterStuck(t *testing.T) {
+	gate := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate) }) }
+	defer release()
+
+	started := make(chan struct{}, 1)
+	var mu sync.Mutex
+	var lines []string
+	q := NewQueue(10, func(line string) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-gate // 模拟写 stdout 卡住
+		mu.Lock()
+		lines = append(lines, line)
+		mu.Unlock()
+	})
+
+	if !q.Enqueue("a") {
+		t.Fatal("第一个 Enqueue 应成功")
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker 没有取到第一个任务")
+	}
+
+	start := time.Now()
+	if q.Close(200 * time.Millisecond) {
+		t.Fatal("writer 卡住，Close 应超时返回 false")
+	}
+	if d := time.Since(start); d < 150*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("Close 耗时 %v，期望约 200ms", d)
+	}
+
+	// 解除阻塞后 worker 仍然会把剩余任务做完。
+	release()
+	waitForCondition(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(lines) == 1
+	})
 }

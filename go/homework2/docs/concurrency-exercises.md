@@ -1,12 +1,12 @@
-# channel 五练
+# channel 七练
 
-目标：把 `pkg/logqueue` 用到的 channel 行为拆成 5 个最小实验，一次只验证一件事。
-做完这 5 题，logqueue 里不会有陌生的写法。
+目标：把 `pkg/logqueue` 用到的 channel 行为拆成 7 个最小实验，一次只验证一件事。
+做完这 7 题，logqueue 里不会有陌生的写法；第 6、7 题直接对应「关闭排空 + 超时」。
 
 ## 规则
 
 - 代码写在 `chanlab/main.go`，每题一个 `exN()` 函数，替换掉里面的 `TODO(你)`。
-- 运行：`go run ./chanlab N`（N 是 1–5）。
+- 运行：`go run ./chanlab N`（N 是 1–7）。
 - 一次只做一题，跑出输出、确认现象后，再做下一题。
 - 做完把输出贴给助手，助手只 review 不代写。
 - 提示只给方向，不给完整代码；卡住了先描述「哪一行停住了」。
@@ -92,6 +92,40 @@
 
 **和 logqueue 的关系**：`Close()` 里 `close(q.ch)` + `<-q.done` 的组合。
 
+## 第 6 题：等 done，但不能无限等
+
+**要求**
+
+1. 实现 `waitDone(done <-chan struct{}, timeout time.Duration) bool`：
+   - `done` 在 `timeout` 内关闭 → 返回 `true`
+   - 超过 `timeout` 仍未关闭 → 返回 `false`
+2. `ex6()` 里做两次演示：100ms 后关闭的 done、永不关闭的 done（timeout 200ms），各打印结果和耗时。
+
+**验收**
+
+- 第一组返回 `true`，耗时约 100ms。
+- 第二组返回 `false`，耗时约 200ms，而不是永远卡住。
+- 能说出 `select` 里 `<-done` 和 `<-time.After(...)` 两个分支分别在等什么。
+
+**和 logqueue 的关系**：`Close()` 的 `<-q.done` 只会无限等；线上 stdout 卡住时进程永远退不出去。这一题就是 5.3 要加的「保底分支」。
+
+## 第 7 题：给队列写一个带超时的 Close
+
+**要求**
+
+1. `NewQueue(size, write)`：建 `ch chan string` 和 `done chan struct{}`，起一个 worker：
+   `for line := range ch { write(line) }`，循环结束后 `close(done)`。
+2. `Enqueue(line) bool`：`select` 非阻塞投递，满了返回 `false`。
+3. `Close(timeout) bool`：先 `close(q.ch)`，再返回 `waitDone(q.done, timeout)`。
+
+**验收**
+
+- writer 正常时：`Close` 返回 `true`，入队的行全部写完。
+- writer 卡住时：`Close` 约 `timeout` 后返回 `false`；解除阻塞后 worker 仍会写完剩余行。
+- 缓冲为 1、worker 卡住时：第一个 `Enqueue` 成功，占满后下一次返回 `false`。
+
+**和 logqueue 的关系**：这就是 `pkg/logqueue` 的 `Queue` 去掉日志格式化后的最小版本；第 6 题的超时正好补进 `Close`。
+
 ## 记录
 
 做完每題把运行输出和一句「我观察到了什么」贴到下面（或直接发给助手）。
@@ -105,3 +139,7 @@
 ### 第 4 题
 
 ### 第 5 题
+
+### 第 6 题
+
+### 第 7 题

@@ -1,5 +1,5 @@
-// channel 五练：按 docs/concurrency-exercises.md 的题目自己实现。
-// 运行：go run ./chanlab 1（1~5 选一题）
+// channel 七练：按 docs/concurrency-exercises.md 的题目自己实现。
+// 运行：go run ./chanlab 1（1~7 选一题）
 package main
 
 import (
@@ -10,7 +10,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Println("用法: go run ./chanlab <1-5>")
+		fmt.Println("用法: go run ./chanlab <1-7>")
 		return
 	}
 
@@ -25,8 +25,12 @@ func main() {
 		ex4()
 	case "5":
 		ex5()
+	case "6":
+		ex6()
+	case "7":
+		ex7()
 	default:
-		fmt.Println("题目编号只能是 1-5")
+		fmt.Println("题目编号只能是 1-7")
 	}
 }
 
@@ -140,4 +144,108 @@ func ex5() {
 	<-done //无done就直接走完退出，等不到go func()
 	fmt.Println("等到了")
 	fmt.Println("耗时", time.Since(start))
+}
+
+// 第 6 题：等 done，但不能无限等
+// 要求：实现 waitDone(done, timeout)：
+//   - done 在 timeout 内关闭 → 返回 true
+//   - 超过 timeout 仍未关闭 → 返回 false
+//
+// 验收：done 100ms 后关闭 → true；done 永不关闭、timeout=200ms → false 且耗时约 200ms。
+// 和 logqueue 的关系：Close() 里的 <-q.done 就是这个「等」，5.3 要给它加上超时分支。
+func ex6() {
+	// 情况 1：done 会关闭  信号通道，不传数据，只用来「关闭=通知」
+	done := make(chan struct{})
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		// 100ms 后发出「完成」信号
+		close(done)
+	}()
+	start := time.Now()
+	ok := waitDone(done, time.Second) // 等 done，最多等 1 秒
+	fmt.Println("关闭场景：", ok, "耗时", time.Since(start))
+
+	// 情况 2：done 永远不会关闭
+	start = time.Now()
+	ok = waitDone(make(chan struct{}), 200*time.Millisecond)
+	fmt.Println("超时场景：", ok, "耗时", time.Since(start))
+}
+
+func waitDone(done <-chan struct{}, timeout time.Duration) bool {
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+// 第 7 题：给日志队列写一个带超时的 Close
+// 要求：
+//   - NewQueue(size, write) 建 ch 和 done，起一个 worker：
+//     for line := range ch { write(line) }，循环结束后 close(done)。
+//   - Enqueue(line) 非阻塞投递，满了返回 false（select + default）。
+//   - Close(timeout) 先 close(ch)，再返回 waitDone(done, timeout)。
+//
+// 验收：正常 writer 时 Close 返回 true 且所有行都写完；
+// writer 卡住时 Close 在 timeout 后返回 false，但 worker 仍会在解除阻塞后写完剩余行。
+// 和 logqueue 的关系：这就是 `pkg/logqueue` 的 Queue 去掉日志格式化后的最小版本。
+func ex7() {
+	written := make(chan string, 10)
+	write := func(line string) {
+		time.Sleep(100 * time.Millisecond) // 模拟慢写；想复现卡死可改成 <-block
+		written <- line
+	}
+
+	q := NewQueue(10, write)
+	q.Enqueue("a")
+	q.Enqueue("b")
+
+	start := time.Now()
+	ok := q.Close(50 * time.Millisecond)
+	fmt.Println("Close 返回", ok, "耗时", time.Since(start))
+
+	time.Sleep(300 * time.Millisecond)
+	fmt.Println("worker 最终写完", len(written), "条") // 关闭超时了，但 worker 还在干活
+}
+
+type Queue struct {
+	ch   chan string
+	done chan struct{} //一个一次性的 flag，标记开关，默认开
+}
+
+func NewQueue(size int, write func(string)) *Queue {
+	q := &Queue{
+		ch:   make(chan string, size),
+		done: make(chan struct{}),
+	}
+	go func() {
+		//收到ch关闭，有缓冲的还会继续工作，排空为止
+		for line := range q.ch {
+			write(line)
+		}
+		// 到这里说明：ch 已关闭，且取空了
+		//关闭通知，然后顺便说我做完了
+		close(q.done)
+	}()
+	// 3. 立刻返回；worker 在后台阻塞等任务
+	return q
+}
+
+func (q *Queue) Enqueue(line string) bool {
+	// select 投递，满了返回 false
+	select {
+	case q.ch <- line:
+		return true
+	default:
+		return false
+	}
+}
+
+func (q *Queue) Close(timeout time.Duration) bool {
+	// ① 告诉 worker：没有新任务了
+	//worker 用 range 等它关闭才结束
+	//close(ch) 只说明「不会再送新任务」，不说明「任务都处理完了」
+	close(q.ch)
+	return waitDone(q.done, timeout)
 }
