@@ -47,6 +47,9 @@ func newTestPostService(t *testing.T) *postTestEnv {
 	if err != nil {
 		t.Fatalf("获取底层连接池失败: %v", err)
 	}
+	// 与生产同量级的上限：100 并发用例走排队，避免测试进程把 Postgres 连接打满。
+	sqlDB.SetMaxOpenConns(25)
+	sqlDB.SetMaxIdleConns(10)
 	// 每个用例一个连接池；只 TRUNCATE 不 Close 会让压测时连接数持续累积。
 	t.Cleanup(func() {
 		conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE")
@@ -891,6 +894,13 @@ func TestPostDatabaseError(t *testing.T) {
 
 	err = svc.Publish(context.Background(), user.ID, post.ID)
 	assertDBError("Publish", err)
+
+	// 作者读取：不能把数据库故障误判成 404。
+	_, err = svc.GetMine(context.Background(), user.ID, post.ID)
+	assertDBError("GetMine", err)
+
+	_, err = svc.ListMine(context.Background(), user.ID)
+	assertDBError("ListMine", err)
 }
 
 func TestPublishPost(t *testing.T) {

@@ -23,6 +23,36 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-04 驱动超时错误不包 DeadlineExceeded，慢请求被报成 500
+
+- **现象**：6.8 观测探针用事务锁住 `posts` 表，让 INSERT 卡住，3 秒后请求返回 `500/50000` 而不是 `504/50400`：
+
+  ```text
+  SQL executed  duration=2999.877ms  INSERT INTO "posts" ...
+  create post failed  err="timeout: context deadline exceeded; sql: transaction has already been committed or rolled back"
+  http_request  status=500  latency=3001.86ms
+  ```
+
+- **影响**：数据库慢查询、锁等待等超时场景会被客户端当成 500 服务端错误；监控里 504 指标失真，访问日志也记成 500。
+
+- **原因**：pgx 超时后返回的是拼接出来的错误字符串，不满足 `errors.Is(err, context.DeadlineExceeded)`，`respondInternal` 落到 500；timeout 中间件在 `c.Next()` 返回后想补 504，又发现 `Written()==true`，只能跳过。
+
+- **解法**：`respondInternal` 同时检查请求上下文：
+
+  ```go
+  if errors.Is(err, context.DeadlineExceeded) ||
+      errors.Is(c.Request.Context().Err(), context.DeadlineExceeded) {
+      response.Timeout(c, "请求超时")
+      return
+  }
+  ```
+
+  即使驱动错误没包 `DeadlineExceeded`，只要 ctx 已超时就统一 504。
+
+- **怎么提前发现**：`TestRespondInternalMapsDeadlineFromRequestContext` 用「驱动风格错误 + 已过期 ctx」复现；6.8 的锁表探针能稳定触发真实链路。
+
+- **关联**：`handlers/errors.go`、`handlers/errors_test.go`、tasks 6.8。
+
 ## 2026-12-04 装配漏字段：deps.postSvc 为 nil，服务活不过 5 秒
 
 - **现象**：SIGTERM 探针里服务 22ms 就退出，退出码 2，20 次浏览一条都没落库（`view_count=0`）：

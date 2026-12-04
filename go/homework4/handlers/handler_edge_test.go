@@ -153,4 +153,8 @@ func TestPostWriteInternalError(t *testing.T) {
 
 	rec = sendJSON(t, engine, http.MethodDelete, path, "", token)
 	assertStatus(t, rec, http.StatusInternalServerError, 50000)
+
+	// 发布走的是条件 UPDATE，鉴权已通过，数据库故障必须是 500 而不是 404/403。
+	rec = sendJSON(t, engine, http.MethodPatch, path+"/publish", "", token)
+	assertStatus(t, rec, http.StatusInternalServerError, 50000)
 }

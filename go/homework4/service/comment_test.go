@@ -43,11 +43,19 @@ func newTestCommentService(t *testing.T) *commentTestEnv {
 	if err != nil {
 		t.Fatalf("连接测试库失败: %v", err)
 	}
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatalf("获取底层连接池失败: %v", err)
+	}
+	// 与生产同量级的上限：并发用例会排队而不是把 Postgres 的 max_connections 打满。
+	sqlDB.SetMaxOpenConns(25)
+	sqlDB.SetMaxIdleConns(10)
 	if err := conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
 		t.Fatalf("清理测试数据失败: %v", err)
 	}
 	t.Cleanup(func() {
 		conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE")
+		sqlDB.Close()
 	})
 
 	return &commentTestEnv{

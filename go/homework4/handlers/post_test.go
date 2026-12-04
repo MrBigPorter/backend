@@ -557,10 +557,11 @@ func TestPostHandlerReadInternalError(t *testing.T) {
 	}
 }
 
-// 受保护接口在数据库故障时由中间件返回 503，不能当成 401。
+// 受保护接口在数据库故障时由中间件返回 503，不能当成 401；响应不泄露 SQL。
 func TestPostHandlerAuthDBUnavailable(t *testing.T) {
 	engine, conn := newTestEngine(t)
 	token, _ := registerAndLogin(t, engine, "alice")
+	created := createPostByToken(t, engine, token, "title", "content")
 
 	sqlDB, err := conn.DB()
 	if err != nil {
@@ -570,6 +571,26 @@ func TestPostHandlerAuthDBUnavailable(t *testing.T) {
 		t.Fatalf("关闭测试数据库失败: %v", err)
 	}
 
-	rec := sendJSON(t, engine, http.MethodPost, "/api/v1/posts", `{"title":"x","content":"y"}`, token)
-	assertStatus(t, rec, http.StatusServiceUnavailable, 50301)
+	cases := []struct {
+		name, method, path, body string
+	}{
+		{"创建", http.MethodPost, "/api/v1/posts", `{"title":"x","content":"y"}`},
+		{"更新", http.MethodPut, fmt.Sprintf("/api/v1/posts/%d", created.ID), `{"title":"x"}`},
+		{"发布", http.MethodPatch, fmt.Sprintf("/api/v1/posts/%d/publish", created.ID), ""},
+		{"作者列表", http.MethodGet, "/api/v1/users/me/posts", ""},
+		{"作者详情", http.MethodGet, fmt.Sprintf("/api/v1/users/me/posts/%d", created.ID), ""},
+		{"创建评论", http.MethodPost, commentPath(created.ID), `{"content":"x"}`},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := sendJSON(t, engine, tt.method, tt.path, tt.body, token)
+			resp := assertStatus(t, rec, http.StatusServiceUnavailable, 50301)
+			lower := strings.ToLower(resp.Message)
+			for _, leak := range []string{"sql", "closed", "select", "posts"} {
+				if strings.Contains(lower, leak) {
+					t.Fatalf("message 泄露内部细节 %q: %q", leak, resp.Message)
+				}
+			}
+		})
+	}
 }

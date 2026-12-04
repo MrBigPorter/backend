@@ -19,6 +19,7 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"blog/models"
@@ -96,6 +97,53 @@ func TestPublicGetCountsViewAndIncludesPending(t *testing.T) {
 	}
 	if got := views.Pending(post.ID); got != 2 {
 		t.Fatalf("非公开详情改变了计数：pending = %d，期望 2", got)
+	}
+}
+
+// 6.1 并发浏览：100 个 goroutine 同时读同一篇已发布文章，
+// 每次成功都只 Inc 一次；FlushAllViews 后 DB 恰好 +100，不多不少。
+func TestPublicGetConcurrent100CountsExactly(t *testing.T) {
+	env := newTestPostService(t)
+	views := counter.New()
+	svc := newViewService(env, nil, views)
+	user := mustCreateUser(t, env, "porter")
+	post := mustCreatePost(t, env, user.ID, "并发浏览", "内容")
+
+	const n = 100
+	start := make(chan struct{})
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := svc.Get(context.Background(), post.ID)
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("并发详情返回错误: %v", err)
+		}
+	}
+	if got := views.Pending(post.ID); got != n {
+		t.Fatalf("并发访问后 pending = %d, 期望 %d", got, n)
+	}
+
+	// 批量落库一次，DB 必须恰好等于并发次数。
+	if _, err := svc.FlushAllViews(context.Background(), 500); err != nil {
+		t.Fatalf("FlushAll 失败: %v", err)
+	}
+	if got := postViewCount(t, env, post.ID); got != n {
+		t.Fatalf("DB view_count = %d, 期望 %d（不能多算或漏算）", got, n)
+	}
+	if got := views.Pending(post.ID); got != 0 {
+		t.Fatalf("落库后 pending = %d, 期望 0", got)
 	}
 }
 

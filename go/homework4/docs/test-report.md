@@ -739,3 +739,159 @@ time=... level=INFO msg="server 已退出"
 `/healthz` 的 200/503 两条路径、免鉴权与不泄露内部细节均有自动化与冒烟双重覆盖；优雅关闭从「请求被切断、退出码 143」变为「在途请求完成、退出码 0」。
 
 已知边界：`/readyz` 留到迭代 6；8.2 的 `serve(ctx, srv)` 抽取为可选任务，未做。
+
+## 十五、迭代 2 回归与对抗性验收（2026-12-04）
+
+- 测试对象：文章生命周期（`draft`/`published`、软删除、浏览量）、`/users/me/posts`、文章与评论的可见性、观测链路、进程生命周期
+- 环境：macOS (arm64) / Go 1.27.4 / PostgreSQL 18.7（Docker，宿主端口 5433）/ 服务连独立测试库 `blog_test`（schema version 4）
+- 数据隔离：`TEST_DATABASE_URL` 与探针的 `DATABASE_URL` 都只指向 `blog_test`；probe 脚本与输出放 `/tmp`，不入库
+
+### 15.1 全量自动化回归（6.1、6.7、6.12）
+
+```text
+$ TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' make verify
+ok  	blog/config	1.481s
+ok  	blog/db	3.077s
+ok  	blog/handlers	62.409s
+ok  	blog/internal/app	3.210s
+ok  	blog/middleware	4.686s
+ok  	blog/migrations	3.703s
+ok  	blog/models	3.871s
+ok  	blog/pkg/counter	4.258s
+ok  	blog/pkg/logger	3.924s
+ok  	blog/pkg/logqueue	2.658s
+ok  	blog/pkg/response	2.394s
+ok  	blog/pkg/token	2.292s
+ok  	blog/repository	7.053s
+ok  	blog/router	2.660s
+ok  	blog/service	22.997s
+```
+
+- **6.1 并发计数与发布**：`TestPublicGetConcurrent100CountsExactly`（100 并发详情 → pending=100，flush 后 DB=100）、`TestPublishPostConcurrent`（20 并发只迁移一次）、`TestUpdatePostConcurrent`（50 轮不丢字段），`-race` 通过。
+- **6.7 依赖故障**：`service.TestPostDatabaseError` 扩到 Create/List/Get/Update/Delete/Publish/GetMine/ListMine，关池后不误判 404/403/400；`handlers.TestPostHandlerAuthDBUnavailable` 对六条受保护路径断言 503/50301 且不泄露 SQL；`TestPostWriteInternalError` 含 publish 的 500/50000；`TestFlushViewsFailureRequeuesBatch` 验证 flush 失败整批回加、下轮不丢不重。
+- **6.12 并发交叉**：`service/post_crossover_test.go` 四个用例各 50 轮屏障同步，publish/delete、update/delete 只允许 nil 或 `ErrPostNotFound`；delete 成功后 `deleted_at` 非空、公开读 404，写操作不让文章复活。
+
+### 15.2 进程生命周期（6.4）
+
+`/tmp/termprobe/probe64.sh` 真实进程探针（数据来自输出摘要）：
+
+```text
+db_after_first_flush=10
+db_after_kill=10
+lost=5
+exit_kill9=137
+restart_detail_view=11
+exit_restart=0
+slow_request_code=201
+exit_term=0
+```
+
+- flush 周期内 `kill -9`：最后一次落库为 10，再 5 次浏览未落库即被杀，丢失 5（≤ 一个 5s 周期），库中计数不为负；重启通过启动 schema 检查，详情返回 11（DB 10 + 本次 1）。
+- 慢 INSERT 在途时 `kill -TERM`：请求正常完成（201），进程退出码 0，日志出现「收到退出信号，开始优雅关闭」→「server 已退出」。
+
+### 15.3 可见性、坏输入与安全复验（6.5、6.6、6.13）
+
+`/tmp/secprobe/probe656613.sh` 共 73 项检查，`PASS=73 FAIL=0`。
+
+| 项目 | 实测结论 |
+|---|---|
+| IDOR | B 改/删/发布 A 的草稿均 404/40400；A 的已发布均 403/40300；B 走 `/users/me/posts/:id` 读 A 的文章 404；B 给 A 的草稿发评论 404 |
+| 可见性控制组 | A 读自己草稿 200；匿名/带 A token 读已发布 200；草稿对外 404 |
+| 信息泄露 | 所有 403/404 响应 grep 不到草稿标题/内容标记 |
+| 坏输入 | `status` 为 `archived`/空串 → 400/40001；`status` 类型错误、超长 title、空 content、非 JSON → 400/40000；缺失或 `null` → 201 `draft` |
+| 坏 id | 0/-1/abc/21 位超大数 × 五条路径共 20 次请求 → 全部 400/40000 |
+| token 攻击 | 无 token、`alg=none`、签名篡改、已过期、首次登录旧 token 对三个新接口共 15 次 → 全部 401/40100；有效 token 控制组 200 |
+| SQL 注入 | `'; DROP TABLE posts; --` 作 title 原样存储（201）、作 status → 400/40001、作 id → 400/40000；`' OR 1=1 --` 登录 → 401；探测后 `posts` 表仍存在 |
+
+### 15.4 观测链路（6.8）
+
+`/tmp/obsprobe/probe68.sh`，`LOG_FORMAT=json`、`LOG_QUEUE_SIZE=1`，`PASS=16 FAIL=0`：
+
+- 固定 `X-Request-ID` 同时出现在响应头、响应体 `request_id`、访问日志 `http_request`、SQL 日志 `SQL executed`。
+- 事务锁 `posts` 5s 制造慢请求：3s 超时返回 504/50400，访问日志 `status=504` 且 request_id 一致。
+- 400 并发打满容量 1 的队列：出现 `access_log_dropped_total`，最后一次 `total=4`。
+- 日志中没有密码值、token 值或 `Authorization` 头；`password|token` 关键词只命中 SQL 列名。
+
+本轮探针发现并修复一个真实 bug：pgx 的超时错误不满足 `errors.Is(err, context.DeadlineExceeded)`，慢请求被映射成 500。`respondInternal` 增加「请求 ctx 已超时」判断，新增 `TestRespondInternalMapsDeadlineFromRequestContext`，详见 `docs/bugs.md`。
+
+### 15.5 端到端冒烟（6.9）
+
+服务连 `blog_test` 监听 18088，执行：
+
+```text
+$ SMOKE_BASE_URL=http://127.0.0.1:18088 go test -tags smoke -count=1 -v ./smoke
+--- PASS: TestSmoke (0.64s)
+    --- PASS: TestSmoke/文章流程 (0.18s)
+    --- PASS: TestSmoke/评论流程 (0.17s)
+    ...（注册、登录、枚举防护、错误路由等共 11 个子用例全 PASS）
+ok  	blog/smoke	1.085s
+```
+
+覆盖：草稿默认不可见（公开列表不含、公开详情 404）、发布后公开可见、作者列表/详情、非作者对草稿 404 / 对已发布 403、软删后文章 404、软删后评论接口 404（评论行保留由 `service.TestDeletePostCascadesComments` 断言）、公开列表与详情带无效 token 仍正常返回。`TestHealthzDatabaseDown` 按设计 SKIP，需停库后单独运行。
+
+### 15.6 数据量（6.2）
+
+基线：先清空上一轮种子并 `VACUUM (FULL, ANALYZE)`，再插入 100 个用户、每用户 1000 篇，共 10 万篇，其中 2 万篇 `published`、8 万篇 `draft`。
+
+公开列表：
+
+```text
+Sort  (actual time=5.578..6.083 rows=20000)
+  ->  Bitmap Heap Scan on posts (actual time=0.699..3.494 rows=20000)
+        ->  Bitmap Index Scan on idx_posts_status_created_at_id
+              (actual time=0.602..0.602 rows=20000)
+Execution Time: 6.813 ms
+```
+
+作者列表（现状：接口没有 `LIMIT`，全量返回）：
+
+```text
+Sort  (actual time=1.259..1.283 rows=1000)
+  ->  Bitmap Heap Scan on posts (actual time=0.165..1.128 rows=1000)
+        ->  Bitmap Index Scan on idx_posts_user_id
+              (actual time=0.085..0.085 rows=1000)
+Execution Time: 1.342 ms
+```
+
+对照：给作者列表加 `LIMIT 20`（模拟迭代 3 的分页形态）：
+
+```text
+Limit  (actual time=0.018..0.038 rows=20)
+  ->  Index Scan using idx_posts_user_id_created_at_id
+        (actual time=0.017..0.036 rows=20)
+Execution Time: 0.056 ms
+```
+
+结论：两条列表查询都没有 `Seq Scan`；公开列表使用 `idx_posts_status_created_at_id`。作者列表现状没有 `LIMIT`，规划器认为「`idx_posts_user_id` 位图扫描 + 排序 1000 行」比按复合索引顺序随机回表更便宜，因此没有选 `idx_posts_user_id_created_at_id`；分页形态下复合索引被选中并省掉 Sort（0.056ms）。该差异登记为迭代 3 分页落地时复核的项，不把当前计划写成「已命中复合索引」。
+
+### 15.7 分页现状（6.3）
+
+```text
+公开列表总数（DB）= 10
+GET /posts                    -> data 条数 = 10
+GET /posts?limit=2            -> data 条数 = 10
+GET /posts?limit=2&offset=1   -> data 条数 = 10
+FAIL limit=2 未生效（返回 10 条，等于全量 10）
+```
+
+结论：**未修复，遗留到迭代 3**。本变更不宣称支持分页，`limit`/`offset` 当前被忽略。
+
+### 15.8 已知边界
+
+| 边界 | 说明 |
+|---|---|
+| 浏览量是近似值 | 内存计数每 5s 落库一次；`SIGKILL` 最多丢一个周期（实测丢 5）；响应 `view_count` = DB 值 + 内存 pending，重启后可能回退到上次 flush 值 |
+| 未做分页 | 公开列表返回全部已发布文章，`limit`/`offset` 被忽略（6.3），迭代 3 处理 |
+| 作者复合索引 | 无 `LIMIT` 的当前查询不选 `idx_posts_user_id_created_at_id`，改用 `idx_posts_user_id` + 排序（6.2），分页落地后复核 |
+| down 有损 | `000004` 回滚会物理删除已软删文章，并丢弃 `status`/`view_count`/`deleted_at` 三列的数据 |
+| healthz 故障态 | `TestHealthzDatabaseDown` 需要停库后单独执行，冒烟主流程中 SKIP 属预期 |
+
+### 15.9 不适用项（6.11）
+
+| 项 | 不适用原因 |
+|---|---|
+| 死锁 | 本变更没有多行或多表的加锁顺序：写路径都是单行 `UPDATE`/软删，发布是单行状态迁移；并发交叉已由 6.12 的 50 轮屏障用例覆盖 |
+| 外部服务超时/重试 | 系统没有外部 HTTP/RPC 依赖，唯一的依赖是 PostgreSQL；数据库超时由 504 与 6.7 覆盖 |
+| 缓存降级 | 未引入缓存；浏览量计数是进程内聚合后批量落库，不是缓存层 |
+| SSRF / 命令注入 | 没有 URL 抓取、shell 调用、文件路径拼接等入口 |
+| SQL 注入 | **适用**，由 6.13 覆盖：注入 payload 作 title/status/id 均按业务错误处理，表结构不变，不列入不适用清单 |

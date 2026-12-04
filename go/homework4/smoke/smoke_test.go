@@ -326,29 +326,54 @@ func TestSmoke(t *testing.T) {
 		wantCode(t, got, 40000)
 	})
 
-	// 第 8 条：文章接口 —— 鉴权、作者校验与 CRUD 主路径。
+	// 第 8 条：文章接口 —— 草稿默认不可见、发布后公开、作者列表与软删除。
 	t.Run("文章流程", func(t *testing.T) {
 		requireRegistered(t, st)
 
 		// 重新登录拿当前 token；st.token 已被“邮箱登录”挤掉，正好用来验证旧 token 401。
 		tokenA, userAID := login(t, st.username, st.password)
 
-		// 第二个用户 B：只用来验证 403，不参与写文章。
+		// 第二个用户 B：验证非作者 403、草稿伪装 404 与作者列表隔离。
 		usernameB := st.username + "_b"
 		registerUser(t, usernameB, usernameB+"@example.com", st.password)
 		tokenB, _ := login(t, usernameB, st.password)
 
-		createBody := `{"title":"smoke title","content":"smoke content"}`
+		// fetchList 拉列表并按 id 建索引：公开列表和作者列表都返回数组。
+		fetchList := func(t *testing.T, path, token string) map[float64]map[string]any {
+			t.Helper()
+			resp, raw := request(t, http.MethodGet, path, "", token)
+			wantStatus(t, resp, raw, http.StatusOK)
+
+			var list struct {
+				Code int              `json:"code"`
+				Data []map[string]any `json:"data"`
+			}
+			if err := json.Unmarshal(raw, &list); err != nil {
+				t.Fatalf("列表响应不是合法 JSON: %v，原始内容: %s", err, raw)
+			}
+			if list.Code != 0 {
+				t.Fatalf("列表业务码 = %d，期望 0: %s", list.Code, raw)
+			}
+			byID := make(map[float64]map[string]any, len(list.Data))
+			for _, p := range list.Data {
+				if id, ok := p["id"].(float64); ok {
+					byID[id] = p
+				}
+			}
+			return byID
+		}
+
+		draftBody := `{"title":"smoke title","content":"smoke content"}`
 
 		// 无 token → 401。
-		resp, raw := request(t, http.MethodPost, "/posts", createBody, "")
+		resp, raw := request(t, http.MethodPost, "/posts", draftBody, "")
 		wantStatus(t, resp, raw, http.StatusUnauthorized)
 
 		// 旧 token（第 3 条登录拿到的）→ 401。
-		resp, raw = request(t, http.MethodPost, "/posts", createBody, st.token)
+		resp, raw = request(t, http.MethodPost, "/posts", draftBody, st.token)
 		wantStatus(t, resp, raw, http.StatusUnauthorized)
 
-		// 新 token 创建 → 201；请求体伪造 user_id 必须被忽略，作者取自 token。
+		// 不传 status 默认草稿；伪造 user_id 必须被忽略，作者取自 token。
 		body := fmt.Sprintf(`{"user_id":%d,"title":"  smoke title  ","content":"  smoke content  "}`,
 			userAID+1000)
 		resp, raw = request(t, http.MethodPost, "/posts", body, tokenA)
@@ -356,6 +381,9 @@ func TestSmoke(t *testing.T) {
 
 		created := decode(t, raw)
 		wantCode(t, created, 0)
+		if created.Data["status"] != "draft" {
+			t.Fatalf("status = %v，期望缺省 draft", created.Data["status"])
+		}
 		if created.Data["user_id"] != float64(userAID) {
 			t.Fatalf("user_id = %v, 期望作者 %d（伪造值应被忽略）", created.Data["user_id"], userAID)
 		}
@@ -374,35 +402,68 @@ func TestSmoke(t *testing.T) {
 			t.Fatalf("响应缺少文章 id: %+v", created.Data)
 		}
 		postPath := fmt.Sprintf("/posts/%d", uint(id))
+		mePath := fmt.Sprintf("/users/me/posts/%d", uint(id))
 
-		// 列表：公开可读，且包含刚创建的文章。
-		resp, raw = request(t, http.MethodGet, "/posts", "", "")
-		wantStatus(t, resp, raw, http.StatusOK)
-
-		var list struct {
-			Code int              `json:"code"`
-			Data []map[string]any `json:"data"`
+		// 草稿不可见：公开列表不含、公开详情 404（不是 403，不能泄漏存在性）。
+		if _, ok := fetchList(t, "/posts", "")[id]; ok {
+			t.Fatalf("公开列表泄露草稿 id=%d", uint(id))
 		}
-		if err := json.Unmarshal(raw, &list); err != nil {
-			t.Fatalf("列表响应不是合法 JSON: %v，原始内容: %s", err, raw)
-		}
-		found := false
-		for _, p := range list.Data {
-			if p["id"] == id {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Fatalf("列表里找不到刚创建的文章 id=%d: %s", uint(id), raw)
-		}
-
-		// 详情：公开可读。
 		resp, raw = request(t, http.MethodGet, postPath, "", "")
+		wantStatus(t, resp, raw, http.StatusNotFound)
+		wantCode(t, decode(t, raw), 40400)
+
+		// 公开接口忽略无效 token：列表仍 200，草稿仍 404，不能变成 401 或 500。
+		fetchList(t, "/posts", "not-a-valid-token")
+		resp, raw = request(t, http.MethodGet, postPath, "", "not-a-valid-token")
+		wantStatus(t, resp, raw, http.StatusNotFound)
+
+		// 作者能看到自己的草稿：列表含它（摘要无 content），详情带 content。
+		mine := fetchList(t, "/users/me/posts", tokenA)
+		if _, ok := mine[id]; !ok {
+			t.Fatalf("作者列表缺少草稿 id=%d: %+v", uint(id), mine)
+		}
+		if mine[id]["content"] != nil {
+			t.Fatalf("作者列表应只返回摘要，不应带 content: %+v", mine[id])
+		}
+		resp, raw = request(t, http.MethodGet, mePath, "", tokenA)
+		wantStatus(t, resp, raw, http.StatusOK)
+		if got := decode(t, raw); got.Data["content"] != "  smoke content  " {
+			t.Fatalf("作者详情 content = %v", got.Data["content"])
+		}
+
+		// 作者列表只含自己的文章；B 既看不到 A 的草稿，也读不到详情。
+		if _, ok := fetchList(t, "/users/me/posts", tokenB)[id]; ok {
+			t.Fatalf("B 的作者列表出现了 A 的草稿 id=%d", uint(id))
+		}
+		resp, raw = request(t, http.MethodGet, mePath, "", tokenB)
+		wantStatus(t, resp, raw, http.StatusNotFound)
+
+		// 非作者发布/更新/删除草稿 → 404，而不是 403。
+		resp, raw = request(t, http.MethodPatch, postPath+"/publish", "", tokenB)
+		wantStatus(t, resp, raw, http.StatusNotFound)
+		resp, raw = request(t, http.MethodPut, postPath, `{"title":"hacked"}`, tokenB)
+		wantStatus(t, resp, raw, http.StatusNotFound)
+		resp, raw = request(t, http.MethodDelete, postPath, "", tokenB)
+		wantStatus(t, resp, raw, http.StatusNotFound)
+
+		// 作者发布 → 200；发布后公开列表可见、公开详情可读。
+		resp, raw = request(t, http.MethodPatch, postPath+"/publish", "", tokenA)
 		wantStatus(t, resp, raw, http.StatusOK)
 		wantCode(t, decode(t, raw), 0)
 
-		// 非作者更新/删除 → 403。
+		if _, ok := fetchList(t, "/posts", "")[id]; !ok {
+			t.Fatalf("发布后公开列表仍找不到 id=%d", uint(id))
+		}
+		resp, raw = request(t, http.MethodGet, postPath, "", "")
+		wantStatus(t, resp, raw, http.StatusOK)
+		if got := decode(t, raw); got.Data["status"] != "published" {
+			t.Fatalf("发布后 status = %v", got.Data["status"])
+		}
+		// 公开详情同样忽略无效 token。
+		resp, raw = request(t, http.MethodGet, postPath, "", "not-a-valid-token")
+		wantStatus(t, resp, raw, http.StatusOK)
+
+		// 已发布文章：非作者更新/删除 → 403。
 		resp, raw = request(t, http.MethodPut, postPath, `{"title":"hacked"}`, tokenB)
 		wantStatus(t, resp, raw, http.StatusForbidden)
 
@@ -426,12 +487,18 @@ func TestSmoke(t *testing.T) {
 		resp, raw = request(t, http.MethodPost, "/posts", big, tokenA)
 		wantStatus(t, resp, raw, http.StatusBadRequest)
 
-		// 作者删除 → 200；再查 → 404；重复删除 → 404。
+		// 作者软删 → 200；公开详情/公开列表/作者列表都看不到；重复删除 → 404。
 		resp, raw = request(t, http.MethodDelete, postPath, "", tokenA)
 		wantStatus(t, resp, raw, http.StatusOK)
 
 		resp, raw = request(t, http.MethodGet, postPath, "", "")
 		wantStatus(t, resp, raw, http.StatusNotFound)
+		if _, ok := fetchList(t, "/posts", "")[id]; ok {
+			t.Fatalf("软删后公开列表仍出现 id=%d", uint(id))
+		}
+		if _, ok := fetchList(t, "/users/me/posts", tokenA)[id]; ok {
+			t.Fatalf("软删后作者列表仍出现 id=%d", uint(id))
+		}
 
 		resp, raw = request(t, http.MethodDelete, postPath, "", tokenA)
 		wantStatus(t, resp, raw, http.StatusNotFound)
@@ -449,9 +516,9 @@ func TestSmoke(t *testing.T) {
 		registerUser(t, usernameB, usernameB+"@example.com", st.password)
 		tokenB, _ := login(t, usernameB, st.password)
 
-		// 先建一篇用于挂评论的文章。
+		// 先建一篇已发布文章用于挂评论（草稿不接受评论，见 6.5 探针）。
 		resp, raw := request(t, http.MethodPost, "/posts",
-			`{"title":"comment smoke","content":"comment body"}`, tokenA)
+			`{"title":"comment smoke","content":"comment body","status":"published"}`, tokenA)
 		wantStatus(t, resp, raw, http.StatusCreated)
 		createdPost := decode(t, raw)
 		wantCode(t, createdPost, 0)
@@ -569,7 +636,8 @@ func TestSmoke(t *testing.T) {
 		wantStatus(t, resp, raw, http.StatusNotFound)
 		wantCode(t, decode(t, raw), 40400)
 
-		// 作者删除带评论的文章 → 200；评论随文章级联删除，公开列表变 404。
+		// 作者软删带评论的文章 → 200；文章行和评论行都保留（行保留由
+		// service.TestDeletePostCascadesComments 断言），但评论接口按 404 隐藏。
 		resp, raw = request(t, http.MethodPost, commentsPath,
 			`{"content":"cascade"}`, tokenA)
 		wantStatus(t, resp, raw, http.StatusCreated)
@@ -579,6 +647,7 @@ func TestSmoke(t *testing.T) {
 
 		resp, raw = request(t, http.MethodGet, commentsPath, "", "")
 		wantStatus(t, resp, raw, http.StatusNotFound)
+		wantCode(t, decode(t, raw), 40400)
 	})
 
 	// 第 10 条：健康检查 —— 根路径、免鉴权、带 request_id。
