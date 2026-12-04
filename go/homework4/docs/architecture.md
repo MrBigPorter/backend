@@ -138,17 +138,21 @@ compose up
 **关闭（SIGTERM）**
 
 ```
-停止接收新请求
-  → 等待在途请求（上限 10s）
-  → 异步日志队列 flush
-  → 浏览量计数 flush
-  → 关闭数据库连接
-  → 进程退出
+signal.NotifyContext 收到信号
+  → srv.Shutdown：停止接收新请求，等在途请求（上限 10s）
+  → close(viewStop)，等待落库 goroutine 退出
+  → FlushAllViews：把内存剩余浏览量循环写库（上限 2s）
+  → close(dropStop)：停止访问日志丢弃数上报
+  → 日志队列 CloseTimeout：先 close(ch) 排空，超时 5s 后放弃剩余日志
+  → sqlDB.Close：关闭连接池
+  → 进程退出（退出码 0）
 ```
+
+顺序由 `internal/app.Run` 里的 defer LIFO 保证：`d.close` 最先注册、最后执行；浏览量收尾最后注册、最先执行，所以 `FlushAllViews` 执行时连接池还活着。日志排空带 5 秒超时——stdout 卡住时进程最多多等 5 秒，不会被永久挂住。
 
 要点：迁移先于 app；未就绪不接流量；关闭必须有超时兜底，不能无限等待。
 
-迭代 1 的目标是「停止接收 → 等待在途请求（10s）→ 关闭数据库 → 退出」，已由 tasks 8.1 实现：`http.Server` 四个超时 + `signal.NotifyContext` + 10s `Shutdown`，`ErrServerClosed` 视为正常，Shutdown 返回后才关 DB。分工是 `main` 只创建信号 ctx 并决定退出码，`internal/app.Run(ctx)` 负责配置、日志、连库、结构检查、装配、监听和关闭，`internal/app.serve` 只管 HTTP 生命周期。`/healthz` 由 tasks 5.1 实现（2 秒 DB ping，503/`50301`）；异步日志与浏览量 flush 随对应功能（迭代 2）加入，插入点是 `serve` 返回后、关库之前；`/readyz` 拆分与指标留到迭代 6。
+启动侧分工：`main` 只创建信号 ctx 并决定退出码；`internal/app.Run` 负责配置、日志、连库、结构检查、装配、监听和关闭；`internal/app.serve` 只管 HTTP 生命周期（四个超时 + `Shutdown`），`ErrServerClosed` 视为正常。`/healthz` 含 2 秒 DB ping（503/`50301`）；`/readyz` 拆分与指标留到迭代 6。
 
 ### 3.7 配置与密钥
 
@@ -160,6 +164,13 @@ compose up
 | `PORT` | 8080 | ConfigMap |
 | `LOG_LEVEL` | `debug` / `info` / `warn` / `error`；dev 默认 info，prod 默认 warn | ConfigMap |
 | `LOG_FORMAT` | `text` / `json`；dev 默认 text，prod 默认 json | ConfigMap |
+| `REQUEST_TIMEOUT` | 单请求处理时限，默认 `3s`；校验范围 `(0, 10s)` | ConfigMap |
+| `VIEW_FLUSH_INTERVAL` | 浏览量批量落库间隔，默认 `5s` | ConfigMap |
+| `VIEW_FLUSH_TIMEOUT` | 单次落库与停机清空的超时，默认 `2s` | ConfigMap |
+| `VIEW_FLUSH_BATCH_SIZE` | 单批落库文章数，默认 `500` | ConfigMap |
+| `LOG_QUEUE_SIZE` | 访问日志队列容量，默认 `1024`；手工构造 `Config` 时 `0` 退化为同步写 | ConfigMap |
+| `DB_MAX_OPEN_CONNS` / `DB_MAX_IDLE_CONNS` | 连接池上限 / 空闲数，默认 `25` / `10` | ConfigMap |
+| `DB_CONN_MAX_LIFETIME` / `DB_CONN_MAX_IDLE_TIME` | 连接寿命 / 空闲回收，默认 `30m` / `10m` | ConfigMap |
 | `CONFIG_ENV` | dev / test / prod；决定加载哪个 yaml 与 gin 模式 | 环境变量 |
 | `CONFIG_DIR` | 配置目录，默认 `config` | 环境变量 / ConfigMap |
 
@@ -213,20 +224,20 @@ compose up
 ## 四、请求处理链路
 
 ```
-RequestID → AccessLog → Recovery → BodyLimit → CORS → RateLimit → [Auth] → Timeout
-          → Handler → Service → Repository → GORM → PostgreSQL
+RequestID → AccessLog → Recovery → BodyLimit → Timeout → [Auth] → Handler
+          → Service → Repository → GORM → PostgreSQL
 ```
 
 | 中间件 | 迭代 | 作用 |
 |---|---|---|
-| RequestID | 1（本轮实现） | 生成或沿用 `X-Request-ID`，写入上下文、响应头、响应体与日志 |
-| AccessLog | 1（本轮实现） | 记录方法、路径、状态、耗时、client_ip、size 与 `request_id`；2xx/3xx info、4xx warn、5xx error，必须位于 Recovery 外层；迭代 2 起异步投递 |
-| Recovery | 1（本轮实现） | 自定义 Recovery：记录 panic 与堆栈，未写响应时转 500 统一 JSON，已写响应不重复写，并 `Abort` |
-| BodyLimit | 0（本次） | 全局请求体上限 1MB，超限按 400 处理 |
-| CORS | 6 | 跨域 |
-| RateLimit | 3 | 令牌桶，超限 429 |
-| Auth | 0（本次） | 解析 Bearer JWT，校验 `ver`，注入 user_id/username；失效 401，数据库故障 503。已挂到 `/api/v1/posts` 与 `/api/v1/comments` 的写路由，以及 `POST /api/v1/posts/:id/comments` |
-| Timeout | 2 | 每请求 3s，超时 504，并把 ctx 传给 GORM |
+| RequestID | 1 | 生成或沿用 `X-Request-ID`，写入上下文、响应头、响应体与日志；必须最先执行 |
+| AccessLog | 1（2 起异步） | 记录方法、路径、状态、耗时、client_ip、size 与 `request_id`；2xx/3xx info、4xx warn、5xx error。位于 Recovery 外层，才能记录 panic 后的 500；迭代 2 起 2xx/3xx/4xx 投递到异步队列，5xx 仍同步写 |
+| Recovery | 1 | 自定义 Recovery：记录 panic 与堆栈，未写响应时转 500 统一 JSON，已写响应不重复写，并 `Abort` |
+| BodyLimit | 0 | 全局请求体上限 1MB，超限按 400 处理 |
+| Timeout | 2 | 每请求默认 3s（`REQUEST_TIMEOUT`），超时且未写出时返回 504/`50400`；ctx 传给鉴权与 GORM。位于 BodyLimit 之后、Auth 之前 |
+| Auth | 0 | 解析 Bearer JWT，校验 `ver`，注入 user_id/username；失效 401，数据库故障 503。挂在受保护路由组（文章/评论写接口） |
+| CORS | 6（未挂载） | 跨域，规划中 |
+| RateLimit | 3（未挂载） | 令牌桶，超限 429，规划中 |
 
 ## 五、目录结构（最终态）
 
@@ -282,7 +293,7 @@ homework4/
 
 | 场景 | 实现 | 覆盖知识点 |
 |---|---|---|
-| 异步日志 | 缓冲 channel + 2 个 worker + select + WaitGroup + close | goroutine、channel、worker pool |
+| 异步日志 | 有界 channel + 1 个 worker + select 非阻塞投递 + atomic 丢弃计数 + done 关闭信号 | goroutine、channel、关闭排空 |
 | 浏览量 | atomic 计数 + Ticker 批量落库 + 退出 flush | atomic、mutex、ticker |
 | 请求超时 | context.WithTimeout + db.WithContext | context |
 | 优雅关闭 | signal.NotifyContext + Server.Shutdown + WaitGroup | context、WaitGroup |

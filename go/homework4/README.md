@@ -1,6 +1,6 @@
 # Blog 后端 — 设计文档
 
-Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 2「文章生命周期」进行中**（`openspec/changes/add-post-lifecycle`）：draft/published 状态机、发布与作者入口、软删除、文章响应 9 字段、异步访问日志、请求超时、GORM 请求级日志与连接池有界已落地；浏览量接入（5.2）、关闭时 flush（5.3）与第 6 节集成验收尚未完成。迭代 1 评论与生产基线已全部实现并归档（2026-12-02）；迭代 0（注册、登录、鉴权、文章 CRUD）已完成；用户数据访问收口（`UserPublic` + `repository/`）与一轮审计修复（并发、索引、运行时配置）已归档。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
+Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 2「文章生命周期」进行中**（`openspec/changes/add-post-lifecycle`）：draft/published 状态机、发布与作者入口、软删除、文章响应 9 字段、异步访问日志、请求超时、GORM 请求级日志与连接池有界已落地；浏览量接入（5.2）、停机排空与关闭顺序（5.3）、架构/环境文档同步（5.9）已完成；第 6 节集成与对抗性验收待做。迭代 1 评论与生产基线已全部实现并归档（2026-12-02）；迭代 0（注册、登录、鉴权、文章 CRUD）已完成；用户数据访问收口（`UserPublic` + `repository/`）与一轮审计修复（并发、索引、运行时配置）已归档。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
 
 ## 文档
 
@@ -56,7 +56,7 @@ openspec list                                # 进行中的变更
 
 - **迭代 0（已归档）**：注册、登录、JWT 鉴权、文章 CRUD 全部完成，对应 `add-user-registration`、`add-user-login`、`add-post-crud`；冒烟与测试报告见 [docs/test-report.md](docs/test-report.md)
 - **迭代 1（已归档，2026-12-02）**：评论 CRUD、版本化迁移（`000001_baseline`–`000003_posts_created_at_id`）、Request-ID、slog 结构化日志、统一 404/405/panic、`/healthz`、优雅关闭与 HTTP 超时已完成，冒烟与测试报告已补齐；规格见 `openspec/specs/comments/` 与 `openspec/specs/production-baseline/`
-- **迭代 2（进行中）**：`add-post-lifecycle` 已完成迁移 000004、repository/service 可见性与发布、handler/路由/文档、异步访问日志、请求超时、GORM 请求级日志、连接池有界；剩余浏览量接入、关闭 flush 与第 6 节集成验收
+- **迭代 2（进行中）**：`add-post-lifecycle` 已完成迁移 000004、repository/service 可见性与发布、handler/路由/文档、异步访问日志、请求超时、GORM 请求级日志、连接池有界、浏览量内存计数与批量落库、日志排空超时与关闭顺序；剩余第 6 节集成与对抗性验收（6.1–6.13）
 - **用户数据访问收口（2026-12-01，已归档）**：`UserPublic` 类型隔离、`repository/` 数据访问层、SQL 列投影与 context 透传；`Preload("User")` 只出现在 `repository/`，规格见 `openspec/specs/user-data-access/`
 - **审计修复（2026-12-02，已归档）**：并发丢更新、`(created_at, id)` 列表索引、gin release 模式、`SetTrustedProxies(nil)`、启动配置校验、`make test` 守卫、`.env` 不再入库；规格并入 `openspec/specs/posts/` 并新建 `openspec/specs/runtime-hardening/`
 - 运行说明见 [docs/runbook.md](docs/runbook.md)；测试结果见 [docs/test-report.md](docs/test-report.md)；每轮更新本文件
@@ -89,7 +89,7 @@ homework4/
 ├── openspec/
 │   ├── specs/               # 已归档的能力规格（user-auth、posts、user-data-access、runtime-hardening、comments、production-baseline）
 │   └── changes/             # 进行中的变更（add-post-lifecycle、add-scale-and-query、add-user-system）与 archive/ 归档
-├── Makefile                 # 常用命令：make migrate-up / make test / make test-unit
+├── Makefile                 # 常用命令：make migrate-up / make test / make test-unit / make verify
 ├── docker-compose.yml       # PostgreSQL（后续加 Redis）
 ├── .env.example             # 环境变量模板
 ├── go.mod / go.sum          # 模块与依赖

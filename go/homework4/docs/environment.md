@@ -50,13 +50,20 @@ db_max_open_conns: 25         # 连接池上限；PG max_connections=100，按�
 db_max_idle_conns: 10         # 空闲连接；默认值 2 会导致频繁建连
 db_conn_max_lifetime: 30m     # 定期换连接，规避 DNS 变更与 idle timeout
 db_conn_max_idle_time: 10m    # 空闲连接保留时间，超时归还 PG 槽位
+request_timeout: 3s           # 单请求处理时限；超过且未写出响应 → 504
+view_flush_interval: 5s       # 浏览量内存计数批量落库间隔
+view_flush_timeout: 2s        # 单次落库 / 停机 FlushAllViews 的超时
+view_flush_batch_size: 500    # 单批落库的文章数
+log_queue_size: 1024          # 访问日志异步队列容量；满了立即丢弃并计数
 ```
 
 - 连接池：`db.New` 通过 `db.WithPool` 调用 `SetMaxOpenConns` / `SetMaxIdleConns` / `SetConnMaxLifetime` / `SetConnMaxIdleTime`，不设置时 `database/sql` 默认 `MaxOpenConns=0`（无上限），1000 并发就会打满 PostgreSQL 的 `max_connections`。超出上限的请求排队等待，等待超过请求超时则返回 504，而不是 `connection refused`
 - 启动校验：`db_max_open_conns >= 1`、`0 <= db_max_idle_conns <= db_max_open_conns`、`db_conn_max_lifetime > 0`、`db_conn_max_idle_time > 0`，非法值在连库前退出
+- 请求与后台任务校验：`request_timeout` 必须在 `(0, 10s)` 之间（10s 是优雅关闭的上限）；`view_flush_interval > 0`、`view_flush_timeout > 0`、`view_flush_batch_size > 0`、`log_queue_size > 0`
+- 行为约定：请求超过 `request_timeout` 且 handler 还没写出响应时返回 504/`50400`；浏览量每 `view_flush_interval` 批量落库一次，停机时在 `view_flush_timeout` 内把剩余增量写完；访问日志队列有界，满了立即丢弃并累计 `access_log_dropped_total`，由后台周期上报
 
 - 优先级：环境变量 > 配置文件（Viper `AutomaticEnv` + `SetEnvKeyReplacer(".", "_")`）
-- 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT` 覆盖 yaml，不把密钥写进文件；连接池用 `DB_MAX_OPEN_CONNS`、`DB_MAX_IDLE_CONNS`、`DB_CONN_MAX_LIFETIME`、`DB_CONN_MAX_IDLE_TIME`（如 `30m`）覆盖
+- 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT` 覆盖 yaml，不把密钥写进文件；连接池用 `DB_MAX_OPEN_CONNS`、`DB_MAX_IDLE_CONNS`、`DB_CONN_MAX_LIFETIME`、`DB_CONN_MAX_IDLE_TIME`（如 `30m`）覆盖；请求与后台任务用 `REQUEST_TIMEOUT`、`VIEW_FLUSH_INTERVAL`、`VIEW_FLUSH_TIMEOUT`、`VIEW_FLUSH_BATCH_SIZE`、`LOG_QUEUE_SIZE` 覆盖
 - 日志只写 stdout，不落文件、不进数据库；`LOG_LEVEL` 支持 `debug/info/warn/error`，`LOG_FORMAT` 支持 `text/json`，非法值启动失败
 - prod 默认 `warn`：2xx 访问日志不出，排障时临时 `LOG_LEVEL=info`；采集、存储与告警链路见 [roadmap.md](roadmap.md)「日志与可观测链路」
 - 启动校验：`env` 只能是 `dev/test/prod`；端口 1–65535；`DATABASE_URL` 去空白后非空；`JWT_SECRET` 非空，且 prod 拒绝开发默认值。任一不满足都在连库、监听前退出
@@ -84,7 +91,7 @@ db_conn_max_idle_time: 10m    # 空闲连接保留时间，超时归还 PG 槽�
 ## 6. 环境文件与忽略
 
 - `.env`：本地文件，**不随仓库分发**（`.gitignore` 已忽略）；新克隆先 `cp .env.example .env`，需要时再 `set -a; source .env; set +a` 导入
-- `.env.example`：随仓库分发的完整模板，包含 `CONFIG_ENV`、`CONFIG_DIR`、`DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT` 与可选的连接池变量，只放开发默认值
+- `.env.example`：随仓库分发的完整模板，包含 `CONFIG_ENV`、`CONFIG_DIR`、`DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT`、可选的连接池变量，以及 `REQUEST_TIMEOUT`、`VIEW_FLUSH_*`、`LOG_QUEUE_SIZE`，只放开发默认值
 - `.gitignore`：`.env`、`*.log`、`.DS_Store`、`tmp/`（air 产物）、`/blog`（构建产物）、`*.test`
 - 不使用 SQLite，不产生 blog.db
 
