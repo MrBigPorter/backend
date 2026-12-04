@@ -1,6 +1,9 @@
 package logqueue
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+	"time"
+)
 
 // 全流程图（和代码一起看）：
 //
@@ -92,4 +95,15 @@ func (q *Queue) worker() {
 		f()
 	}
 	close(q.done)
+}
+
+func (q *Queue) CloseTimeout(timeout time.Duration) bool {
+	//关闭入口
+	close(q.ch)
+	select {
+	case <-q.done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }

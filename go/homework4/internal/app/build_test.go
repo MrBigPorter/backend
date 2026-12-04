@@ -32,6 +32,11 @@ func TestBuildWiresDependencies(t *testing.T) {
 	if d.db == nil || d.sqlDB == nil || d.handler == nil {
 		t.Fatalf("build() returned incomplete deps: %+v", d)
 	}
+	// postSvc 必须装配进 deps：Run 用同一个实例起定时落库 goroutine，
+	// 并在关停时调用 FlushAllViews。漏装配时 nil 接收者会直接 panic。
+	if d.postSvc == nil {
+		t.Fatal("build() 没有把 postSvc 放进 deps：Run 的定时落库和停机 FlushAllViews 会 nil pointer panic")
+	}
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()

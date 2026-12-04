@@ -23,6 +23,29 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-04 装配漏字段：deps.postSvc 为 nil，服务活不过 5 秒
+
+- **现象**：SIGTERM 探针里服务 22ms 就退出，退出码 2，20 次浏览一条都没落库（`view_count=0`）：
+
+  ```text
+  panic: runtime error: invalid memory address or nil pointer dereference
+  service.(*PostService).FlushViews(...)      service/post.go:286
+  service.(*PostService).FlushAllViews(0x0, ...)   ← 接收者是 nil
+  internal/app.Run.func2()                    app.go:70
+  ```
+
+  另外单独起进程实测：不发任何请求，7 秒内也会崩——ticker 第一次触发（5s）调 `FlushViews` 就 panic。
+
+- **影响**：任何用 `build()` 装配起来的实例都活不过第一个落库周期；停机时 `FlushAllViews` 同样 panic，内存里的浏览量全部丢失。单测全绿，因为 service 测试传的是真实例，而装配层没人检查。
+
+- **原因**：`build()` 里创建了 `postSvc`，但 `deps` 字面量漏了这个字段，`d.postSvc` 保持零值 `nil`。Go 允许带字段名的结构体字面量省略字段，方法调用 `d.postSvc.FlushAllViews(...)` 也能编译，直到方法体读 `s.counter` 才在运行时报空指针。
+
+- **解法**：把同一个实例装进 deps：`d.postSvc = postSvc`。不能为了填字段再 `NewPostService` 一次——handler 和后台落库必须共享同一个 `counter.Counter`。
+
+- **怎么提前发现**：`TestBuildWiresDependencies` 增加 `d.postSvc != nil` 断言；进程级探针（起服务 → 20 次详情 → SIGTERM）能同时看到 5s ticker、停机 FlushAll、日志排空三件事。
+
+- **关联**：提交 `12d52e3`（5.2 引入字段但漏装配）、tasks 5.3、`internal/app/build_test.go`。
+
 ## 2026-12-02 连接池无上限：1000 并发开始报错，10000 压垮 Docker 运行时
 
 - **现象**：用 100 / 1000 / 10000 并发压 publish、get、list 三个路径。100 全部成功；1000 开始出现连接失败；10000 直接把本地 colima 里的 dockerd 压垮，之后所有请求都是 `connection refused`，只能 `colima restart` 恢复。

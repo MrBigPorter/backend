@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"blog/config"
 	"blog/db"
@@ -75,6 +76,7 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 
 	postRepo := repository.NewPostRepository(dbConn)
 	postSvc := service.NewPostService(postRepo).WithCounter(counter.New())
+	d.postSvc = postSvc
 	postHandler := handlers.NewPostHandler(postSvc)
 
 	commentRepo := repository.NewCommentRepository(dbConn)
@@ -111,7 +113,10 @@ func (d *deps) close(log *slog.Logger) {
 		// Close 先 close(ch)，worker 把剩余闭包全部执行完才返回。
 		// 必须在 HTTP Shutdown 之后调用：那时不再有新请求 Enqueue，
 		// 既不会 send on closed channel，也不会丢掉最后一批日志。
-		d.logQueue.Close()
+		logDrainTimeout := 5 * time.Second
+		if !d.logQueue.CloseTimeout(logDrainTimeout) {
+			log.Warn("访问日志排空超时，剩余日志已丢弃", "dropped", d.logQueue.Dropped())
+		}
 	}
 	if d.sqlDB == nil {
 		return
