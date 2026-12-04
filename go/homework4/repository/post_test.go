@@ -92,7 +92,7 @@ func TestPostRepositoryCreateAndFindByID(t *testing.T) {
 		}
 
 		// 表还在，后面的查询没有坏。
-		if _, err := repo.List(context.Background()); err != nil {
+		if _, err := repo.ListByAuthor(context.Background(), user.ID); err != nil {
 			t.Fatalf("posts 表被破坏: %v", err)
 		}
 	})
@@ -103,43 +103,6 @@ func TestPostRepositoryCreateAndFindByID(t *testing.T) {
 			t.Fatalf("err = %v, 期望 ErrNotFound", err)
 		}
 	})
-}
-
-func TestPostRepositoryList(t *testing.T) {
-	_, conn := newTestEnv(t)
-	repo := repository.NewPostRepository(conn)
-	user := createUser(t, conn, "alice")
-
-	posts, err := repo.List(context.Background())
-	if err != nil {
-		t.Fatalf("空列表查询失败: %v", err)
-	}
-	if posts == nil {
-		t.Fatal("空列表应为 []，不是 nil")
-	}
-	if len(posts) != 0 {
-		t.Fatalf("空表返回了 %d 条", len(posts))
-	}
-
-	first := createPost(t, conn, user.ID, "第一篇")
-	second := createPost(t, conn, user.ID, "第二篇")
-
-	posts, err = repo.List(context.Background())
-	if err != nil {
-		t.Fatalf("查询失败: %v", err)
-	}
-	if len(posts) != 2 {
-		t.Fatalf("返回 %d 条, 期望 2", len(posts))
-	}
-	// created_at DESC, id DESC：后创建的排前面。
-	if posts[0].ID != second.ID || posts[1].ID != first.ID {
-		t.Fatalf("排序不对: %d, %d", posts[0].ID, posts[1].ID)
-	}
-	for _, p := range posts {
-		if p.User.Username != "alice" {
-			t.Fatalf("作者没有加载: %+v", p.User)
-		}
-	}
 }
 
 func TestPostRepositoryListPublished(t *testing.T) {
@@ -914,9 +877,6 @@ func TestPostRepositoryContextCanceled(t *testing.T) {
 	if _, err := repo.FindForAuth(ctx, post.ID); !errors.Is(err, context.Canceled) {
 		t.Fatalf("FindForAuth err = %v, 期望 context.Canceled", err)
 	}
-	if _, err := repo.List(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("List err = %v, 期望 context.Canceled", err)
-	}
 	if _, err := repo.ListPublished(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ListPublished err = %v, 期望 context.Canceled", err)
 	}
@@ -953,15 +913,7 @@ func TestPostRepositoryDatabaseUnavailable(t *testing.T) {
 	}
 	sqlDB.Close()
 
-	got, err := repo.List(context.Background())
-	if err == nil {
-		t.Fatal("连接池已关闭，查询应该失败")
-	}
-	if got != nil {
-		t.Fatalf("失败时不应返回数据: %+v", got)
-	}
-
-	got, err = repo.ListPublished(context.Background())
+	got, err := repo.ListPublished(context.Background())
 	if err == nil {
 		t.Fatal("连接池已关闭，ListPublished 应该失败")
 	}

@@ -19,9 +19,6 @@ type PostRepository interface {
 	// 文章不存在返回 ErrNotFound。
 	FindByID(ctx context.Context, id uint) (*models.Post, error)
 
-	// List 返回全部文章，最新在前，带作者（只含 id、username）。
-	List(ctx context.Context) ([]models.Post, error)
-
 	// ListPublished 返回全部已发布且未删除的文章，按创建时间倒序。
 	ListPublished(ctx context.Context) ([]models.Post, error)
 
@@ -79,23 +76,6 @@ func (r *postRepository) FindByID(ctx context.Context, id uint) (*models.Post, e
 		return nil, err
 	}
 	return &post, nil
-}
-
-// List 返回全部文章。作者和文章分两条 SQL 查询，迭代 0 不分页。
-func (r *postRepository) List(ctx context.Context) ([]models.Post, error) {
-	posts := []models.Post{}
-
-	// 初始化为非 nil 空切片，保证无数据时 JSON 是 [] 而不是 null。
-	// 排序：创建时间倒序，时间相同再按 ID 倒序。
-	err := r.db.WithContext(ctx).
-		Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at").
-		Preload("User", selectUserPublic).
-		Order("created_at DESC, id DESC").
-		Find(&posts).Error
-	if err != nil {
-		return nil, err
-	}
-	return posts, nil
 }
 
 // ListPublished 返回全部已发布且未删除的文章，按创建时间倒序。

@@ -8,6 +8,25 @@
 - **怎么做**：`map[uint]*atomic.Int64` 存每篇文章的待落库增量，`sync.RWMutex` 保护 map；`Inc` 查不到就新建；`Pending` 只读不扣；`TakeBatch` 用 `Swap(0)` 读出并清零、再删 key；`Add` 只接受正数，用于 flush 失败回加。
 - **被问到怎么讲**：两级并发安全——map 结构用读写锁（读读并发、读写互斥），计数值用原子操作；flush 失败整批 `Add` 回去，所以不丢不重；进程被 `kill -9` 最多丢一个 flush 周期（≤5s），计数是近似值。
 
+## 5.2 浏览量接入（`Get` + `FlushViews` + ticker）
+
+> 全链路脑图与四张时序图（Get 计数、哪些接口不计数、定时批量落库、停机清空）见 [views-flow.md](views-flow.md)。
+
+- **解决什么**：请求线程不能每读一次就写库（行锁 + 写放大），所以「请求只加内存，后台批量落库」；停机时再把剩余增量写完。
+- **怎么做**：`PostService` 加可选字段 `views *counter.Counter`，`WithCounter` 在启动时注入；公开 `Get` 成功查库后 `Inc`，返回 `DB 值 + Pending`；`FlushViews` 用 `TakeBatch` 取走一批，调 `BatchIncrementViewCount`，失败整批 `Add` 回加；`FlushAllViews` 循环到取空；`internal/app` 的 `runViewFlush` 每 5s 调一次（2s 超时），停机时先停 ticker 再 `FlushAllViews`，最后关库。
+- **被问到怎么讲**：为什么响应要加 `Pending`——刚 Inc 的还没落库，不加会看到计数「先退后跳」；为什么先 `TakeBatch` 再写——`Swap(0)` 原子取走，写库期间新来的浏览落在新计数上，不会被误清净；为什么失败要 `Add` 回去——值已从内存删除，不回加就丢；代价是最多丢一个 flush 周期（≤5s）。
+
+数据流（两篇都接了 counter）：
+
+```text
+t=0s  Get p1 → counter{p1:1}，DB=0，响应 1
+t=1s  Get p1 → counter{p1:2}，DB=0，响应 2
+t=5s  ticker → TakeBatch → UPDATE view_count += 2 → DB=2，counter{}
+t=6s  Get p1 → DB 2 + pending 1 → 响应 3
+```
+
+代码锚点：`service/post.go` 的 `WithCounter`/`Get`/`FlushViews`/`FlushAllViews`；`internal/app/app.go` 的 `runViewFlush`；行为由 `service/post_views_test.go` 固定。
+
 ## 5.8 请求超时与后台批处理配置
 
 - **解决什么**：超时、flush 周期、批量大小、日志队列容量这些「运维参数」不能写死在代码里，要能按环境调整。

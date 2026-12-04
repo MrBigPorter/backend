@@ -3,10 +3,13 @@ package app
 import (
 	"blog/config"
 	"blog/pkg/logger"
+	"blog/service"
 	"context"
 	"fmt"
 	"log/slog"
 	"net"
+	"sync"
+	"time"
 )
 
 // Run 负责整个进程的启动顺序：配置 → 日志 → 连库/检查/装配 → 监听 → 优雅关闭。
@@ -27,6 +30,7 @@ func Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+
 	// defer 保证 serve（含 Shutdown）返回后才收尾：d.close 先排空日志队列，再关连接池。
 	defer d.close(appLog)
 
@@ -34,6 +38,39 @@ func Run(ctx context.Context) error {
 	dropStop := make(chan struct{})
 	defer close(dropStop)
 	go reportDroppedLogs(dropStop, d.logQueue, appLog, dropReportInterval)
+
+	// 浏览量落库 goroutine：每 ViewFlushInterval 调一次 FlushViews。
+	// 分工：请求 goroutine 只负责 Inc 内存，这里负责定时把增量写进数据库。
+	// viewStop 只用来通知它退出；viewWG 用来在关闭时确认它真的退出了。
+	viewStop := make(chan struct{})
+	var viewWG sync.WaitGroup
+	viewWG.Add(1)
+	go func() {
+		// Done 在这个 goroutine 自己退出时执行，下面的 Wait 才能返回。
+		defer viewWG.Done()
+		runViewFlush(viewStop, d.postSvc, cfg.ViewFlushInterval, cfg.ViewFlushTimeout, cfg.ViewFlushBatchSize, appLog)
+	}()
+
+	// 关停：先停 ticker 并等它退出，再 FlushAll，最后才轮到 d.close 关库。
+	// 写成 defer 有两个原因：
+	//   1. serve 无论正常返回还是出错返回，这段收尾都会执行；
+	//   2. defer 是 LIFO——本段比上面的 defer d.close 晚注册，所以先执行，
+	//      保证 FlushAll 的时候连接池还活着。
+	defer func() {
+		// 先发停止信号再 Wait，顺序不能反：
+		// 如果直接 FlushAll，ticker 可能同时在 TakeBatch，两边抢同一批数据。
+		close(viewStop)
+		viewWG.Wait()
+
+		// ticker 已停、不再有新请求，这里把内存里剩下的增量循环写完。
+		// 用独立超时兜底：数据库卡住时不能让进程一直退不出去。
+		ctx, cancel := context.WithTimeout(context.Background(), cfg.ViewFlushTimeout)
+		defer cancel()
+
+		if _, err := d.postSvc.FlushAllViews(ctx, cfg.ViewFlushBatchSize); err != nil {
+			appLog.Warn("关闭前浏览量落库失败", "err", err)
+		}
+	}()
 
 	srv := newServer(fmt.Sprintf(":%d", cfg.Port), d.handler)
 
@@ -70,4 +107,43 @@ func newLogger(cfg *config.Config) (*slog.Logger, slog.Level, error) {
 		return nil, 0, fmt.Errorf("初始化日志失败: %w", err)
 	}
 	return appLog, level, nil
+}
+
+// runViewFlush 是浏览量的后台落库循环：
+// 每 interval 从内存取一批写进数据库，收到 stop 就退出。
+// 整个进程只启动一个；关闭时由调用方 close(viewStop) 并 Wait。
+func runViewFlush(
+	stop <-chan struct{},
+	svc *service.PostService,
+	interval time.Duration,
+	flushTime time.Duration,
+	batchSize int,
+	log *slog.Logger) {
+	// Ticker 按固定间隔反复触发；Timer 只会响一次。
+	ticker := time.NewTicker(interval)
+	// 必须 Stop，否则底层计时器资源不会释放。
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			// 每次落库单独设超时：数据库慢时只放弃本轮，不卡死整个循环。
+			ctx, cancel := context.WithTimeout(context.Background(), flushTime)
+			n, err := svc.FlushViews(ctx, batchSize)
+			// 这里不能用 defer cancel：defer 要等函数返回才执行，
+			// 写在循环里会一直累积，直到 goroutine 退出才释放。
+			cancel()
+			if err != nil {
+				log.Warn("浏览量落库失败", "err", err)
+				continue
+			}
+			if n > 0 {
+				log.Debug("浏览量已落库", "articles", n)
+			}
+		case <-stop:
+			// 收到停止信号：这里不再 flush。
+			// 内存里剩下的增量由 app.Run 的 defer 统一 FlushAllViews。
+			return
+		}
+	}
+
 }

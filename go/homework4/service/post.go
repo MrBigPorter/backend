@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"blog/models"
+	"blog/pkg/counter"
 	"blog/repository"
 )
 
@@ -12,6 +13,7 @@ import (
 // 读写全部通过 PostRepository，service 不再直接持有 *gorm.DB。
 type PostService struct {
 	posts repository.PostRepository
+	views *counter.Counter // 可选依赖：启动时未接计数器则为 nil，Get 里判空
 }
 
 // NewPostService 注入文章 repository。
@@ -99,6 +101,16 @@ func (s *PostService) Get(ctx context.Context, postID uint) (*models.Post, error
 	}
 	if err != nil {
 		return nil, err
+	}
+	// 只有公开详情走到这里才会计数；GetMine 和列表都不经过这段。
+	// counter 是可选依赖：没接（nil）时跳过，接口照常返回。
+	if s.views != nil {
+		// 先给内存 +1（不碰数据库，所以详情接口不会被写库拖慢）。
+		s.views.Inc(postID)
+		// 响应值 = DB 值 + 还没落库的增量。
+		// 此时 Pending 已经包含刚 Inc 的 1，所以第一次访问看到的就是 1，
+		// 不会出现「先显示旧值、下次再跳」的回退。
+		post.ViewCount += s.views.Pending(postID)
 	}
 	return post, nil
 }
@@ -251,4 +263,62 @@ func (s *PostService) checkAuthor(post *models.Post, userID uint) error {
 		return ErrForbidden
 	}
 	return ErrPostNotFound
+}
+
+// WithCounter 在启动装配阶段把浏览量计数器接入 service。
+// 不放进构造函数：counter 是可选依赖，没有它文章的增删改查照常工作。
+// 必须在开始处理请求之前调用一次；之后 views 只读，不再修改。
+// 返回自身是为了链式写法：NewPostService(repo).WithCounter(c)。
+func (s *PostService) WithCounter(c *counter.Counter) *PostService {
+	s.views = c
+	return s
+}
+
+// FlushViews 把内存里攒的浏览量批量写进数据库。
+// 这是 ticker 每 5s 调用一次的动作，流程三步：
+//
+//	TakeBatch 取走并清空 → 一条批量 UPDATE 落库 → 失败则整批 Add 回内存
+//
+// 成功返回落库的文章数（不是浏览量总数）；失败返回 0 和错误，下一轮重试。
+func (s *PostService) FlushViews(ctx context.Context, limit int) (int, error) {
+
+	//没接计数器（测试/旧装配），没有要落库的东西
+	if s.views == nil {
+		return 0, nil
+	}
+	//原子地取出并清空最多 limit 篇文章的增量，返回 map[文章ID]增量
+	batch := s.views.TakeBatch(limit)
+	//本轮没数据，直接返回，避免空 UPDATE
+	if len(batch) == 0 {
+		return 0, nil
+	}
+
+	//repository 的方法，一条 SQL 批量加
+	if err := s.posts.BatchIncrementViewCount(ctx, batch); err != nil {
+		// TakeBatch 已经把内存清零并删了 key；落库失败必须加回去，
+		// 否则这一批浏览数据就永久丢了。
+		for id, delta := range batch {
+			s.views.Add(id, delta)
+		}
+		return 0, err
+	}
+	return len(batch), nil
+}
+
+// FlushAllViews 反复调用 FlushViews 直到取空，用于停机收尾。
+// 调用前提：ticker 已停、不再有新请求，所以可以放心循环。
+// 一次最多处理 limit 篇，所以要循环；返回累计落库的文章数。
+// 中途失败返回已经成功的部分和错误（失败那批已由 FlushViews 加回内存）。
+func (s *PostService) FlushAllViews(ctx context.Context, limit int) (int, error) {
+	total := 0
+	for {
+		n, err := s.FlushViews(ctx, limit)
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, nil
+		}
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"blog/config"
 	"blog/db"
 	"blog/handlers"
+	"blog/pkg/counter"
 	"blog/pkg/logqueue"
 	"blog/repository"
 	"blog/router"
@@ -23,6 +24,7 @@ type deps struct {
 	sqlDB    *sql.DB
 	handler  http.Handler
 	logQueue *logqueue.Queue // 访问日志异步队列；nil 表示同步写
+	postSvc  *service.PostService
 }
 
 // build 从配置开始完成连库、结构检查和全部装配。
@@ -72,7 +74,7 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 	authHandler := handlers.NewAuthHandler(authSvc)
 
 	postRepo := repository.NewPostRepository(dbConn)
-	postSvc := service.NewPostService(postRepo)
+	postSvc := service.NewPostService(postRepo).WithCounter(counter.New())
 	postHandler := handlers.NewPostHandler(postSvc)
 
 	commentRepo := repository.NewCommentRepository(dbConn)
