@@ -198,6 +198,57 @@ func assertQueryIndexes(t *testing.T, conn *gorm.DB) {
 	}
 }
 
+// assertFileUploadSchema 断言 000006 的三张表、关键列/约束与索引。
+func assertFileUploadSchema(t *testing.T, conn *gorm.DB) {
+	t.Helper()
+
+	assertTables(t, conn, map[string]bool{
+		"files":            true,
+		"video_transcodes": true,
+		"outbox":           true,
+	})
+
+	status := getColumn(t, conn, "files", "status")
+	if status.IsNullable != "NO" || !strings.Contains(status.ColumnDefault, "pending") {
+		t.Fatalf("files.status = %+v，期望 NOT NULL DEFAULT pending", status)
+	}
+	attached := getColumn(t, conn, "files", "attached_at")
+	if attached.IsNullable != "YES" {
+		t.Fatal("files.attached_at 不可空，期望可空")
+	}
+
+	var fkDelete string
+	err := conn.Raw(`
+		SELECT confdeltype::text FROM pg_constraint
+		WHERE conname = 'video_transcodes_file_id_fkey' AND conrelid = ?::regclass`,
+		testSchema+".video_transcodes").Scan(&fkDelete).Error
+	if err != nil {
+		t.Fatalf("查询 video_transcodes 外键失败: %v", err)
+	}
+	if fkDelete != "c" {
+		t.Fatalf("video_transcodes.file_id 外键动作 = %q，期望 c（CASCADE）", fkDelete)
+	}
+
+	for table, indexes := range map[string][]string{
+		"files": {
+			"files_incoming_key_uidx", "files_final_key_uidx",
+			"idx_files_user_status_created", "idx_files_user_purpose_status",
+			"idx_files_pending_expires", "idx_files_attached",
+		},
+		"video_transcodes": {
+			"video_transcodes_file_id_key",
+			"idx_video_transcodes_status_updated", "idx_video_transcodes_locked",
+		},
+		"outbox": {"idx_outbox_pending"},
+	} {
+		for _, idx := range indexes {
+			if !indexExists(t, conn, table, idx) {
+				t.Fatalf("缺少索引 %s.%s", table, idx)
+			}
+		}
+	}
+}
+
 func assertTables(t *testing.T, conn *gorm.DB, want map[string]bool) {
 	t.Helper()
 
@@ -424,69 +475,82 @@ func insertUser(t *testing.T, conn *gorm.DB, username string) uint {
 }
 
 // TestMigrationUpDownUp 走一次完整生命周期：
-// up 建全表/索引/生命周期列/查询索引 → down 1 回滚 000005 → up 恢复；
-// down 2 回滚 000005 + 000004 → down 1 回滚 000003 → up 恢复。
+// up 建全表/索引/生命周期列/查询索引/文件表 → down 2 回滚 000006 + 000005 → up 恢复；
+// down 3 回滚 000006 + 000005 + 000004 → down 1 回滚 000003 → up 恢复。
 func TestMigrationUpDownUp(t *testing.T) {
 	dsn := setupMigrationSchema(t)
 	conn := openScopedDB(t, dsn)
 
-	// 1. up：五个版本都执行，版本应为 5。
+	// 1. up：六个版本都执行，版本应为 6。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 5)
+	assertVersion(t, dsn, 6)
 	assertTables(t, conn, map[string]bool{
-		"users":    true,
-		"posts":    true,
-		"comments": true,
+		"users":            true,
+		"posts":            true,
+		"comments":         true,
+		"files":            true,
+		"video_transcodes": true,
+		"outbox":           true,
 	})
 	assertCommentsSchema(t, conn)
 	assertPostsLifecycleSchema(t, conn)
 	assertQueryIndexes(t, conn)
+	assertFileUploadSchema(t, conn)
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
 		t.Fatal("up 后缺少索引 idx_posts_created_at_id")
 	}
 
-	// 2. down 1：只回滚 000005，三个查询索引删除，扩展保留。
-	if err := migrations.Down(dsn, 1); err != nil {
-		t.Fatalf("回滚 000005 失败: %v", err)
+	// 2. down 2：回滚 000006 与 000005，三张文件表与三个查询索引删除，扩展保留。
+	if err := migrations.Down(dsn, 2); err != nil {
+		t.Fatalf("回滚 000006/000005 失败: %v", err)
 	}
 	assertVersion(t, dsn, 4)
+	assertTables(t, conn, map[string]bool{
+		"files":            false,
+		"video_transcodes": false,
+		"outbox":           false,
+	})
 	for _, idx := range []string{
 		"idx_posts_title_trgm",
 		"idx_posts_hot",
 		"idx_comments_post_status_created_id",
 	} {
 		if indexExists(t, conn, "posts", idx) || indexExists(t, conn, "comments", idx) {
-			t.Fatalf("down 1 后索引 %s 仍然存在", idx)
+			t.Fatalf("down 2 后索引 %s 仍然存在", idx)
 		}
 	}
 	if !extensionExists(t, conn, "pg_trgm") {
-		t.Fatal("down 1 删除了 pg_trgm 扩展，期望保留")
+		t.Fatal("down 2 删除了 pg_trgm 扩展，期望保留")
 	}
 	// 000004 的结构与索引不受影响。
 	assertPostsLifecycleSchema(t, conn)
 
-	// 3. 再 up：000005 恢复，索引重新有效。
+	// 3. 再 up：000005 与 000006 恢复，索引重新有效。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 5)
+	assertVersion(t, dsn, 6)
 	assertQueryIndexes(t, conn)
+	assertFileUploadSchema(t, conn)
 
-	// 4. down 2：先回滚 000005，再回滚 000004，版本回到 3。
-	if err := migrations.Down(dsn, 2); err != nil {
-		t.Fatalf("回滚两步失败: %v", err)
+	// 4. down 3：回滚 000006、000005、000004，版本回到 3。
+	if err := migrations.Down(dsn, 3); err != nil {
+		t.Fatalf("回滚三步失败: %v", err)
 	}
 	assertVersion(t, dsn, 3)
 	assertTables(t, conn, map[string]bool{
-		"users":    true,
-		"posts":    true,
-		"comments": true,
+		"users":            true,
+		"posts":            true,
+		"comments":         true,
+		"files":            false,
+		"video_transcodes": false,
+		"outbox":           false,
 	})
 	for _, col := range []string{"status", "view_count", "deleted_at"} {
 		if columnExists(t, conn, "posts", col) {
-			t.Fatalf("down 2 后 posts.%s 仍然存在", col)
+			t.Fatalf("down 3 后 posts.%s 仍然存在", col)
 		}
 	}
 	for _, idx := range []string{
@@ -497,15 +561,15 @@ func TestMigrationUpDownUp(t *testing.T) {
 		"idx_posts_hot",
 	} {
 		if indexExists(t, conn, "posts", idx) {
-			t.Fatalf("down 2 后索引 %s 仍然存在", idx)
+			t.Fatalf("down 3 后索引 %s 仍然存在", idx)
 		}
 	}
 	if indexExists(t, conn, "comments", "idx_comments_post_status_created_id") {
-		t.Fatal("down 2 后评论查询索引仍然存在")
+		t.Fatal("down 3 后评论查询索引仍然存在")
 	}
-	// 000003 的索引不受 000005/000004 down 影响。
+	// 000003 的索引不受 000006/000005/000004 down 影响。
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
-		t.Fatal("down 2 误删了 idx_posts_created_at_id")
+		t.Fatal("down 3 误删了 idx_posts_created_at_id")
 	}
 
 	// 5. down 1：回滚 000003，版本回到 2。
@@ -521,13 +585,14 @@ func TestMigrationUpDownUp(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("最后 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 5)
+	assertVersion(t, dsn, 6)
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
 		t.Fatal("重新 up 后索引 idx_posts_created_at_id 没有恢复")
 	}
 	assertCommentsSchema(t, conn)
 	assertPostsLifecycleSchema(t, conn)
 	assertQueryIndexes(t, conn)
+	assertFileUploadSchema(t, conn)
 }
 
 // TestMigration000004Backfill 验证存量回填和新行默认值：
@@ -539,9 +604,9 @@ func TestMigration000004Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	// 退掉 000005 和 000004，回到「没有 status 列」的版本 3。
-	if err := migrations.Down(dsn, 2); err != nil {
-		t.Fatalf("回滚 000005/000004 失败: %v", err)
+	// 退掉 000006、000005 和 000004，回到「没有 status 列」的版本 3。
+	if err := migrations.Down(dsn, 3); err != nil {
+		t.Fatalf("回滚 000006/000005/000004 失败: %v", err)
 	}
 	assertVersion(t, dsn, 3)
 
@@ -555,7 +620,7 @@ func TestMigration000004Backfill(t *testing.T) {
 	}
 
 	if err := migrations.Up(dsn); err != nil {
-		t.Fatalf("应用 000004 失败: %v", err)
+		t.Fatalf("应用 000004–000006 失败: %v", err)
 	}
 
 	var legacy struct {
@@ -641,8 +706,8 @@ func TestMigration000004DownIsLossy(t *testing.T) {
 		t.Fatalf("软删除文章失败: %v", err)
 	}
 
-	if err := migrations.Down(dsn, 2); err != nil {
-		t.Fatalf("回滚 000005/000004 失败: %v", err)
+	if err := migrations.Down(dsn, 3); err != nil {
+		t.Fatalf("回滚 000006/000005/000004 失败: %v", err)
 	}
 
 	var n int64
@@ -654,8 +719,9 @@ func TestMigration000004DownIsLossy(t *testing.T) {
 	}
 }
 
-// TestMigration000005DownKeepsData 000005 的 down 只删三个查询索引：
-// 数据行、000004 的结构与 pg_trgm 扩展都必须保留，再 up 索引恢复有效。
+// TestMigration000005DownKeepsData down 2 回滚 000006 与 000005：
+// 三张文件表随 000006 删除，000005 只删三个查询索引；数据行、000004 的结构
+// 与 pg_trgm 扩展都必须保留，再 up 后表与索引恢复。
 func TestMigration000005DownKeepsData(t *testing.T) {
 	dsn := setupMigrationSchema(t)
 	conn := openScopedDB(t, dsn)
@@ -663,8 +729,9 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 5)
+	assertVersion(t, dsn, 6)
 	assertQueryIndexes(t, conn)
+	assertFileUploadSchema(t, conn)
 
 	userID := insertUser(t, conn, "keep-index-data")
 	var postID uint
@@ -697,10 +764,15 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	}
 	before := queryCounts()
 
-	if err := migrations.Down(dsn, 1); err != nil {
-		t.Fatalf("回滚 000005 失败: %v", err)
+	if err := migrations.Down(dsn, 2); err != nil {
+		t.Fatalf("回滚 000006/000005 失败: %v", err)
 	}
 	assertVersion(t, dsn, 4)
+	assertTables(t, conn, map[string]bool{
+		"files":            false,
+		"video_transcodes": false,
+		"outbox":           false,
+	})
 
 	for _, idx := range []string{
 		"idx_posts_title_trgm",
@@ -728,6 +800,7 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 5)
+	assertVersion(t, dsn, 6)
 	assertQueryIndexes(t, conn)
+	assertFileUploadSchema(t, conn)
 }
