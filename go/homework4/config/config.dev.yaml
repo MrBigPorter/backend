@@ -34,8 +34,9 @@ r2_private_bucket: ""    # 暂存、附件、HLS
 r2_public_bucket: ""     # 只放已校验头像
 r2_public_base_url: ""   # 公开桶域名，https 且末尾不带 /
 
-upload_presign_ttl: 15m     # 预签名 PUT 有效期
-upload_pending_ttl: 24h     # pending 行清理期限
+upload_presign_ttl: 15m       # 预签名 PUT 有效期（图片/文档）
+upload_presign_ttl_video: 1h  # 视频预签名 PUT；100 MB 慢网需要更久
+upload_pending_ttl: 24h       # pending 行清理期限
 upload_file_url_ttl: 15m    # 附件下载/播放签名有效期
 upload_request_timeout: 30s # complete/delete 组超时
 

@@ -47,6 +47,13 @@
 | 2 | GET | /api/v1/users/me/posts/:id | 是 | 作者文章详情，含草稿 |
 | 3 | GET | /api/v1/posts?page=&size=&q= | 否 | 分页/搜索 |
 | 3 | GET | /api/v1/posts/hot?limit= | 否 | 热门文章，按浏览量近似排序 |
+| 3.5 | POST | /api/v1/uploads/presign | 是 | 创建预签名上传（规划） |
+| 3.5 | POST | /api/v1/uploads/:id/complete | 是 | 完成确认（规划） |
+| 3.5 | GET | /api/v1/files/:id | 是 | 文件元数据（规划） |
+| 3.5 | GET | /api/v1/files/:id/download | 是 | 302 到签名下载（规划） |
+| 3.5 | GET | /api/v1/files/:id/stream | 是 | 302 到 inline 播放（规划） |
+| 3.5 | GET | /api/v1/files/:id/hls/index.m3u8 | 是 | HLS manifest，ready 后（规划） |
+| 3.5 | DELETE | /api/v1/files/:id | 是 | 删除文件（规划） |
 | 4 | GET | /api/v1/users/me | 是 | 当前用户资料 |
 | 4 | PUT | /api/v1/users/me | 是 | 更新昵称/头像 |
 | 4 | PUT | /api/v1/users/me/password | 是 | 修改密码 |
@@ -397,6 +404,33 @@ Authorization: Bearer <token>
 - 403 评论存在但不是作者（`code=40300`，「无权限」）
 - 404 评论不存在或已删除（`code=40400`）
 - 500 数据库错误（`code=50000`）
+
+### 文件上传（迭代 3.5，规划）
+
+上传走 R2 预签名直传，文件字节不经过 Go：
+
+1. `POST /api/v1/uploads/presign` 拿到 `file_id`、`upload_url`、`expires_at`
+2. 客户端直接 `PUT upload_url`，请求头 `Content-Type` 必须与申请时一致
+3. `POST /api/v1/uploads/{id}/complete`，服务端 HEAD + CopyObject 校验后置为 `ready`
+
+预签名有效期：
+
+| 类型 | 默认 | 配置 |
+|---|---|---|
+| 图片 / PDF / ZIP | 15m | `UPLOAD_PRESIGN_TTL` |
+| 视频（mp4/webm） | 1h | `UPLOAD_PRESIGN_TTL_VIDEO` |
+
+客户端约定（视频上传失败大多出在这里）：
+
+- 不要给 PUT 设 30s 之类的总超时；100 MB 慢网可能超过 15 分钟
+- 用上传进度判断卡死：连续 30–60s 无进度再取消，不要按总时长取消
+- 失败后先重试同一个 `upload_url`；PUT 覆盖同一 `incoming` key，天然幂等
+- 只有收到 403（URL 过期）才重新 presign，旧 pending 记录由 janitor 清理
+- complete 的客户端超时应大于服务端的 30s
+
+后端只对 presign/complete 施加 30s 超时；直传 PUT 不经过后端，服务端超时不会中断文件字节。
+
+> 实现状态：接口与配置键已规划，上传代码待迭代 3.5 实现。
 
 ### 分页（迭代 3）
 

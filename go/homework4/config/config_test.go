@@ -585,6 +585,9 @@ jwt_secret: "`+devJWTSecret+`"
 	if cfg.UploadPresignTTL != 15*time.Minute {
 		t.Fatalf("UploadPresignTTL = %s，期望 15m", cfg.UploadPresignTTL)
 	}
+	if cfg.UploadPresignTTLVideo != time.Hour {
+		t.Fatalf("UploadPresignTTLVideo = %s，期望 1h", cfg.UploadPresignTTLVideo)
+	}
 	if cfg.UploadPendingTTL != 24*time.Hour {
 		t.Fatalf("UploadPendingTTL = %s，期望 24h", cfg.UploadPendingTTL)
 	}
@@ -633,6 +636,7 @@ func TestLoadUploadEnvOverride(t *testing.T) {
 	t.Setenv("R2_PUBLIC_BUCKET", "blog-public")
 	t.Setenv("R2_PUBLIC_BASE_URL", "https://cdn.example.com")
 	t.Setenv("UPLOAD_PRESIGN_TTL", "10m")
+	t.Setenv("UPLOAD_PRESIGN_TTL_VIDEO", "45m")
 	t.Setenv("UPLOAD_PENDING_TTL", "2h")
 	t.Setenv("UPLOAD_FILE_URL_TTL", "5m")
 	t.Setenv("UPLOAD_REQUEST_TIMEOUT", "45s")
@@ -673,6 +677,9 @@ jwt_secret: "`+devJWTSecret+`"
 	if cfg.UploadPresignTTL != 10*time.Minute || cfg.UploadPendingTTL != 2*time.Hour {
 		t.Fatalf("TTL = %s/%s，期望 10m/2h", cfg.UploadPresignTTL, cfg.UploadPendingTTL)
 	}
+	if cfg.UploadPresignTTLVideo != 45*time.Minute {
+		t.Fatalf("UploadPresignTTLVideo = %s，期望 45m", cfg.UploadPresignTTLVideo)
+	}
 	if cfg.UploadFileURLTTL != 5*time.Minute || cfg.UploadRequestTimeout != 45*time.Second {
 		t.Fatalf("URL TTL/请求超时 = %s/%s，期望 5m/45s",
 			cfg.UploadFileURLTTL, cfg.UploadRequestTimeout)
@@ -703,6 +710,8 @@ func TestLoadUploadValidation(t *testing.T) {
 	}{
 		{"presign TTL 太短", `upload_presign_ttl: "30s"`, "upload_presign_ttl"},
 		{"presign TTL 太长", `upload_presign_ttl: "2h"`, "upload_presign_ttl"},
+		{"视频 presign TTL 太短", `upload_presign_ttl_video: "30s"`, "upload_presign_ttl_video"},
+		{"视频 presign TTL 太长", `upload_presign_ttl_video: "2h"`, "upload_presign_ttl_video"},
 		{"pending TTL 太短", `upload_pending_ttl: "30m"`, "upload_pending_ttl"},
 		{"pending TTL 太长", `upload_pending_ttl: "8d"`, "upload_pending_ttl"},
 		{"文件 URL TTL 太短", `upload_file_url_ttl: "30s"`, "upload_file_url_ttl"},

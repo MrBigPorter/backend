@@ -57,10 +57,11 @@ type Config struct {
 	R2PublicBaseURL   string `mapstructure:"r2_public_base_url"`
 
 	// 上传 TTL 与接口超时
-	UploadPresignTTL     time.Duration `mapstructure:"upload_presign_ttl"`
-	UploadPendingTTL     time.Duration `mapstructure:"upload_pending_ttl"`
-	UploadFileURLTTL     time.Duration `mapstructure:"upload_file_url_ttl"`
-	UploadRequestTimeout time.Duration `mapstructure:"upload_request_timeout"`
+	UploadPresignTTL      time.Duration `mapstructure:"upload_presign_ttl"`
+	UploadPresignTTLVideo time.Duration `mapstructure:"upload_presign_ttl_video"`
+	UploadPendingTTL      time.Duration `mapstructure:"upload_pending_ttl"`
+	UploadFileURLTTL      time.Duration `mapstructure:"upload_file_url_ttl"`
+	UploadRequestTimeout  time.Duration `mapstructure:"upload_request_timeout"`
 
 	// 四类文件上限；按 content_type 选择，不新增 purpose 值
 	UploadAvatarMaxBytes   int64 `mapstructure:"upload_avatar_max_bytes"`
@@ -153,6 +154,8 @@ func Load() (*Config, error) {
 	v.SetDefault("r2_public_base_url", "")
 
 	v.SetDefault("upload_presign_ttl", "15m")
+	// 视频文件大，慢网下 15m 不够；单列 1h，仍受 SigV4 的 7 天上限约束。
+	v.SetDefault("upload_presign_ttl_video", "1h")
 	v.SetDefault("upload_pending_ttl", "24h")
 	v.SetDefault("upload_file_url_ttl", "15m")
 	v.SetDefault("upload_request_timeout", "30s")

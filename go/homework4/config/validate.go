@@ -58,6 +58,7 @@ func (c *Config) validateUpload() error {
 	}
 
 	add(checkDurationRange("upload_presign_ttl", c.UploadPresignTTL, time.Minute, time.Hour))
+	add(checkDurationRange("upload_presign_ttl_video", c.UploadPresignTTLVideo, time.Minute, time.Hour))
 	add(checkDurationRange("upload_pending_ttl", c.UploadPendingTTL, time.Hour, 7*24*time.Hour))
 	add(checkDurationRange("upload_file_url_ttl", c.UploadFileURLTTL, time.Minute, time.Hour))
 	add(checkDurationRange("upload_request_timeout", c.UploadRequestTimeout, 5*time.Second, 60*time.Second))
