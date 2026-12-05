@@ -92,7 +92,7 @@ func TestPostRepositoryCreateAndFindByID(t *testing.T) {
 		}
 
 		// 表还在，后面的查询没有坏。
-		if _, err := repo.ListByAuthor(context.Background(), user.ID); err != nil {
+		if _, _, err := repo.ListByAuthor(context.Background(), user.ID, 10, 0); err != nil {
 			t.Fatalf("posts 表被破坏: %v", err)
 		}
 	})
@@ -111,12 +111,15 @@ func TestPostRepositoryListPublished(t *testing.T) {
 	alice := createUser(t, conn, "alice")
 	bob := createUser(t, conn, "bob")
 
-	posts, err := repo.ListPublished(context.Background())
+	posts, total, err := repo.ListPublished(context.Background(), repository.PostListOptions{Limit: 10})
 	if err != nil {
 		t.Fatalf("空列表查询失败: %v", err)
 	}
 	if posts == nil || len(posts) != 0 {
 		t.Fatalf("空表应返回 []，得到 %#v", posts)
+	}
+	if total != 0 {
+		t.Fatalf("空表 total = %d, want 0", total)
 	}
 
 	// 只有 published 且未删除的两篇应该出现。
@@ -129,12 +132,15 @@ func TestPostRepositoryListPublished(t *testing.T) {
 	softDeletePost(t, conn, deleted)
 	createPostWithStatus(t, conn, bob.ID, "bob 草稿", models.PostStatusDraft)
 
-	posts, err = repo.ListPublished(context.Background())
+	posts, total, err = repo.ListPublished(context.Background(), repository.PostListOptions{Limit: 10})
 	if err != nil {
 		t.Fatalf("查询失败: %v", err)
 	}
 	if len(posts) != 2 {
 		t.Fatalf("返回 %d 条, 期望 2", len(posts))
+	}
+	if total != 2 {
+		t.Fatalf("total = %d, want 2", total)
 	}
 	// created_at DESC, id DESC：后创建的排前面。
 	if posts[0].ID != second.ID || posts[1].ID != first.ID {
@@ -230,12 +236,15 @@ func TestPostRepositoryListByAuthor(t *testing.T) {
 	bob := createUser(t, conn, "bob")
 
 	t.Run("空结果返回 []", func(t *testing.T) {
-		posts, err := repo.ListByAuthor(context.Background(), alice.ID)
+		posts, total, err := repo.ListByAuthor(context.Background(), alice.ID, 10, 0)
 		if err != nil {
 			t.Fatalf("查询失败: %v", err)
 		}
 		if posts == nil || len(posts) != 0 {
 			t.Fatalf("空结果应为 []，得到 %#v", posts)
+		}
+		if total != 0 {
+			t.Fatalf("空结果 total = %d, want 0", total)
 		}
 	})
 
@@ -247,9 +256,12 @@ func TestPostRepositoryListByAuthor(t *testing.T) {
 	softDeletePost(t, conn, deleted)
 
 	t.Run("只返回本人的草稿与已发布", func(t *testing.T) {
-		posts, err := repo.ListByAuthor(context.Background(), alice.ID)
+		posts, total, err := repo.ListByAuthor(context.Background(), alice.ID, 10, 0)
 		if err != nil {
 			t.Fatalf("查询失败: %v", err)
+		}
+		if total != 2 {
+			t.Fatalf("total = %d, 期望 2（他人与软删不计入）", total)
 		}
 		if len(posts) != 2 {
 			t.Fatalf("返回 %d 条, 期望 2: %+v", len(posts), posts)
@@ -281,7 +293,7 @@ func TestPostRepositoryListByAuthor(t *testing.T) {
 		first := createPostAt(t, conn, carol.ID, "carol 第一篇", models.PostStatusDraft, ts)
 		second := createPostAt(t, conn, carol.ID, "carol 第二篇", models.PostStatusDraft, ts)
 
-		posts, err := repo.ListByAuthor(context.Background(), carol.ID)
+		posts, _, err := repo.ListByAuthor(context.Background(), carol.ID, 10, 0)
 		if err != nil {
 			t.Fatalf("查询失败: %v", err)
 		}
@@ -290,6 +302,55 @@ func TestPostRepositoryListByAuthor(t *testing.T) {
 		}
 		if posts[0].ID != second.ID || posts[1].ID != first.ID {
 			t.Fatalf("同一时间应按 id 倒序: %d, %d", posts[0].ID, posts[1].ID)
+		}
+	})
+
+	t.Run("分页窗口与 total", func(t *testing.T) {
+		// alice 当前 2 篇，再补 3 篇，共 5 篇。
+		for i := 0; i < 3; i++ {
+			createPostWithStatus(t, conn, alice.ID, "alice 追加", models.PostStatusDraft)
+		}
+
+		first, total, err := repo.ListByAuthor(context.Background(), alice.ID, 2, 0)
+		if err != nil {
+			t.Fatalf("首页查询失败: %v", err)
+		}
+		if total != 5 {
+			t.Fatalf("total = %d, want 5", total)
+		}
+		if len(first) != 2 {
+			t.Fatalf("首页返回 %d 条, want 2", len(first))
+		}
+
+		second, total, err := repo.ListByAuthor(context.Background(), alice.ID, 2, 2)
+		if err != nil {
+			t.Fatalf("第二页查询失败: %v", err)
+		}
+		if total != 5 || len(second) != 2 {
+			t.Fatalf("第二页 total=%d len=%d, want 5/2", total, len(second))
+		}
+		if second[0].ID == first[0].ID || second[0].ID == first[1].ID {
+			t.Fatalf("两页数据重叠: first=%+v second=%+v", first, second)
+		}
+
+		last, total, err := repo.ListByAuthor(context.Background(), alice.ID, 2, 4)
+		if err != nil {
+			t.Fatalf("末页查询失败: %v", err)
+		}
+		if total != 5 || len(last) != 1 {
+			t.Fatalf("末页 total=%d len=%d, want 5/1", total, len(last))
+		}
+
+		// 越界页：空切片 + 真实 total，不能是 nil。
+		out, total, err := repo.ListByAuthor(context.Background(), alice.ID, 2, 100)
+		if err != nil {
+			t.Fatalf("越界页查询失败: %v", err)
+		}
+		if total != 5 {
+			t.Fatalf("越界页 total = %d, want 5", total)
+		}
+		if out == nil || len(out) != 0 {
+			t.Fatalf("越界页应为 []，得到 %#v", out)
 		}
 	})
 }
@@ -877,13 +938,13 @@ func TestPostRepositoryContextCanceled(t *testing.T) {
 	if _, err := repo.FindForAuth(ctx, post.ID); !errors.Is(err, context.Canceled) {
 		t.Fatalf("FindForAuth err = %v, 期望 context.Canceled", err)
 	}
-	if _, err := repo.ListPublished(ctx); !errors.Is(err, context.Canceled) {
+	if _, _, err := repo.ListPublished(ctx, repository.PostListOptions{Limit: 10}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ListPublished err = %v, 期望 context.Canceled", err)
 	}
 	if _, err := repo.FindPublishedByID(ctx, post.ID); !errors.Is(err, context.Canceled) {
 		t.Fatalf("FindPublishedByID err = %v, 期望 context.Canceled", err)
 	}
-	if _, err := repo.ListByAuthor(ctx, user.ID); !errors.Is(err, context.Canceled) {
+	if _, _, err := repo.ListByAuthor(ctx, user.ID, 10, 0); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ListByAuthor err = %v, 期望 context.Canceled", err)
 	}
 	if _, err := repo.FindByIDForAuthor(ctx, post.ID, user.ID); !errors.Is(err, context.Canceled) {
@@ -913,12 +974,15 @@ func TestPostRepositoryDatabaseUnavailable(t *testing.T) {
 	}
 	sqlDB.Close()
 
-	got, err := repo.ListPublished(context.Background())
+	got, total, err := repo.ListPublished(context.Background(), repository.PostListOptions{Limit: 10})
 	if err == nil {
 		t.Fatal("连接池已关闭，ListPublished 应该失败")
 	}
 	if got != nil {
 		t.Fatalf("ListPublished 失败时不应返回数据: %+v", got)
+	}
+	if total != 0 {
+		t.Fatalf("ListPublished 失败时 total = %d, want 0", total)
 	}
 
 	if _, err := repo.FindPublishedByID(context.Background(), 1); err == nil {
@@ -926,7 +990,7 @@ func TestPostRepositoryDatabaseUnavailable(t *testing.T) {
 	}
 
 	// 连接池故障不能被吞成 ErrNotFound，否则 service 会把故障映射成 404。
-	posts, err := repo.ListByAuthor(context.Background(), 1)
+	posts, total, err := repo.ListByAuthor(context.Background(), 1, 10, 0)
 	if err == nil {
 		t.Fatal("连接池已关闭，ListByAuthor 应该失败")
 	}
@@ -935,6 +999,9 @@ func TestPostRepositoryDatabaseUnavailable(t *testing.T) {
 	}
 	if len(posts) != 0 {
 		t.Fatalf("ListByAuthor 失败时不应返回数据: %+v", posts)
+	}
+	if total != 0 {
+		t.Fatalf("ListByAuthor 失败时 total = %d, want 0", total)
 	}
 
 	gotPost, err := repo.FindByIDForAuthor(context.Background(), 1, 1)

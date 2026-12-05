@@ -21,8 +21,9 @@ type CommentRepository interface {
 	// FindForAuth 只查 id、user_id，用于删除前的 404 和 403 判断。
 	FindForAuth(ctx context.Context, id uint) (*models.Comment, error)
 
-	// ListApprovedByPost 返回文章下已通过的评论，先发的在前。
-	ListApprovedByPost(ctx context.Context, postID uint) ([]models.Comment, error)
+	// ListApprovedByPost 返回文章下已通过的评论（分页），先发的在前。
+	// 第一个返回值是当前页，第二个是与过滤条件一致的评论总数。
+	ListApprovedByPost(ctx context.Context, postID uint, limit, offset int) ([]models.Comment, int64, error)
 
 	// Delete 软删除作者本人的评论，返回影响行数。
 	Delete(ctx context.Context, id, userID uint) (int64, error)
@@ -73,20 +74,34 @@ func (r *commentRepository) FindForAuth(ctx context.Context, id uint) (*models.C
 	return &comment, nil
 }
 
-// ListApprovedByPost 返回文章下已通过的评论。
+// ListApprovedByPost 返回文章下已通过的评论（分页）。
 // GORM 会自动加 deleted_at IS NULL，软删除的评论不会出现。
-func (r *commentRepository) ListApprovedByPost(ctx context.Context, postID uint) ([]models.Comment, error) {
-	comments := []models.Comment{}
+func (r *commentRepository) ListApprovedByPost(ctx context.Context, postID uint, limit, offset int) ([]models.Comment, int64, error) {
+	// applyFilters 只拼 WHERE，不执行 SQL。Count() 会改写 SELECT 子句，
+	// 所以 count 和列表必须各用一条新链，不能复用同一个 *gorm.DB。
+	applyFilters := func(db *gorm.DB) *gorm.DB {
+		return db.Model(&models.Comment{}).
+			Where("post_id = ? AND status = ?", postID, models.CommentStatusApproved)
+	}
 
-	err := r.db.WithContext(ctx).
+	// 第一步：总数，条件与下面的列表完全一致。
+	var total int64
+	if err := applyFilters(r.db.WithContext(ctx)).Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	// 第二步：当前页。空结果返回 []，不能是 nil。
+	comments := []models.Comment{}
+	err := applyFilters(r.db.WithContext(ctx)).
 		Preload("User", selectUserPublic).
-		Where("post_id = ? AND status = ?", postID, models.CommentStatusApproved).
 		Order("created_at ASC, id ASC").
+		Limit(limit).
+		Offset(offset).
 		Find(&comments).Error
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return comments, nil
+	return comments, total, nil
 }
 
 // Delete 软删除评论。调用前 service 已经判断过作者，

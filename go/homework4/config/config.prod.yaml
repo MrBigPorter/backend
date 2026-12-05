@@ -7,3 +7,15 @@ db_max_open_conns: 25
 db_max_idle_conns: 10
 db_conn_max_lifetime: 30m
 db_conn_max_idle_time: 10m
+
+# Redis 详情缓存；生产由平台注入 REDIS_ADDR，留空表示禁用缓存
+redis_addr: ""
+redis_password: ""
+redis_db: 0
+cache_ttl_seconds: 60
+
+# 公开接口限流
+rate_limit_enabled: true
+rate_limit_rps: 5
+rate_limit_burst: 10
+rate_limit_idle_seconds: 300

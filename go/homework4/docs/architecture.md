@@ -237,7 +237,38 @@ RequestID → AccessLog → Recovery → BodyLimit → Timeout → [Auth] → Ha
 | Timeout | 2 | 每请求默认 3s（`REQUEST_TIMEOUT`），超时且未写出时返回 504/`50400`；ctx 传给鉴权与 GORM。位于 BodyLimit 之后、Auth 之前 |
 | Auth | 0 | 解析 Bearer JWT，校验 `ver`，注入 user_id/username；失效 401，数据库故障 503。挂在受保护路由组（文章/评论写接口） |
 | CORS | 6（未挂载） | 跨域，规划中 |
-| RateLimit | 3（未挂载） | 令牌桶，超限 429，规划中 |
+| RateLimit | 3 | 按 `ClientIP()` 的令牌桶，只挂公开读与登录/注册；超限 429/`42900` + `Retry-After`；`OPTIONS` 与 healthz 不消耗令牌，受保护写不挂 |
+
+### 4.1 公开详情缓存与拦截（迭代 3）
+
+只覆盖 `GET /api/v1/posts/:id`。列表、搜索、热门、`GET /api/v1/posts/mine/:id` 都不经过缓存，直接查库。
+
+```
+布隆过滤器（可能不存在 → 直接 404）
+  → 详情快照 blog:v1:post:detail:<id>（命中 → 回填 view_count → 返回）
+  → 负缓存   blog:v1:post:miss:<id>  （命中 → 直接 404）
+  → singleflight（同 id 并发合并为一次）
+  → 查库 → 回填详情快照 → 返回
+```
+
+| 项 | 规则 |
+|---|---|
+| 详情快照 TTL | `cache_ttl_seconds`（默认 60s）+ 0–15s 随机抖动（`detailTTL()`），避免一批 key 同时过期 |
+| 负缓存 TTL | 10s，只缓存「已确认不存在」，挡住同一 ID 的重复穿透 |
+| 缓存命中 | 快照只存标题/内容等公开字段；`view_count` 每次实时读取，不缓存 |
+| 缓存故障 | `Get/Set/Del` 报错只记 warn，按 miss 继续查库；响应不因 Redis 故障变 5xx |
+| 未配置 Redis | `REDIS_ADDR` 为空或启动 Ping 失败时注入 `cache.Noop{}`，行为等于每次查库 |
+
+**失效规则**（写成功后才删，删失败只 warn）：
+
+| 操作 | 删除的 key | 原因 |
+|---|---|---|
+| `Update` 成功 | `detail` + `miss` | 标题/内容变化 |
+| `Delete` 成功 | `detail` + `miss` | 已删文章不能再命中快照 |
+| `Publish` 成功（含幂等分支） | `detail` + `miss` | 草稿期可能留下负缓存 |
+| `Create` | 不删 | 新 ID 没有旧快照 |
+
+**并发与存在性**：`singleflight` 只包住「查库 + 回填」，缓存命中不合并；等待者拿到共享指针后先拷贝再改 `view_count`。布隆过滤器在启动时全量载入已发布 ID，发布/发布态创建后补 `Add`，删除不删位；多实例部署若无法跨实例同步事件，应关闭过滤器。
 
 ## 五、目录结构（最终态）
 
@@ -299,8 +330,9 @@ homework4/
 | 优雅关闭 | signal.NotifyContext + Server.Shutdown + WaitGroup | context、WaitGroup |
 | 限流（迭代 3） | x/time/rate 令牌桶 | 并发限速 |
 | LRU（可选） | map + container/list + RWMutex | 算法 #18 |
+| 缓存击穿（迭代 3） | singleflight 按 post_id 合并 + TTL 抖动 + 写后双删 | 去重、缓存一致性 |
+| 随机 ID 穿透（迭代 3） | 进程内布隆过滤器，启动全量载入、发布补位 | 位数组、误判与降级 |
 | 详情页聚合（迭代 7） | errgroup.WithContext + 超时 + 可选依赖降级 | context 取消、并发收集 |
-| 缓存击穿（迭代 7） | singleflight + 本地 LRU/RWMutex + TTL 抖动 + 双失效 | 去重、读写锁、缓存一致性 |
 | 审核/通知队列（迭代 7） | 有界 channel + worker pool + WaitGroup + 重试 + 幂等 + drain | 背压、重试、优雅退出 |
 | 计数分片（迭代 7） | 分片 atomic.Uint64 + Ticker 批量落库 + 关闭 flush | 分片、批量写 |
 | 压测与泄漏检测（迭代 7） | testing.B、pprof、goleak、连接池参数 | 性能观测 |

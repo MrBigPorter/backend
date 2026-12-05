@@ -2,23 +2,72 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 
+	"golang.org/x/sync/singleflight"
+
+	"log/slog"
+	"math/rand/v2"
+	"sync/atomic"
+	"time"
+
 	"blog/models"
+	"blog/pkg/cache"
 	"blog/pkg/counter"
+	"blog/pkg/logger"
+	"blog/pkg/pagination"
 	"blog/repository"
 )
+
+// missTTL 是负缓存的存活时间。要短：这期间该 id 一律 404，
+// 万一文章刚创建还查不到，最多 10 秒后恢复。
+const missTTL = 10 * time.Second
+const (
+	detailTTLBase   = 60 * time.Second
+	detailTTLJitter = 15 * time.Second
+)
+
+// PostFilter 是存在性过滤器：Test 返回 false 表示一定不存在。
+type PostFilter interface {
+	Test(id uint) bool
+	Add(id uint)
+}
 
 // PostService 承载文章业务：入参校验、作者判断与数据读写。
 // 读写全部通过 PostRepository，service 不再直接持有 *gorm.DB。
 type PostService struct {
-	posts repository.PostRepository
-	views *counter.Counter // 可选依赖：启动时未接计数器则为 nil，Get 里判空
+	// lastCacheWarn 放在开头保证 64 位对齐（atomic 要求）。
+	// 缓存故障时每 30s 最多告警一次，避免 Redis 挂掉后每条请求刷一行日志。
+	lastCacheWarn atomic.Int64
+
+	posts    repository.PostRepository
+	views    *counter.Counter // 可选依赖：启动时未接计数器则为 nil，Get 里判空
+	cache    cache.Store
+	cacheTTL time.Duration      // 详情缓存基础 TTL，默认 detailTTLBase
+	filter   PostFilter         // 可选依赖：nil 时跳过存在性过滤
+	log      *slog.Logger       // 可选依赖：为 nil 时不记录缓存故障
+	sf       singleflight.Group // 同 ID 并发请求合并为一次查库
+}
+
+type postSnapshot struct {
+	ID        uint      `json:"id"`
+	Title     string    `json:"title"`
+	Content   string    `json:"content"`
+	UserID    uint      `json:"user_id"`
+	Username  string    `json:"username"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // NewPostService 注入文章 repository。
 func NewPostService(posts repository.PostRepository) *PostService {
-	return &PostService{posts: posts}
+	return &PostService{
+		posts:    posts,
+		cache:    cache.Noop{}, // 默认空实现，Get 里不用判空
+		cacheTTL: detailTTLBase,
+	}
 }
 
 // Create 校验并创建文章，返回带作者信息的文章。
@@ -61,20 +110,55 @@ func (s *PostService) Create(ctx context.Context, userID uint, title, content st
 		}
 		return nil, err
 	}
+	if created.Status == models.PostStatusPublished {
+		s.addToFilter(created.ID)
+	}
 	return created, nil
 }
 
 // List 返回全部文章，最新在前；无数据时返回空切片而不是 nil。
-func (s *PostService) List(ctx context.Context) ([]models.Post, error) {
-	// 排序（created_at DESC, id DESC）与空切片都在 repository 里保证
-	return s.posts.ListPublished(ctx)
+func (s *PostService) List(ctx context.Context, query string, params pagination.Params) (pagination.Page[models.Post], error) {
+	//1.校验搜索词
+	q, err := validateSearchQuery(query)
+	if err != nil {
+		return pagination.Page[models.Post]{}, err
+	}
+	// 2. 调 repository，参数原样传
+	posts, total, err := s.posts.ListPublished(ctx, repository.PostListOptions{
+		Query:  q,
+		Limit:  params.Limit,
+		Offset: params.Offset,
+	})
+	if err != nil {
+		return pagination.Page[models.Post]{}, err
+	}
+	//装进page
+	return pagination.Page[models.Post]{
+		Items: posts,
+		Total: total,
+		Page:  params.Page,
+		Size:  params.Size,
+	}, nil
 }
 
 // ListMine 返回当前作者的未删除文章（含草稿）。
-func (s *PostService) ListMine(ctx context.Context, userID uint) ([]models.Post, error) {
-	// 列表不判断「没查到」：0 行是合法的空集合，repository 返回 [] + nil，
-	// 业务上对应 200 + []。只有数据库故障才走 err。
-	return s.posts.ListByAuthor(ctx, userID)
+func (s *PostService) ListMine(ctx context.Context, userID uint, params pagination.Params) (pagination.Page[models.Post], error) {
+	//拿到limit，offset的分页
+	posts, total, err := s.posts.ListByAuthor(ctx, userID, params.Limit, params.Offset)
+	if err != nil {
+		return pagination.Page[models.Post]{}, err
+	}
+	return pagination.Page[models.Post]{
+		Items: posts,
+		Total: total,
+		Page:  params.Page,
+		Size:  params.Size,
+	}, err
+}
+
+// Hot 返回浏览量最高的已发布文章（近似排名，view_count 每 5s 批量落库）。
+func (s *PostService) Hot(ctx context.Context, limit int) ([]models.Post, error) {
+	return s.posts.ListHot(ctx, limit)
 }
 
 // GetMine 作者查自己的文章；他人或已删一律 ErrPostNotFound。
@@ -94,25 +178,92 @@ func (s *PostService) GetMine(ctx context.Context, userID, postID uint) (*models
 
 // Get 公开查询单篇文章；文章不存在返回 ErrPostNotFound。
 func (s *PostService) Get(ctx context.Context, postID uint) (*models.Post, error) {
-	// 带作者一起查；记录不存在映射成业务错误，handler 转 404
-	post, err := s.posts.FindPublishedByID(ctx, postID)
-	if errors.Is(err, repository.ErrNotFound) {
+	// 布隆过滤器：false 一定不存在，缓存和数据库都不用碰。
+	if s.filter != nil && !s.filter.Test(postID) {
 		return nil, ErrPostNotFound
 	}
+
+	// ── 第一段：读缓存 ──
+	data, err := s.cache.Get(ctx, cache.PostDetailKey(postID))
+	if err == nil {
+		// key 存在
+		var snap postSnapshot
+		if json.Unmarshal(data, &snap) == nil {
+			// JSON 解析成功
+			vc, err := s.posts.FindPublishedViewCount(ctx, postID)
+			if err == nil {
+				// 文章还在
+				post := snap.toPost()
+				post.ViewCount = vc
+				// 直接返回
+				return s.applyViewCount(ctx, post), nil
+			}
+		}
+		// 解析失败 / 文章已删：落到下面查库
+	} else if !errors.Is(err, cache.ErrMiss) {
+		s.warnCache(ctx, "get", postID, err) // Redis 报错才记日志
+	}
+
+	// ── 第二段之前：负缓存 ──
+	// 10 秒内刚确认过这个 id 不存在，直接 404，不穿到数据库。
+	_, missErr := s.cache.Get(ctx, cache.PostMissKey(postID))
+	// ① 负缓存命中
+	if missErr == nil {
+		// 命中：10 秒内刚确认过"没有"，直接 404
+		return nil, ErrPostNotFound
+	}
+	if !errors.Is(missErr, cache.ErrMiss) {
+		// Redis 报错：记 warn，继续查库
+		s.warnCache(ctx, "get", postID, missErr)
+	}
+
+	// ── 第二段：查库（同 ID 并发合并为一次）──
+	// 同一个 postID 的并发请求只有一个进闭包查库，其余等待共享结果。
+	result, err, _ := s.sf.Do(cache.PostDetailKey(postID), func() (any, error) {
+		// 带作者一起查；记录不存在映射成业务错误，handler 转 404
+		post, err := s.posts.FindPublishedByID(ctx, postID)
+		if errors.Is(err, repository.ErrNotFound) {
+			// 写负缓存挡住后续请求；写失败不影响本次响应
+			if err := s.cache.Set(ctx, cache.PostMissKey(postID), []byte{1}, missTTL); err != nil {
+				s.warnCache(ctx, "set", postID, err)
+			}
+			return nil, ErrPostNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		// ── 第三段：回填缓存，失败不影响响应 ──
+		if data, err := json.Marshal(newPostSnapshot(post)); err == nil {
+			if err := s.cache.Set(ctx, cache.PostDetailKey(postID), data, s.detailTTL()); err != nil {
+				s.warnCache(ctx, "set", postID, err)
+			}
+		}
+		return post, nil
+	})
 	if err != nil {
 		return nil, err
 	}
+
+	// 等待者共享同一个 *models.Post；applyViewCount 会改 ViewCount，
+	// 先拷贝再用，避免并发改同一个对象。
+	post := *(result.(*models.Post))
 	// 只有公开详情走到这里才会计数；GetMine 和列表都不经过这段。
-	// counter 是可选依赖：没接（nil）时跳过，接口照常返回。
-	if s.views != nil {
-		// 先给内存 +1（不碰数据库，所以详情接口不会被写库拖慢）。
-		s.views.Inc(postID)
-		// 响应值 = DB 值 + 还没落库的增量。
-		// 此时 Pending 已经包含刚 Inc 的 1，所以第一次访问看到的就是 1，
-		// 不会出现「先显示旧值、下次再跳」的回退。
-		post.ViewCount += s.views.Pending(postID)
+	return s.applyViewCount(ctx, &post), nil
+}
+
+// applyViewCount 给公开详情计数：先内存 +1，再把 DB 值与未落库增量相加。
+// counter 是可选依赖：没接（nil）时跳过，接口照常返回。
+func (s *PostService) applyViewCount(_ context.Context, post *models.Post) *models.Post {
+	if s.views == nil {
+		return post
 	}
-	return post, nil
+	// 先给内存 +1（不碰数据库，所以详情接口不会被写库拖慢）。
+	s.views.Inc(post.ID)
+	// 响应值 = DB 值 + 还没落库的增量。
+	// 此时 Pending 已经包含刚 Inc 的 1，所以第一次访问看到的就是 1，
+	// 不会出现「先显示旧值、下次再跳」的回退。
+	post.ViewCount += s.views.Pending(post.ID)
+	return post
 }
 
 // Update 局部更新文章；判断顺序固定为 400 → 404 → 403。
@@ -169,6 +320,8 @@ func (s *PostService) Update(ctx context.Context, userID, postID uint, title, co
 	if rows == 0 {
 		return nil, ErrPostNotFound
 	}
+	// 写成功才失效：下一次公开详情回库读到新内容。
+	s.invalidatePostCache(ctx, postID)
 	// 6. 重新查询，返回更新后的字段和作者信息
 	updated, err := s.posts.FindByID(ctx, postID)
 	if errors.Is(err, repository.ErrNotFound) {
@@ -203,6 +356,8 @@ func (s *PostService) Delete(ctx context.Context, userID, postID uint) error {
 	if rows == 0 {
 		return ErrPostNotFound
 	}
+	// 删除后公开详情不能再命中旧快照。
+	s.invalidatePostCache(ctx, postID)
 	return nil
 }
 
@@ -213,6 +368,9 @@ func (s *PostService) Publish(ctx context.Context, userID, postID uint) error {
 		return err
 	}
 	if post.Status == models.PostStatusPublished {
+		// 幂等返回前也清一次：可能残留草稿期的负缓存。
+		s.invalidatePostCache(ctx, postID)
+		s.addToFilter(postID)
 		return nil // 幂等
 	}
 	rows, err := s.posts.Publish(ctx, postID, userID)
@@ -221,6 +379,8 @@ func (s *PostService) Publish(ctx context.Context, userID, postID uint) error {
 	}
 	//发布成功,不往下走
 	if rows == 1 {
+		s.invalidatePostCache(ctx, postID)
+		s.addToFilter(postID)
 		return nil
 	}
 
@@ -231,6 +391,8 @@ func (s *PostService) Publish(ctx context.Context, userID, postID uint) error {
 		return err
 	}
 	if post.Status == models.PostStatusPublished {
+		s.invalidatePostCache(ctx, postID)
+		s.addToFilter(postID)
 		return nil
 	}
 	return ErrPostNotFound
@@ -272,6 +434,81 @@ func (s *PostService) checkAuthor(post *models.Post, userID uint) error {
 func (s *PostService) WithCounter(c *counter.Counter) *PostService {
 	s.views = c
 	return s
+}
+
+// WithCache 在启动装配阶段接入缓存；传 nil 时保留默认的 Noop。
+func (s *PostService) WithCache(c cache.Store) *PostService {
+	if c != nil {
+		s.cache = c
+	}
+	return s
+}
+
+// WithCacheTTL 设置详情缓存的基础 TTL；<=0 时保留默认 60s。
+// 实际写入还会加 0–15s 随机抖动，避免同一批 key 同时过期。
+// 与 WithCache 一样，必须在开始处理请求之前调用。
+func (s *PostService) WithCacheTTL(d time.Duration) *PostService {
+	if d > 0 {
+		s.cacheTTL = d
+	}
+	return s
+}
+
+// WithFilter 在启动装配阶段接入存在性过滤器；传 nil 时保持关闭。
+func (s *PostService) WithFilter(f PostFilter) *PostService {
+	if f != nil {
+		s.filter = f
+	}
+	return s
+}
+
+// addToFilter 把新发布的文章 ID 加入过滤器；未启用时直接跳过。
+func (s *PostService) addToFilter(id uint) {
+	if s.filter != nil {
+		s.filter.Add(id)
+	}
+}
+
+// invalidatePostCache 清掉文章详情快照和负缓存。
+// 写操作成功后才调用；删除失败只影响下一次读的实时性，
+// 不影响本次写结果，所以错误只记日志。
+func (s *PostService) invalidatePostCache(ctx context.Context, postID uint) {
+	if err := s.cache.Del(ctx, cache.PostDetailKey(postID)); err != nil {
+		s.warnCache(ctx, "del", postID, err)
+	}
+	if err := s.cache.Del(ctx, cache.PostMissKey(postID)); err != nil {
+		s.warnCache(ctx, "del", postID, err)
+	}
+}
+
+// WithLogger 接入启动时的 slog logger，用于记录缓存故障。
+// 不传时静默降级；日志只带操作名、文章 ID 和错误，不写缓存内容。
+func (s *PostService) WithLogger(l *slog.Logger) *PostService {
+	s.log = l
+	return s
+}
+
+// warnCache 记录一次缓存故障，30 秒内最多一条。
+// Redis 挂掉时每条请求都会失败，不限流会把日志刷满。
+func (s *PostService) warnCache(ctx context.Context, op string, postID uint, err error) {
+	// 优先用请求级 logger：AccessLog 已把 request_id 放进 context，
+	// 这样缓存告警能和同一次请求的访问日志、SQL 日志串起来。
+	log := s.log
+	if reqLog := logger.FromContextIfPresent(ctx); reqLog != nil {
+		log = reqLog
+	}
+	if log == nil {
+		return
+	}
+	now := time.Now().Unix()
+	last := s.lastCacheWarn.Load()
+	if now-last < 30 {
+		return
+	}
+	if !s.lastCacheWarn.CompareAndSwap(last, now) {
+		return
+	}
+	log.Warn("缓存操作失败，降级处理", "op", op, "post_id", postID, "err", err)
 }
 
 // FlushViews 把内存里攒的浏览量批量写进数据库。
@@ -321,4 +558,26 @@ func (s *PostService) FlushAllViews(ctx context.Context, limit int) (int, error)
 			return total, nil
 		}
 	}
+}
+
+func newPostSnapshot(p *models.Post) postSnapshot {
+	return postSnapshot{
+		ID: p.ID, Title: p.Title, Content: p.Content,
+		UserID: p.UserID, Username: p.User.Username, Status: p.Status,
+		CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
+	}
+}
+
+func (s postSnapshot) toPost() *models.Post {
+	return &models.Post{
+		ID: s.ID, Title: s.Title, Content: s.Content,
+		UserID: s.UserID,
+		User:   models.UserPublic{ID: s.UserID, Username: s.Username},
+		Status: s.Status, CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt,
+	}
+}
+
+// detailTTL 每次写入随机 base~base+15 秒，避免一批 key 同时过期。
+func (s *PostService) detailTTL() time.Duration {
+	return s.cacheTTL + time.Duration(rand.IntN(16))*time.Second
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -61,7 +62,26 @@ func request(t *testing.T, method, path, body, token string) (*http.Response, []
 
 // requestAt 用完整路径发请求，供 healthz 等根路径接口使用。
 // body 为空时不设 Content-Type；token 为空时不带 Authorization。
+//
+// 服务开启限流时，冒烟请求可能被 429 打断。这里按 Retry-After 等待后重发，
+// 最多 5 次；冒烟串行执行，重试不会放大并发。
 func requestAt(t *testing.T, method, urlPath, body, token string) (*http.Response, []byte) {
+	t.Helper()
+
+	const maxAttempts = 5
+	for attempt := 1; ; attempt++ {
+		resp, raw := requestOnce(t, method, urlPath, body, token)
+		if resp.StatusCode != http.StatusTooManyRequests || attempt == maxAttempts {
+			return resp, raw
+		}
+		wait := retryAfter(resp, time.Second)
+		t.Logf("%s %s 被限流（第 %d 次），%s 后重试", method, urlPath, attempt, wait)
+		time.Sleep(wait)
+	}
+}
+
+// requestOnce 发一次请求；调用方根据状态码决定是否重试。
+func requestOnce(t *testing.T, method, urlPath, body, token string) (*http.Response, []byte) {
 	t.Helper()
 
 	var reader io.Reader
@@ -94,6 +114,18 @@ func requestAt(t *testing.T, method, urlPath, body, token string) (*http.Respons
 		t.Fatalf("读取响应失败: %v", err)
 	}
 	return resp, raw
+}
+
+// retryAfter 读取 Retry-After 秒数；缺失或非法时用 fallback，最多等 5 秒。
+func retryAfter(resp *http.Response, fallback time.Duration) time.Duration {
+	secs, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+	if err != nil || secs < 1 {
+		return fallback
+	}
+	if secs > 5 {
+		secs = 5
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // decode 把响应体解析成 apiResponse，不是合法 JSON 直接失败。
@@ -338,24 +370,38 @@ func TestSmoke(t *testing.T) {
 		registerUser(t, usernameB, usernameB+"@example.com", st.password)
 		tokenB, _ := login(t, usernameB, st.password)
 
-		// fetchList 拉列表并按 id 建索引：公开列表和作者列表都返回数组。
+		// fetchList 拉列表并按 id 建索引。
+		// 公开列表已是分页信封 {items:[...]}；作者列表暂时还是裸数组，
+		// 这里两种形状都接受，3.12 之后无需再改。
 		fetchList := func(t *testing.T, path, token string) map[float64]map[string]any {
 			t.Helper()
 			resp, raw := request(t, http.MethodGet, path, "", token)
 			wantStatus(t, resp, raw, http.StatusOK)
 
-			var list struct {
-				Code int              `json:"code"`
-				Data []map[string]any `json:"data"`
+			var envelope struct {
+				Code int             `json:"code"`
+				Data json.RawMessage `json:"data"`
 			}
-			if err := json.Unmarshal(raw, &list); err != nil {
+			if err := json.Unmarshal(raw, &envelope); err != nil {
 				t.Fatalf("列表响应不是合法 JSON: %v，原始内容: %s", err, raw)
 			}
-			if list.Code != 0 {
-				t.Fatalf("列表业务码 = %d，期望 0: %s", list.Code, raw)
+			if envelope.Code != 0 {
+				t.Fatalf("列表业务码 = %d，期望 0: %s", envelope.Code, raw)
 			}
-			byID := make(map[float64]map[string]any, len(list.Data))
-			for _, p := range list.Data {
+
+			var items []map[string]any
+			if err := json.Unmarshal(envelope.Data, &items); err != nil {
+				var page struct {
+					Items []map[string]any `json:"items"`
+				}
+				if err := json.Unmarshal(envelope.Data, &page); err != nil {
+					t.Fatalf("列表 data 既不是数组也不是分页信封: %v，原始内容: %s", err, raw)
+				}
+				items = page.Items
+			}
+
+			byID := make(map[float64]map[string]any, len(items))
+			for _, p := range items {
 				if id, ok := p["id"].(float64); ok {
 					byID[id] = p
 				}
@@ -600,18 +646,20 @@ func TestSmoke(t *testing.T) {
 		wantStatus(t, resp, raw, http.StatusOK)
 
 		var list struct {
-			Code int              `json:"code"`
-			Data []map[string]any `json:"data"`
+			Code int `json:"code"`
+			Data struct {
+				Items []map[string]any `json:"items"`
+			} `json:"data"`
 		}
 		if err := json.Unmarshal(raw, &list); err != nil {
 			t.Fatalf("评论列表不是合法 JSON: %v，原始内容: %s", err, raw)
 		}
-		if len(list.Data) != 2 {
-			t.Fatalf("评论数 = %d, 期望 2: %s", len(list.Data), raw)
+		if len(list.Data.Items) != 2 {
+			t.Fatalf("评论数 = %d, 期望 2: %s", len(list.Data.Items), raw)
 		}
-		if list.Data[0]["content"] != "first comment" ||
-			list.Data[1]["content"] != "second comment" {
-			t.Fatalf("评论顺序错误: %v, %v", list.Data[0]["content"], list.Data[1]["content"])
+		if list.Data.Items[0]["content"] != "first comment" ||
+			list.Data.Items[1]["content"] != "second comment" {
+			t.Fatalf("评论顺序错误: %v, %v", list.Data.Items[0]["content"], list.Data.Items[1]["content"])
 		}
 
 		// 非作者删除 → 403；作者删除 → 200。
@@ -628,7 +676,7 @@ func TestSmoke(t *testing.T) {
 		if err := json.Unmarshal(raw, &list); err != nil {
 			t.Fatalf("评论列表不是合法 JSON: %v，原始内容: %s", err, raw)
 		}
-		if len(list.Data) != 1 || list.Data[0]["content"] != "second comment" {
+		if len(list.Data.Items) != 1 || list.Data.Items[0]["content"] != "second comment" {
 			t.Fatalf("软删除后列表不符: %s", raw)
 		}
 

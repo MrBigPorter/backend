@@ -13,6 +13,7 @@ import (
 	"blog/db"
 	"blog/migrations"
 	"blog/models"
+	"blog/pkg/pagination"
 	"blog/repository"
 
 	"gorm.io/gorm"
@@ -264,19 +265,22 @@ func TestListCommentsByPost(t *testing.T) {
 		t.Fatalf("软删除测试评论失败: %v", err)
 	}
 
-	comments, err := svc.ListByPost(context.Background(), post.ID)
+	page, err := svc.ListByPost(context.Background(), post.ID, pagination.Normalize(1, 10))
 	if err != nil {
 		t.Fatalf("查询评论失败: %v", err)
 	}
 
-	if len(comments) != 1 {
-		t.Fatalf("返回 %d 条评论, 期望 1 条（approved 且未删除）: %+v", len(comments), comments)
+	if len(page.Items) != 1 {
+		t.Fatalf("返回 %d 条评论, 期望 1 条（approved 且未删除）: %+v", len(page.Items), page.Items)
 	}
-	if comments[0].Content != "第一条" {
-		t.Fatalf("content = %q, 期望 第一条", comments[0].Content)
+	if page.Total != 1 {
+		t.Fatalf("total = %d, 期望 1（pending/rejected/软删/别的文章都不计）", page.Total)
 	}
-	if comments[0].User.Username != "alice" {
-		t.Fatalf("username = %q, 期望 alice（Preload 未生效）", comments[0].User.Username)
+	if page.Items[0].Content != "第一条" {
+		t.Fatalf("content = %q, 期望 第一条", page.Items[0].Content)
+	}
+	if page.Items[0].User.Username != "alice" {
+		t.Fatalf("username = %q, 期望 alice（Preload 未生效）", page.Items[0].User.Username)
 	}
 }
 
@@ -295,15 +299,15 @@ func TestListCommentsOrder(t *testing.T) {
 		}
 	}
 
-	comments, err := svc.ListByPost(context.Background(), post.ID)
+	page, err := svc.ListByPost(context.Background(), post.ID, pagination.Normalize(1, 10))
 	if err != nil {
 		t.Fatalf("查询评论失败: %v", err)
 	}
-	if len(comments) != 2 {
-		t.Fatalf("返回 %d 条, 期望 2 条", len(comments))
+	if len(page.Items) != 2 {
+		t.Fatalf("返回 %d 条, 期望 2 条", len(page.Items))
 	}
-	if comments[0].Content != "早" || comments[1].Content != "晚" {
-		t.Fatalf("排序错误: %q, %q（期望 早, 晚）", comments[0].Content, comments[1].Content)
+	if page.Items[0].Content != "早" || page.Items[1].Content != "晚" {
+		t.Fatalf("排序错误: %q, %q（期望 早, 晚）", page.Items[0].Content, page.Items[1].Content)
 	}
 }
 
@@ -329,16 +333,16 @@ func TestListCommentsSameCreatedAtOrder(t *testing.T) {
 		}
 	}
 
-	comments, err := svc.ListByPost(context.Background(), post.ID)
+	page, err := svc.ListByPost(context.Background(), post.ID, pagination.Normalize(1, 10))
 	if err != nil {
 		t.Fatalf("查询评论失败: %v", err)
 	}
-	if len(comments) != 3 {
-		t.Fatalf("返回 %d 条, 期望 3 条", len(comments))
+	if len(page.Items) != 3 {
+		t.Fatalf("返回 %d 条, 期望 3 条", len(page.Items))
 	}
 
-	got := make([]uint, 0, len(comments))
-	for _, c := range comments {
+	got := make([]uint, 0, len(page.Items))
+	for _, c := range page.Items {
 		got = append(got, c.ID)
 	}
 	want := []uint{1, 2, 3}
@@ -354,15 +358,63 @@ func TestListCommentsEmpty(t *testing.T) {
 	alice := mustCreateCommentUser(t, svc.db, "alice")
 	post := mustCreateCommentPost(t, svc.db, alice.ID, "没有评论")
 
-	comments, err := svc.ListByPost(context.Background(), post.ID)
+	page, err := svc.ListByPost(context.Background(), post.ID, pagination.Normalize(1, 10))
 	if err != nil {
 		t.Fatalf("查询评论失败: %v", err)
 	}
-	if comments == nil {
+	if page.Items == nil {
 		t.Fatal("空结果应为非 nil 切片，否则 JSON 会输出 null")
 	}
-	if len(comments) != 0 {
-		t.Fatalf("返回 %d 条, 期望 0 条", len(comments))
+	if len(page.Items) != 0 || page.Total != 0 {
+		t.Fatalf("返回 %d 条 total=%d, 期望 0 条", len(page.Items), page.Total)
+	}
+}
+
+// TestListCommentsPaged 验证分页窗口：第一页、最后一页、越界页都带真实 total。
+func TestListCommentsPaged(t *testing.T) {
+	svc := newTestCommentService(t)
+	alice := mustCreateCommentUser(t, svc.db, "alice")
+	post := mustCreateCommentPost(t, svc.db, alice.ID, "分页文章")
+
+	base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	for i := 0; i < 5; i++ {
+		comment := models.Comment{
+			PostID:    post.ID,
+			UserID:    alice.ID,
+			Content:   fmt.Sprintf("评论%d", i+1),
+			Status:    models.CommentStatusApproved,
+			CreatedAt: base.Add(time.Duration(i) * time.Minute),
+		}
+		if err := svc.db.Create(&comment).Error; err != nil {
+			t.Fatalf("写入测试评论失败: %v", err)
+		}
+	}
+
+	first, err := svc.ListByPost(context.Background(), post.ID, pagination.Normalize(1, 2))
+	if err != nil {
+		t.Fatalf("第一页查询失败: %v", err)
+	}
+	if first.Total != 5 || first.Page != 1 || first.Size != 2 {
+		t.Fatalf("第一页元数据不对: total=%d page=%d size=%d", first.Total, first.Page, first.Size)
+	}
+	if len(first.Items) != 2 || first.Items[0].Content != "评论1" || first.Items[1].Content != "评论2" {
+		t.Fatalf("第一页内容不对: %+v", first.Items)
+	}
+
+	last, err := svc.ListByPost(context.Background(), post.ID, pagination.Normalize(3, 2))
+	if err != nil {
+		t.Fatalf("最后一页查询失败: %v", err)
+	}
+	if last.Total != 5 || len(last.Items) != 1 || last.Items[0].Content != "评论5" {
+		t.Fatalf("最后一页不对: total=%d %+v", last.Total, last.Items)
+	}
+
+	empty, err := svc.ListByPost(context.Background(), post.ID, pagination.Normalize(99, 10))
+	if err != nil {
+		t.Fatalf("越界页查询失败: %v", err)
+	}
+	if empty.Total != 5 || empty.Items == nil || len(empty.Items) != 0 {
+		t.Fatalf("越界页应为 [] 且 total=5，得到 %#v total=%d", empty.Items, empty.Total)
 	}
 }
 
@@ -408,12 +460,12 @@ func TestListCommentsPostNotFound(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			comments, err := svc.ListByPost(context.Background(), tc.postID)
+			page, err := svc.ListByPost(context.Background(), tc.postID, pagination.Normalize(1, 10))
 			if !errors.Is(err, ErrPostNotFound) {
 				t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
 			}
-			if comments != nil {
-				t.Fatalf("文章不可见时不应返回评论: %+v", comments)
+			if page.Items != nil {
+				t.Fatalf("文章不可见时不应返回评论: %+v", page.Items)
 			}
 		})
 	}
@@ -436,7 +488,7 @@ func TestCommentPostQueryDatabaseError(t *testing.T) {
 	if _, err := svc.Create(context.Background(), author.ID, post.ID, "hello"); err == nil || errors.Is(err, ErrPostNotFound) {
 		t.Fatalf("Create err = %v，数据库故障不应返回 nil 或 ErrPostNotFound", err)
 	}
-	if _, err := svc.ListByPost(context.Background(), post.ID); err == nil || errors.Is(err, ErrPostNotFound) {
+	if _, err := svc.ListByPost(context.Background(), post.ID, pagination.Normalize(1, 10)); err == nil || errors.Is(err, ErrPostNotFound) {
 		t.Fatalf("ListByPost err = %v，数据库故障不应返回 nil 或 ErrPostNotFound", err)
 	}
 }
@@ -459,12 +511,12 @@ func TestDeleteComment(t *testing.T) {
 	}
 
 	// API 不可见，但原始行仍在且 deleted_at 有值。
-	comments, err := svc.ListByPost(context.Background(), post.ID)
+	page, err := svc.ListByPost(context.Background(), post.ID, pagination.Normalize(1, 10))
 	if err != nil {
 		t.Fatalf("查询评论失败: %v", err)
 	}
-	if len(comments) != 0 {
-		t.Fatalf("软删除后列表仍有 %d 条", len(comments))
+	if len(page.Items) != 0 || page.Total != 0 {
+		t.Fatalf("软删除后列表仍有 %d 条 total=%d", len(page.Items), page.Total)
 	}
 
 	var raw models.Comment
@@ -550,7 +602,7 @@ func TestDeletePostCascadesComments(t *testing.T) {
 	if _, err := postSvc.Get(context.Background(), post.ID); !errors.Is(err, ErrPostNotFound) {
 		t.Fatalf("软删后 Get 应返回 ErrPostNotFound，实际 %v", err)
 	}
-	if _, err := svc.ListByPost(context.Background(), post.ID); !errors.Is(err, ErrPostNotFound) {
+	if _, err := svc.ListByPost(context.Background(), post.ID, pagination.Normalize(1, 10)); !errors.Is(err, ErrPostNotFound) {
 		t.Fatalf("软删后 ListByPost 应返回 ErrPostNotFound，实际 %v", err)
 	}
 }
@@ -601,7 +653,7 @@ func TestCreateCommentPostSoftDeletedAfterCheck(t *testing.T) {
 	}
 
 	// 返回成功的评论，不能通过已删文章的接口访问。
-	if _, err := svc.ListByPost(context.Background(), post.ID); !errors.Is(err, ErrPostNotFound) {
+	if _, err := svc.ListByPost(context.Background(), post.ID, pagination.Normalize(1, 10)); !errors.Is(err, ErrPostNotFound) {
 		t.Fatalf("已删文章下评论应不可访问，实际 %v", err)
 	}
 	// 后续创建在存在性检查阶段就 404。

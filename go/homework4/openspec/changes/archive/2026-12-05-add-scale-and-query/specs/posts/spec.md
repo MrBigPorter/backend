@@ -184,6 +184,11 @@
 - **WHEN** 请求 `GET /api/v1/posts` 时带上无效或已失效的 `Authorization` 头
 - **THEN** 仍按公开接口返回 200，不因 token 无效而返回 401
 
+#### Scenario: 公开详情忽略无效或过期 token
+
+- **WHEN** 请求 `GET /api/v1/posts/:id` 时携带无效或已过期的 `Authorization` 头
+- **THEN** 已发布文章仍返回 200；草稿或已删除文章仍返回 404；不得返回 401，公开语义不因 token 改变
+
 #### Scenario: 查看详情
 
 - **WHEN** 未登录用户请求存在的已发布文章 `GET /api/v1/posts/1`

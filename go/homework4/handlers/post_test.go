@@ -343,11 +343,13 @@ func TestCreatePostHandlerOldToken(t *testing.T) {
 func TestListPostHandler(t *testing.T) {
 	engine, _ := newTestEngine(t)
 
-	// 空库：data 必须是 []，不能是 null。
-	rec := sendJSON(t, engine, http.MethodGet, "/api/v1/posts", "", "")
-	resp := assertStatus(t, rec, http.StatusOK, 0)
-	if string(resp.Data) != "[]" {
-		t.Fatalf("空列表 data = %s, 期望 []", resp.Data)
+	// 空库：items 必须是 []，不能是 null。
+	empty := getList(t, engine, "/api/v1/posts")
+	if empty.Items == nil || len(empty.Items) != 0 {
+		t.Fatalf("空列表 items = %#v, 期望 []", empty.Items)
+	}
+	if empty.Total != 0 {
+		t.Fatalf("空列表 total = %d, 期望 0", empty.Total)
 	}
 
 	token, _ := registerAndLogin(t, engine, "alice")
@@ -355,19 +357,21 @@ func TestListPostHandler(t *testing.T) {
 	p2 := createPostByToken(t, engine, token, "second", "content 2")
 	p3 := createPostByToken(t, engine, token, "third", "content 3")
 
-	rec = sendJSON(t, engine, http.MethodGet, "/api/v1/posts", "", "")
+	rec := sendJSON(t, engine, http.MethodGet, "/api/v1/posts", "", "")
 	assertStatus(t, rec, http.StatusOK, 0)
 
-	var posts []postBody
-	decodeData(t, rec, &posts)
-	if len(posts) != 3 {
-		t.Fatalf("列表长度 = %d, 期望 3", len(posts))
+	var env listEnvelope
+	decodeData(t, rec, &env)
+	if env.Total != 3 || len(env.Items) != 3 {
+		t.Fatalf("total = %d, len = %d, 期望 3/3", env.Total, len(env.Items))
 	}
 
 	// 列表是摘要：不能带 content，但要有 status/view_count。
-	var rawList []map[string]any
-	decodeData(t, rec, &rawList)
-	for i, item := range rawList {
+	var raw struct {
+		Items []map[string]any `json:"items"`
+	}
+	decodeData(t, rec, &raw)
+	for i, item := range raw.Items {
 		if _, ok := item["content"]; ok {
 			t.Fatalf("第 %d 条列表项不应包含 content: %+v", i, item)
 		}
@@ -381,11 +385,11 @@ func TestListPostHandler(t *testing.T) {
 	// created_at DESC, id DESC：同一秒创建时靠 id 倒序兜底。
 	wantOrder := []uint{p3.ID, p2.ID, p1.ID}
 	for i, want := range wantOrder {
-		if posts[i].ID != want {
-			t.Fatalf("第 %d 条 id = %d, 期望 %d（倒序）", i, posts[i].ID, want)
+		if env.Items[i].ID != want {
+			t.Fatalf("第 %d 条 id = %d, 期望 %d（倒序）", i, env.Items[i].ID, want)
 		}
-		if posts[i].Username != "alice" {
-			t.Fatalf("第 %d 条 username = %q, 期望 alice", i, posts[i].Username)
+		if env.Items[i].Username != "alice" {
+			t.Fatalf("第 %d 条 username = %q, 期望 alice", i, env.Items[i].Username)
 		}
 	}
 

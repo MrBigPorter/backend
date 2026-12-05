@@ -72,6 +72,10 @@ func Run(ctx context.Context) error {
 		}
 	}()
 
+	// LIFO：它比 FlushAll 的 defer 晚注册，所以先执行——
+	// HTTP Shutdown 后先排空访问日志，再落浏览量，最后 d.close 关 limiter/cache/db。
+	defer d.drainLogs(appLog)
+
 	srv := newServer(fmt.Sprintf(":%d", cfg.Port), d.handler)
 
 	// 先打日志再监听：端口被占用时也能看到这条。
@@ -85,9 +89,8 @@ func Run(ctx context.Context) error {
 		return err
 	}
 
-	// 未来的收尾区：迭代 2 的日志 drain、浏览量 FlushAll，
-	// 迭代 3 的 cache/limiter 关闭，都插在这里、d.close 之前。
-
+	// 收尾由 defer 完成，实际顺序：日志 drain → 浏览量 FlushAll →
+	// 停丢弃数上报 → limiter Close → cache Close → sqlDB.Close。
 	appLog.Info("server 已退出")
 	return nil
 }

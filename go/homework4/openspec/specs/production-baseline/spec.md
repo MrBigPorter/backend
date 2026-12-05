@@ -8,7 +8,7 @@
 
 ### Requirement: 版本化数据库迁移
 
-数据库结构 MUST 由 `migrations/` 下的版本化 SQL 管理，通过 `schema_migrations` 记录当前版本；应用启动 MUST NOT 执行 `AutoMigrate`。空库执行 `up` MUST 建立与现有环境一致的 `users`、`posts`、`comments` 表及索引/外键；`down` MUST 能按版本回退。
+数据库结构 MUST 由 `migrations/` 下的版本化 SQL 管理，通过 `schema_migrations` 记录当前版本；应用启动 MUST NOT 执行 `AutoMigrate`。空库执行 `up` MUST 建立与现有环境一致的 `users`、`posts`、`comments` 表及索引/外键；`down` MUST 能按版本回退。000004 MUST 按「加可空无默认列 → 回填 `status='published'` → 设置默认 `draft` 与 NOT NULL → 建 CHECK/索引」的顺序执行，down 1 属有损回退。
 
 #### Scenario: 空库执行迁移
 
@@ -23,12 +23,22 @@
 #### Scenario: 回退与再升级
 
 - **WHEN** 在测试库执行 `down 1` 后再执行 `up`
-- **THEN** `comments` 表先被删除、再被重建，结构与第一次 `up` 一致
+- **THEN** 最近一次迁移的结构变更被回退，再 `up` 后结构与第一次 `up` 一致；`schema_migrations` 版本号同步变化
 
 #### Scenario: 启动时库结构缺失
 
 - **WHEN** 应用启动而数据库尚未迁移
 - **THEN** 启动快速失败并给出明确提示，不进入正常服务状态，也不在启动过程中自动建表
+
+#### Scenario: 000004 回填存量文章
+
+- **WHEN** 版本 3 的数据库中已有一篇旧文章，执行 `up` 到 000004
+- **THEN** 旧文章 `status='published'`、`view_count=0`、`deleted_at` 为空；新插入且不指定 `status` 的行 `status='draft'`
+
+#### Scenario: 000004 down 有损并删除关联评论
+
+- **WHEN** 存在软删除文章及其评论，执行 `down 1`（从版本 4 回到版本 3）
+- **THEN** 软删除文章被物理删除，其评论因 `comments.post_id` 外键的 `ON DELETE CASCADE` 一并删除；未删除文章与评论保留
 
 ### Requirement: 健康检查
 
@@ -75,7 +85,7 @@
 
 ### Requirement: 结构化日志
 
-运行日志 MUST 使用 `log/slog` 输出到 stdout，包含级别、时间、消息与结构化字段；开发环境 MUST 使用文本格式与 info 级别，生产环境 MUST 使用 JSON 格式与 warn 级别，且 MUST 可通过 `LOG_LEVEL`、`LOG_FORMAT` 覆盖。每个请求 MUST 产生一条访问日志，包含 `request_id`、method、path、status、latency；2xx/3xx 记为 info，4xx 记为 warn，5xx 记为 error。日志 MUST NOT 包含密码、token、Authorization 头或请求体。GORM SQL 日志 MUST 使用同一 logger，保留参数化占位符与 200ms 慢查询阈值。
+运行日志 MUST 使用 `log/slog` 输出到 stdout，包含级别、时间、消息与结构化字段；开发环境 MUST 使用文本格式与 info 级别，生产环境 MUST 使用 JSON 格式与 warn 级别，且 MUST 可通过 `LOG_LEVEL`、`LOG_FORMAT` 覆盖。每个请求 MUST 产生一条访问日志，包含 `request_id`、method、path、status、latency；2xx/3xx 记为 info，4xx 记为 warn，5xx 记为 error。访问日志 SHALL 通过有界队列异步写入，队列满时 MAY 丢弃并 MUST 累计丢弃计数，且 MUST 按固定周期输出累计值（如 `access_log_dropped_total`）；错误日志、panic 日志与启动/关闭日志 MUST 同步写入。日志 MUST NOT 包含密码、token、Authorization 头或请求体。GORM SQL 日志 MUST 使用同一 logger，保留参数化占位符与 200ms 慢查询阈值，并 MUST 在请求上下文中携带同一 `request_id`。
 
 #### Scenario: 访问日志字段与级别
 
@@ -94,17 +104,245 @@
 
 #### Scenario: GORM 日志
 
-- **WHEN** 执行一条 SQL
-- **THEN** 日志使用参数占位符，不出现参数值；超过 200ms 的查询记为 warn；执行失败记为 error
+- **WHEN** 在某个请求上下文中执行一条 SQL
+- **THEN** 日志使用参数占位符，不出现参数值；超过 200ms 的查询记为 warn；执行失败记为 error；日志携带该请求的 `request_id`
 
 #### Scenario: 不记录敏感信息
 
 - **WHEN** 请求携带密码、token 或 Authorization 头
 - **THEN** 访问日志与错误日志均不包含这些值，也不包含请求体
 
+#### Scenario: 异步队列满时丢弃
+
+- **WHEN** 访问日志队列达到容量上限
+- **THEN** 新日志被丢弃，丢弃计数增加，请求仍正常完成，不阻塞、不返回 500
+
+#### Scenario: 周期性输出丢弃计数
+
+- **WHEN** 队列满导致丢弃，并到达指标输出周期
+- **THEN** 日志包含累计 `access_log_dropped_total`，数值单调递增，不因每次丢弃逐条刷屏
+
+#### Scenario: 关闭时排空队列
+
+- **WHEN** 服务优雅关闭
+- **THEN** 已入队的访问日志在超时范围内被写完，worker 正常退出
+
+#### Scenario: 错误日志不丢弃
+
+- **WHEN** 队列已满且同时发生 5xx 错误或 panic
+- **THEN** 错误日志仍被同步写出，不依赖异步队列
+
+### Requirement: 请求超时
+
+HTTP 请求 MUST 在 3 秒内完成，超时 MUST 返回 504 与 `code=50400`。超时 MUST 取消请求 context，使数据库查询等下游操作随即停止。响应 MUST 只写一次；访问日志 MUST 记录 `status=504`。超时阈值 MUST 可配置，且 MUST 小于 HTTP 写超时与优雅关闭等待时间。
+
+#### Scenario: 慢请求超时
+
+- **WHEN** 一个 handler 执行超过 3 秒仍未写出响应
+- **THEN** 返回 504、`code=50400`、message「请求超时」，进程继续运行
+
+#### Scenario: 超时只写一次响应
+
+- **WHEN** 超时发生后被取消的 handler 继续尝试写响应
+- **THEN** 响应体只包含一次 504 的统一 JSON，不出现重复或拼接内容
+
+#### Scenario: 超时取消下游查询
+
+- **WHEN** 数据库查询因超时被取消
+- **THEN** 查询尽快返回，不继续占用连接，错误不泄露 SQL 细节
+
+#### Scenario: 客户端断开取消下游查询
+
+- **WHEN** 客户端在请求完成前断开连接
+- **THEN** 请求 context 被取消，数据库查询尽快返回；不重复写响应、不泄漏 goroutine、不记为 500
+
+#### Scenario: 超时记录访问日志
+
+- **WHEN** 请求以 504 结束
+- **THEN** 访问日志包含 `request_id`、method、path、`status=504` 与 latency
+
+#### Scenario: 超时阈值与写超时或关闭等待冲突时启动失败
+
+- **WHEN** `REQUEST_TIMEOUT` 小于等于 0，或不小于 `WriteTimeout`（15s）与优雅关闭等待时间（10s）
+- **THEN** 启动失败并给出明确配置错误，不进入服务状态
+
+#### Scenario: 正常请求不受影响
+
+- **WHEN** 请求在 3 秒内完成
+- **THEN** 返回原有业务状态码，不出现 504
+
+### Requirement: 依赖故障与错误映射
+
+数据库连接池关闭、连接耗尽或查询失败时，业务接口 MUST 返回既有统一错误 500 与 `code=50000`；鉴权查询失败 MUST 返回 503 与 `code=50301`。系统 MUST NOT 把数据库故障误判为 400/403/404，也 MUST NOT 把鉴权故障当作未登录返回 401。响应 MUST NOT 包含 SQL、连接串或堆栈。浏览量批量落库失败时 MUST 整批回加计数并在下一周期重试，不得丢失或重复。
+
+#### Scenario: 业务查询时数据库不可用
+
+- **WHEN** 发布、更新、公开读取、作者读取或评论查询时连接池已关闭
+- **THEN** 返回 500、`code=50000`，不返回 404 或 401，响应不含 SQL 细节
+
+#### Scenario: 鉴权查询时数据库不可用
+
+- **WHEN** 鉴权中间件查询 `token_version` 时数据库故障
+- **THEN** 返回 503、`code=50301`，不得当作未登录返回 401
+
+#### Scenario: 浏览量 flush 失败回加并重试
+
+- **WHEN** 浏览量批量落库失败
+- **THEN** 整批计数回加，下一周期重试成功，最终值等于请求增量，不丢失不重复
+
+### Requirement: 数据库连接池有界
+
+应用 MUST 为底层 `database/sql` 连接池设置上限，MUST NOT 依赖 `MaxOpenConns=0`（无上限）的默认行为。默认值 MUST 为最大打开连接 25、最大空闲连接 10、连接寿命 30 分钟、连接空闲超时 10 分钟，并 MUST 可通过 `DB_MAX_OPEN_CONNS`、`DB_MAX_IDLE_CONNS`、`DB_CONN_MAX_LIFETIME`、`DB_CONN_MAX_IDLE_TIME` 覆盖。启动 MUST 校验 `max_open >= 1`、`0 <= max_idle <= max_open`、`lifetime > 0`、`idle_time > 0`，非法值 MUST 启动失败。并发超过上限时请求 MUST 排队等待而不是无限新建连接；排队超过请求超时 MUST 返回 504/50400，而不是 `connection refused` 或 500。
+
+#### Scenario: 默认值生效
+
+- **WHEN** 配置文件未写连接池参数
+- **THEN** `MaxOpenConns=25`、`MaxIdleConns=10`、`ConnMaxLifetime=30m`、`ConnMaxIdleTime=10m`，底层 `sql.DB.Stats().MaxOpenConnections` 为 25
+
+#### Scenario: 环境变量覆盖
+
+- **WHEN** 设置 `DB_MAX_OPEN_CONNS=7`、`DB_MAX_IDLE_CONNS=3`、`DB_CONN_MAX_LIFETIME=45s`、`DB_CONN_MAX_IDLE_TIME=90s`
+- **THEN** 配置加载为 7 / 3 / 45s / 90s
+
+#### Scenario: 非法连接池配置启动失败
+
+- **WHEN** `db_max_open_conns=0`、`db_max_idle_conns > db_max_open_conns`、`db_conn_max_lifetime <= 0` 或 `db_conn_max_idle_time <= 0`
+- **THEN** 启动失败并指出具体字段，不连库、不监听端口
+
+#### Scenario: 并发超过上限时排队
+
+- **WHEN** 连接池上限为 1，10 个 goroutine 同时执行查询
+- **THEN** 10 个请求全部成功，`sql.DB.Stats().WaitCount > 0`，`MaxOpenConnections` 仍为 1，不出现连接拒绝
+
+### Requirement: 查询索引与并发迁移
+
+数据库 MUST 通过新的版本化迁移建立标题搜索、热门排序与评论分页所需索引，且在已有数据的库上建索引 MUST NOT 长时间阻塞写入。迁移 MUST 启用 `pg_trgm` 扩展，并创建三个部分索引：标题 trigram GIN 索引、`(view_count DESC, id DESC)` 热门索引、`(post_id, status, created_at, id)` 评论索引；后两者只覆盖未删除行，标题索引只覆盖已发布且未删除行。迁移完成后所有索引 MUST 处于有效状态；`down` MUST 删除这些索引但保留扩展。
+
+#### Scenario: 从版本 4 升级
+
+- **WHEN** 数据库处于版本 4 且已有文章与评论，执行 `up`
+- **THEN** 版本变为 5，`pg_trgm` 扩展存在，三个索引存在且均有效，迁移期间不阻塞并发写入
+
+#### Scenario: 空库全量迁移
+
+- **WHEN** 对空库依次执行全部 `up`
+- **THEN** 所有表、约束与索引建立成功，版本为 5
+
+#### Scenario: 回退
+
+- **WHEN** 在版本 5 执行 `down 1`
+- **THEN** 三个索引被删除，`pg_trgm` 扩展保留，版本回到 4，已有数据不丢失
+
+### Requirement: 文章详情缓存
+
+公开文章详情 MAY 使用进程外缓存；缓存 MUST NOT 改变可见性、响应字段或错误码。成功的更新、发布与删除 MUST 使该文章的公开详情缓存失效，随后请求 MUST 读到新状态；新建文章 MUST NOT 返回旧缓存。缓存不可用或超时 MUST 降级为直接查询数据库并仍返回 200 或 404，MUST NOT 因缓存故障返回 5xx。缓存命中时浏览量 MUST 仍按公开详情规则计数，响应中的 `view_count` MUST 反映当前已知值。作者入口 MUST NOT 读写公开详情缓存。
+
+#### Scenario: 缓存命中不改变响应
+
+- **WHEN** 同一篇已发布文章详情被连续请求两次
+- **THEN** 两次均返回 200 且九字段内容一致，第二次请求的 `view_count` 不少于第一次
+
+#### Scenario: 写后失效
+
+- **WHEN** 作者更新标题、发布草稿或删除文章后，再请求公开详情
+- **THEN** 分别读到新标题、发布后的文章或 404，不出现旧缓存内容
+
+#### Scenario: 缓存故障降级
+
+- **WHEN** 缓存服务不可用或响应超时
+- **THEN** 公开详情仍从数据库返回正确结果，不返回 5xx，恢复后缓存重新可用
+
+#### Scenario: 负缓存不掩盖发布
+
+- **WHEN** 某 id 的公开详情曾返回 404，随后该文章被创建或发布
+- **THEN** 后续公开详情按最新状态返回，不因负缓存继续 404
+
+#### Scenario: 作者入口不受缓存影响
+
+- **WHEN** 作者请求 `/users/me/posts/:id` 查看自己的草稿
+- **THEN** 读取数据库实时数据，不返回公开详情缓存内容
+
+### Requirement: 公开详情存在性过滤
+
+公开详情 MAY 在访问缓存或数据库之前使用进程内布隆过滤器判断 ID 是否可能属于已发布文章集合；该过滤器仅在单实例部署下启用。启用时，过滤器判定「一定不存在」MUST 直接返回 404，且 MUST NOT 读取缓存或查询数据库；判定「可能存在」MUST 继续原有的缓存 → 负缓存 → 数据库流程，最终结果 MUST NOT 因误判而改变。已发布文章 ID MUST 在启动时全量载入，并在以 `published` 创建或发布成功后加入；草稿 MUST NOT 加入。过滤器未配置或加载失败 MUST 降级为不过滤。删除文章无需清除过滤器中的位，残留 MUST NOT 导致已删除文章返回 200。多实例部署若无法跨实例同步发布事件，MUST 关闭该过滤器。
+
+#### Scenario: 过滤器判定不存在
+
+- **WHEN** 请求一个从未属于已发布集合的 ID
+- **THEN** 返回 404 与 `code=40400`，且不读取缓存、不查询数据库
+
+#### Scenario: 误判放行
+
+- **WHEN** 过滤器判定 ID 可能存在，但文章实际不存在
+- **THEN** 继续走缓存与数据库流程，最终返回 404，不返回 5xx
+
+#### Scenario: 发布后立即可读
+
+- **WHEN** 草稿发布成功，随后在同一实例请求该文章详情
+- **THEN** 返回 200，不因过滤器漏加而 404
+
+#### Scenario: published 创建即加入
+
+- **WHEN** 以 `status=published` 创建文章成功
+- **THEN** 随后请求该文章详情返回 200
+
+#### Scenario: 草稿不加入
+
+- **WHEN** 创建草稿后请求其公开详情
+- **THEN** 返回 404；发布后才返回 200
+
+#### Scenario: 加载失败降级
+
+- **WHEN** 启动时已发布 ID 加载失败
+- **THEN** 服务仍启动，公开详情按无过滤器行为返回正确结果
+
+#### Scenario: 删除残留安全
+
+- **WHEN** 已删除文章在过滤器中仍被判为可能存在
+- **THEN** 回退查询数据库后返回 404，不返回 200
+
+### Requirement: 公开接口限流
+
+公开读接口与 `POST /api/v1/login`、`POST /api/v1/register` MUST 按客户端 IP 限流，默认每个 IP 每秒 10 个请求、突发 20，MUST 可配置。超过配额 MUST 返回 429、`code=42900`、message「请求过于频繁」，并 MUST 返回 `Retry-After` 头，值为不小于 1 的整数秒。`GET /healthz`、`OPTIONS` 请求与受鉴权保护的写接口 MUST NOT 消耗公开配额。限流 MUST 按 IP 相互独立；功能关闭时 MUST NOT 返回 429。
+
+#### Scenario: 超过突发配额
+
+- **WHEN** 同一 IP 在短时间内连续发起超过 burst 的公开请求
+- **THEN** 超出部分返回 429、`code=42900`，带 `Retry-After`，响应仍为统一 JSON 且含 `request_id`
+
+#### Scenario: 等待后恢复
+
+- **WHEN** 被限流的 IP 等待 `Retry-After` 秒后再次请求
+- **THEN** 请求恢复正常处理，返回 200
+
+#### Scenario: IP 之间互不影响
+
+- **WHEN** IP A 已耗尽配额，IP B 发起公开请求
+- **THEN** IP B 仍返回 200，不返回 429
+
+#### Scenario: 登录与注册受限
+
+- **WHEN** 同一 IP 高频调用登录或注册接口
+- **THEN** 超出配额后返回 429、`code=42900`，不继续校验凭据
+
+#### Scenario: 健康检查与预检不限流
+
+- **WHEN** 高频请求 `GET /healthz` 或发送 `OPTIONS` 预检
+- **THEN** 不消耗配额，不返回 429
+
+#### Scenario: 受保护写接口不限流
+
+- **WHEN** 同一 IP 高频调用需要登录的创建、更新或删除接口
+- **THEN** 不因公开限流返回 429
+
+#### Scenario: 关闭限流
+
+- **WHEN** 配置关闭限流后高频请求公开接口
+- **THEN** 不返回 429
+
 ### Requirement: 统一错误出口
 
-未知路由 MUST 返回 404 与 `code=40400`；已知路径使用不支持的方法 MUST 返回 405 与 `code=40500`；panic MUST 被恢复为 500 与 `code=50000`，进程不退出。上述响应 MUST 使用统一 JSON 结构，并在请求经过追踪中间件时包含 `request_id`。若 panic 发生时响应已写出，服务 MUST NOT 再次写响应体，但仍 MUST 记录 error 日志，且 MUST 中止后续 handler 执行。
+未知路由 MUST 返回 404 与 `code=40400`；已知路径使用不支持的方法 MUST 返回 405 与 `code=40500`；panic MUST 被恢复为 500 与 `code=50000`，进程不退出；超出限流配额 MUST 返回 429 与 `code=42900` 并带 `Retry-After`。上述响应 MUST 使用统一 JSON 结构，并在请求经过追踪中间件时包含 `request_id`。若 panic 发生时响应已写出，服务 MUST NOT 再次写响应体，但仍 MUST 记录 error 日志，且 MUST 中止后续 handler 执行。
 
 #### Scenario: 未知路由与错误方法
 
@@ -120,6 +358,11 @@
 
 - **WHEN** handler 写出部分响应后 panic
 - **THEN** 不重复写响应体，仍记录 error 日志，访问日志记录 500
+
+#### Scenario: 限流响应格式统一
+
+- **WHEN** 请求因限流被拒绝
+- **THEN** 返回 429/`42900` 的统一 JSON，含 `request_id` 与 `Retry-After` 头，日志级别为 warn
 
 ### Requirement: HTTP 服务超时与优雅关闭
 

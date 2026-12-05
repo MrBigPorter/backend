@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"blog/models"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // commentBody 对应公开响应契约的 6 个字段；不含 status / deleted_at。
@@ -21,6 +23,16 @@ type commentBody struct {
 	Username  string    `json:"username"`
 	Content   string    `json:"content"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// commentListEnvelope 对应评论列表的六字段分页信封。
+type commentListEnvelope struct {
+	Items      []commentBody `json:"items"`
+	Page       int           `json:"page"`
+	Size       int           `json:"size"`
+	Total      int64         `json:"total"`
+	TotalPages int           `json:"total_pages"`
+	HasNext    bool          `json:"has_next"`
 }
 
 func commentPath(postID uint) string {
@@ -163,30 +175,92 @@ func TestListCommentsHandler(t *testing.T) {
 	rec := sendJSON(t, engine, http.MethodGet, commentPath(post.ID), "", "")
 	resp := assertStatus(t, rec, http.StatusOK, 0)
 
-	var comments []commentBody
-	if err := json.Unmarshal(resp.Data, &comments); err != nil {
+	var page commentListEnvelope
+	if err := json.Unmarshal(resp.Data, &page); err != nil {
 		t.Fatalf("解析评论列表失败: %v", err)
 	}
-	if len(comments) != 2 {
-		t.Fatalf("返回 %d 条, 期望 2 条（只含 approved）: %s", len(comments), resp.Data)
+	if page.Total != 2 || len(page.Items) != 2 {
+		t.Fatalf("返回 %d 条 total=%d, 期望 2 条（只含 approved）: %s", len(page.Items), page.Total, resp.Data)
 	}
-	if comments[0].ID != first.ID || comments[1].ID != second.ID {
-		t.Fatalf("排序错误: %d, %d（期望 %d, %d）", comments[0].ID, comments[1].ID, first.ID, second.ID)
+	if page.Page != 1 || page.Size != 10 || page.TotalPages != 1 || page.HasNext {
+		t.Fatalf("分页元数据不对: page=%d size=%d total_pages=%d has_next=%v",
+			page.Page, page.Size, page.TotalPages, page.HasNext)
 	}
-	if comments[0].Username != "alice" || comments[1].Username != "bob" {
-		t.Fatalf("username 错误: %q, %q", comments[0].Username, comments[1].Username)
+	if page.Items[0].ID != first.ID || page.Items[1].ID != second.ID {
+		t.Fatalf("排序错误: %d, %d（期望 %d, %d）", page.Items[0].ID, page.Items[1].ID, first.ID, second.ID)
+	}
+	if page.Items[0].Username != "alice" || page.Items[1].Username != "bob" {
+		t.Fatalf("username 错误: %q, %q", page.Items[0].Username, page.Items[1].Username)
 	}
 
-	// 每个元素都不能带 status。
-	var rawList []map[string]json.RawMessage
-	if err := json.Unmarshal(resp.Data, &rawList); err != nil {
-		t.Fatalf("解析原始列表失败: %v", err)
+	// items 每项恰好六字段，不能带 status。
+	var raw struct {
+		Items []map[string]json.RawMessage `json:"items"`
 	}
-	for i, item := range rawList {
+	if err := json.Unmarshal(resp.Data, &raw); err != nil {
+		t.Fatalf("解析原始 items 失败: %v", err)
+	}
+	for i, item := range raw.Items {
+		if len(item) != 6 {
+			t.Fatalf("第 %d 条评论字段数 = %d, want 6: %v", i, len(item), item)
+		}
 		if _, ok := item["status"]; ok {
 			t.Fatalf("第 %d 条评论暴露了 status 字段", i)
 		}
 	}
+}
+
+// 5.3：评论列表分页窗口、越界页与默认参数。
+func TestListCommentsHandlerPaged(t *testing.T) {
+	engine, _ := newTestEngine(t)
+	token, _ := registerAndLogin(t, engine, "alice")
+	post := createPostByToken(t, engine, token, "文章", "正文")
+
+	first := createCommentByToken(t, engine, token, post.ID, "第一条")
+	second := createCommentByToken(t, engine, token, post.ID, "第二条")
+	third := createCommentByToken(t, engine, token, post.ID, "第三条")
+
+	t.Run("第二页按 size 截取", func(t *testing.T) {
+		rec := sendJSON(t, engine, http.MethodGet, commentPath(post.ID)+"?page=2&size=2", "", "")
+		resp := assertStatus(t, rec, http.StatusOK, 0)
+
+		var page commentListEnvelope
+		if err := json.Unmarshal(resp.Data, &page); err != nil {
+			t.Fatalf("解析失败: %v", err)
+		}
+		if page.Page != 2 || page.Size != 2 || page.Total != 3 || page.TotalPages != 2 || page.HasNext {
+			t.Fatalf("分页元数据不对: %+v", page)
+		}
+		if len(page.Items) != 1 || page.Items[0].ID != third.ID {
+			t.Fatalf("第二页内容不对: %+v（期望只有第三条 %d）", page.Items, third.ID)
+		}
+	})
+
+	t.Run("越界页 items 为空且 total 真实", func(t *testing.T) {
+		rec := sendJSON(t, engine, http.MethodGet, commentPath(post.ID)+"?page=99&size=10", "", "")
+		resp := assertStatus(t, rec, http.StatusOK, 0)
+
+		var page commentListEnvelope
+		if err := json.Unmarshal(resp.Data, &page); err != nil {
+			t.Fatalf("解析失败: %v", err)
+		}
+		if page.Items == nil || len(page.Items) != 0 || page.Total != 3 {
+			t.Fatalf("越界页应为 [] 且 total=3，得到 %#v total=%d", page.Items, page.Total)
+		}
+	})
+
+	t.Run("第一页两条且 has_next", func(t *testing.T) {
+		rec := sendJSON(t, engine, http.MethodGet, commentPath(post.ID)+"?page=1&size=2", "", "")
+		resp := assertStatus(t, rec, http.StatusOK, 0)
+
+		var page commentListEnvelope
+		if err := json.Unmarshal(resp.Data, &page); err != nil {
+			t.Fatalf("解析失败: %v", err)
+		}
+		if len(page.Items) != 2 || page.Items[0].ID != first.ID || page.Items[1].ID != second.ID || !page.HasNext {
+			t.Fatalf("第一页不对: %+v", page)
+		}
+	})
 }
 
 func TestListCommentsEmptyHandler(t *testing.T) {
@@ -197,8 +271,12 @@ func TestListCommentsEmptyHandler(t *testing.T) {
 	rec := sendJSON(t, engine, http.MethodGet, commentPath(post.ID), "", "")
 	resp := assertStatus(t, rec, http.StatusOK, 0)
 
-	if got := strings.TrimSpace(string(resp.Data)); got != "[]" {
-		t.Fatalf("空列表 data = %s, 期望 []", got)
+	var page commentListEnvelope
+	if err := json.Unmarshal(resp.Data, &page); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if page.Items == nil || len(page.Items) != 0 || page.Total != 0 {
+		t.Fatalf("空列表应为 items=[] total=0，得到 %s", resp.Data)
 	}
 }
 
@@ -211,11 +289,47 @@ func TestListCommentsHandlerBadRequest(t *testing.T) {
 	}
 }
 
+// 5.3：非法 page/size 返回 400/40000，且不查询 comments 表。
+func TestListCommentsHandlerInvalidParams(t *testing.T) {
+	engine, conn := newTestEngine(t)
+	token, _ := registerAndLogin(t, engine, "alice")
+	post := createPostByToken(t, engine, token, "文章", "正文")
+	createCommentByToken(t, engine, token, post.ID, "第一条")
+
+	counts := countCommentQueries(t, conn)
+	for _, query := range []string{"page=abc", "page=1.5", "size=abc", "size=1.5"} {
+		t.Run(query, func(t *testing.T) {
+			before := counts.Load()
+			rec := sendJSON(t, engine, http.MethodGet, commentPath(post.ID)+"?"+query, "", "")
+			assertStatus(t, rec, http.StatusBadRequest, 40000)
+			if after := counts.Load(); after != before {
+				t.Fatalf("非法分页参数不应查询 comments 表，查询次数 %d → %d", before, after)
+			}
+		})
+	}
+}
+
+// 5.3：文章不存在/草稿/软删时 404 优先于分页，不返回空信封。
 func TestListCommentsHandlerPostNotFound(t *testing.T) {
 	engine, _ := newTestEngine(t)
 
-	rec := sendJSON(t, engine, http.MethodGet, commentPath(999999), "", "")
+	rec := sendJSON(t, engine, http.MethodGet, commentPath(999999)+"?page=1&size=10", "", "")
 	assertStatus(t, rec, http.StatusNotFound, 40400)
+}
+
+// countCommentQueries 统计 comments 表的查询次数。
+func countCommentQueries(t *testing.T, conn *gorm.DB) *atomic.Int64 {
+	t.Helper()
+
+	var n atomic.Int64
+	const name = "test:count_comments_queries"
+	conn.Callback().Query().After("gorm:query").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "comments" {
+			n.Add(1)
+		}
+	})
+	t.Cleanup(func() { _ = conn.Callback().Query().Remove(name) })
+	return &n
 }
 
 func TestDeleteCommentHandler(t *testing.T) {
@@ -262,7 +376,11 @@ func TestDeleteCommentHandler(t *testing.T) {
 	// 列表不可见。
 	rec = sendJSON(t, engine, http.MethodGet, commentPath(post.ID), "", "")
 	resp = assertStatus(t, rec, http.StatusOK, 0)
-	if got := strings.TrimSpace(string(resp.Data)); got != "[]" {
-		t.Fatalf("删除后列表 data = %s, 期望 []", got)
+	var page commentListEnvelope
+	if err := json.Unmarshal(resp.Data, &page); err != nil {
+		t.Fatalf("解析删除后的列表失败: %v", err)
+	}
+	if page.Items == nil || len(page.Items) != 0 || page.Total != 0 {
+		t.Fatalf("删除后列表应为 items=[] total=0，得到 %s", resp.Data)
 	}
 }

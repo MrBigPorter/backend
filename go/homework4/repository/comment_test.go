@@ -72,7 +72,7 @@ func TestCommentRepositoryCreateAndFindByID(t *testing.T) {
 		}
 
 		// 表还在，后面的查询没有坏。
-		if _, err := repo.ListApprovedByPost(context.Background(), post.ID); err != nil {
+		if _, _, err := repo.ListApprovedByPost(context.Background(), post.ID, 10, 0); err != nil {
 			t.Fatalf("comments 表被破坏: %v", err)
 		}
 	})
@@ -121,15 +121,15 @@ func TestCommentRepositoryListApprovedByPost(t *testing.T) {
 	post := createPost(t, conn, alice.ID, "文章")
 	otherPost := createPost(t, conn, alice.ID, "另一篇")
 
-	comments, err := repo.ListApprovedByPost(context.Background(), post.ID)
+	comments, total, err := repo.ListApprovedByPost(context.Background(), post.ID, 10, 0)
 	if err != nil {
 		t.Fatalf("空列表查询失败: %v", err)
 	}
 	if comments == nil {
 		t.Fatal("空列表应为 []，不是 nil")
 	}
-	if len(comments) != 0 {
-		t.Fatalf("空表返回了 %d 条", len(comments))
+	if len(comments) != 0 || total != 0 {
+		t.Fatalf("空表返回 %d 条 total=%d", len(comments), total)
 	}
 
 	first := createComment(t, conn, alice.ID, post.ID, "第一条", models.CommentStatusApproved)
@@ -142,20 +142,51 @@ func TestCommentRepositoryListApprovedByPost(t *testing.T) {
 		t.Fatalf("软删除失败: %v", err)
 	}
 
-	comments, err = repo.ListApprovedByPost(context.Background(), post.ID)
-	if err != nil {
-		t.Fatalf("查询失败: %v", err)
-	}
-	if len(comments) != 2 {
-		t.Fatalf("返回 %d 条, 期望 2: %+v", len(comments), comments)
-	}
-	// created_at ASC, id ASC：先发的在前。
-	if comments[0].ID != first.ID || comments[1].ID != second.ID {
-		t.Fatalf("排序不对: %d, %d", comments[0].ID, comments[1].ID)
-	}
-	if comments[0].User.Username != "alice" || comments[1].User.Username != "bob" {
-		t.Fatalf("作者没有加载: %+v, %+v", comments[0].User, comments[1].User)
-	}
+	t.Run("只返回 approved 且未软删，count 与列表同条件", func(t *testing.T) {
+		comments, total, err := repo.ListApprovedByPost(context.Background(), post.ID, 10, 0)
+		if err != nil {
+			t.Fatalf("查询失败: %v", err)
+		}
+		if total != 2 {
+			t.Fatalf("total = %d, 期望 2（pending/rejected/软删/别的文章都不计）", total)
+		}
+		if len(comments) != 2 {
+			t.Fatalf("返回 %d 条, 期望 2: %+v", len(comments), comments)
+		}
+		// created_at ASC, id ASC：先发的在前。
+		if comments[0].ID != first.ID || comments[1].ID != second.ID {
+			t.Fatalf("排序不对: %d, %d", comments[0].ID, comments[1].ID)
+		}
+		if comments[0].User.Username != "alice" || comments[1].User.Username != "bob" {
+			t.Fatalf("作者没有加载: %+v, %+v", comments[0].User, comments[1].User)
+		}
+	})
+
+	t.Run("分页窗口与越界", func(t *testing.T) {
+		page1, total, err := repo.ListApprovedByPost(context.Background(), post.ID, 1, 0)
+		if err != nil {
+			t.Fatalf("第一页查询失败: %v", err)
+		}
+		if total != 2 || len(page1) != 1 || page1[0].ID != first.ID {
+			t.Fatalf("第一页不对: total=%d %+v", total, page1)
+		}
+
+		page2, total, err := repo.ListApprovedByPost(context.Background(), post.ID, 1, 1)
+		if err != nil {
+			t.Fatalf("第二页查询失败: %v", err)
+		}
+		if total != 2 || len(page2) != 1 || page2[0].ID != second.ID {
+			t.Fatalf("第二页不对: total=%d %+v", total, page2)
+		}
+
+		empty, total, err := repo.ListApprovedByPost(context.Background(), post.ID, 1, 99)
+		if err != nil {
+			t.Fatalf("越界页查询失败: %v", err)
+		}
+		if total != 2 || empty == nil || len(empty) != 0 {
+			t.Fatalf("越界页应为 [] 且 total=2，得到 %#v total=%d", empty, total)
+		}
+	})
 }
 
 func TestCommentRepositoryDelete(t *testing.T) {
@@ -280,7 +311,7 @@ func TestCommentRepositoryContextCanceled(t *testing.T) {
 	if _, err := repo.FindForAuth(ctx, comment.ID); !errors.Is(err, context.Canceled) {
 		t.Fatalf("FindForAuth err = %v, 期望 context.Canceled", err)
 	}
-	if _, err := repo.ListApprovedByPost(ctx, post.ID); !errors.Is(err, context.Canceled) {
+	if _, _, err := repo.ListApprovedByPost(ctx, post.ID, 10, 0); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ListApprovedByPost err = %v, 期望 context.Canceled", err)
 	}
 	if err := repo.Create(ctx, &models.Comment{}); err == nil {
@@ -303,7 +334,7 @@ func TestCommentRepositoryDatabaseUnavailable(t *testing.T) {
 	}
 	sqlDB.Close()
 
-	got, err := repo.ListApprovedByPost(context.Background(), post.ID)
+	got, _, err := repo.ListApprovedByPost(context.Background(), post.ID, 10, 0)
 	if err == nil {
 		t.Fatal("连接池已关闭，查询应该失败")
 	}

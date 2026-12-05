@@ -41,6 +41,12 @@ type updatePostRequest struct {
 	Content *string `json:"content"`
 }
 
+// hotResponse 是热门接口的 data，只有两个字段。
+type hotResponse struct {
+	Items []postSummaryResponse `json:"items"`
+	Limit int                   `json:"limit"`
+}
+
 func toPostResponse(p *models.Post) postResponse {
 	return postResponse{
 		ID:        p.ID,

@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"blog/middleware"
 	"blog/pkg/logger"
 	"blog/pkg/response"
 	"blog/router"
@@ -25,7 +27,10 @@ func (stubAuth) AuthRoutes(rg *gin.RouterGroup) {
 
 type stubPost struct{}
 
-func (stubPost) PostRoutes(_, _ *gin.RouterGroup) {}
+func (stubPost) PostRoutes(public, protected *gin.RouterGroup) {
+	public.GET("/posts", func(c *gin.Context) { response.Ok(c, nil) })
+	protected.POST("/posts", func(c *gin.Context) { response.Ok(c, nil) })
+}
 
 type stubComment struct{}
 
@@ -33,7 +38,9 @@ func (stubComment) CommentRoutes(_, _ *gin.RouterGroup) {}
 
 type stubHealth struct{}
 
-func (stubHealth) HealthRoutes(*gin.Engine) {}
+func (stubHealth) HealthRoutes(r *gin.Engine) {
+	r.GET("/healthz", func(c *gin.Context) { c.Status(http.StatusOK) })
+}
 
 func newTestEngine(t *testing.T) *gin.Engine {
 	t.Helper()
@@ -169,5 +176,94 @@ func TestRouterClientIPIgnoresForwardedHeaders(t *testing.T) {
 				t.Fatalf("ClientIP = %q，期望 %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// doRequestFromIP 指定 RemoteAddr，确保不同用例使用不同的限流桶。
+func doRequestFromIP(engine *gin.Engine, method, path, ip string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, nil)
+	req.RemoteAddr = ip + ":12345"
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	return rec
+}
+
+// 限流只覆盖公开读接口与登录/注册；受保护写、OPTIONS、healthz 不受影响。
+func TestRouterRateLimitOnlyPublic(t *testing.T) {
+	old := slog.Default()
+	slog.SetDefault(logger.Discard())
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	gin.SetMode(gin.TestMode)
+	rl := middleware.NewRateLimiter(0.001, 1, time.Minute)
+	t.Cleanup(rl.Close)
+
+	engine := router.New(router.Handlers{
+		Auth:    stubAuth{},
+		Post:    stubPost{},
+		Comment: stubComment{},
+		Health:  stubHealth{},
+	}, nil, "test-secret", router.WithRateLimiter(rl))
+
+	// 公开读：同一 IP 第一个 200，第二个 429。
+	if rec := doRequestFromIP(engine, http.MethodGet, "/api/v1/posts", "10.1.0.1"); rec.Code != http.StatusOK {
+		t.Fatalf("公开读第一个请求 = %d，期望 200", rec.Code)
+	}
+	if rec := doRequestFromIP(engine, http.MethodGet, "/api/v1/posts", "10.1.0.1"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("公开读第二个请求 = %d，期望 429", rec.Code)
+	}
+
+	// 注册同样受限。
+	if rec := doRequestFromIP(engine, http.MethodPost, "/api/v1/register", "10.1.0.2"); rec.Code != http.StatusOK {
+		t.Fatalf("注册第一个请求 = %d，期望 200", rec.Code)
+	}
+	if rec := doRequestFromIP(engine, http.MethodPost, "/api/v1/register", "10.1.0.2"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("注册第二个请求 = %d，期望 429", rec.Code)
+	}
+
+	// 受保护写接口不挂限流：没有 token 时始终 401，不会变成 429。
+	for i := 0; i < 5; i++ {
+		rec := doRequestFromIP(engine, http.MethodPost, "/api/v1/posts", "10.1.0.3")
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("受保护写接口第 %d 次被限流，期望不是 429", i+1)
+		}
+	}
+
+	// OPTIONS 预检不消耗令牌。
+	for i := 0; i < 5; i++ {
+		rec := doRequestFromIP(engine, http.MethodOptions, "/api/v1/posts", "10.1.0.4")
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("OPTIONS 第 %d 次被限流", i+1)
+		}
+	}
+
+	// healthz 不限流。
+	for i := 0; i < 5; i++ {
+		rec := doRequestFromIP(engine, http.MethodGet, "/healthz", "10.1.0.5")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("healthz 第 %d 次 = %d，期望 200", i+1, rec.Code)
+		}
+	}
+}
+
+// 不传 WithRateLimiter（开关关闭）时，同一 IP 连续请求不会出现 429。
+func TestRouterRateLimitDisabled(t *testing.T) {
+	old := slog.Default()
+	slog.SetDefault(logger.Discard())
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	gin.SetMode(gin.TestMode)
+	engine := router.New(router.Handlers{
+		Auth:    stubAuth{},
+		Post:    stubPost{},
+		Comment: stubComment{},
+		Health:  stubHealth{},
+	}, nil, "test-secret")
+
+	for i := 0; i < 5; i++ {
+		rec := doRequestFromIP(engine, http.MethodGet, "/api/v1/posts", "10.4.0.1")
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("限流关闭时第 %d 次仍返回 429", i+1)
+		}
 	}
 }

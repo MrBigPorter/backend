@@ -8,3 +8,16 @@ db_max_open_conns: 25
 db_max_idle_conns: 10
 db_conn_max_lifetime: 30m
 db_conn_max_idle_time: 10m
+
+# Redis 详情缓存；指向本地 compose 容器（宿主 6380），置空可禁用
+redis_addr: "localhost:6380"
+redis_password: ""
+redis_db: 0
+# 详情缓存基础 TTL；实际写入再加 0–15s 抖动
+cache_ttl_seconds: 60
+
+# 公开接口限流：同一 IP 的令牌桶
+rate_limit_enabled: true
+rate_limit_rps: 5            # 每秒补 5 个令牌
+rate_limit_burst: 10         # 瞬时最多放行 10 个
+rate_limit_idle_seconds: 300 # 5 分钟未出现的 IP 回收

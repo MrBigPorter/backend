@@ -11,6 +11,7 @@ import (
 	"blog/db"
 	"blog/migrations"
 	"blog/models"
+	"blog/pkg/pagination"
 	"blog/repository"
 
 	"gorm.io/gorm"
@@ -249,10 +250,11 @@ func TestListPosts(t *testing.T) {
 	user := mustCreateUser(t, svc, "porter")
 
 	// 空表必须返回非 nil 空切片，序列化才是 []。
-	posts, err := svc.List(context.Background())
+	page, err := svc.List(context.Background(), "", pagination.Normalize(1, 10))
 	if err != nil {
 		t.Fatalf("查询空列表失败: %v", err)
 	}
+	posts := page.Items
 	if posts == nil {
 		t.Fatal("空列表返回了 nil，期望非 nil 空切片")
 	}
@@ -264,10 +266,11 @@ func TestListPosts(t *testing.T) {
 	p2 := mustCreatePost(t, svc, user.ID, "第二篇", "内容2")
 	p3 := mustCreatePost(t, svc, user.ID, "第三篇", "内容3")
 
-	posts, err = svc.List(context.Background())
+	page, err = svc.List(context.Background(), "", pagination.Normalize(1, 10))
 	if err != nil {
 		t.Fatalf("查询列表失败: %v", err)
 	}
+	posts = page.Items
 	if len(posts) != 3 {
 		t.Fatalf("返回 %d 条文章, 期望 3", len(posts))
 	}
@@ -289,12 +292,15 @@ func TestListMine(t *testing.T) {
 	other := mustCreateUser(t, svc, "other")
 
 	// 没文章时返回非 nil 空切片，序列化才是 []。
-	empty, err := svc.ListMine(context.Background(), owner.ID)
+	empty, err := svc.ListMine(context.Background(), owner.ID, pagination.Normalize(1, 10))
 	if err != nil {
 		t.Fatalf("查询空列表失败: %v", err)
 	}
-	if empty == nil || len(empty) != 0 {
-		t.Fatalf("空列表 = %#v, 期望非 nil 空切片", empty)
+	if empty.Items == nil || len(empty.Items) != 0 {
+		t.Fatalf("空列表 = %#v, 期望非 nil 空切片", empty.Items)
+	}
+	if empty.Total != 0 {
+		t.Fatalf("空列表 total = %d, want 0", empty.Total)
 	}
 
 	// 作者自己的草稿、已发布、已删除，以及他人的文章。
@@ -306,25 +312,84 @@ func TestListMine(t *testing.T) {
 	}
 	mustCreatePost(t, svc, other.ID, "别人的文章", "内容")
 
-	posts, err := svc.ListMine(context.Background(), owner.ID)
+	posts, err := svc.ListMine(context.Background(), owner.ID, pagination.Normalize(1, 10))
 	if err != nil {
 		t.Fatalf("查询作者列表失败: %v", err)
 	}
 	// created_at DESC, id DESC：published 晚于 draft 创建，所以排前面。
 	wantIDs := []uint{published.ID, draft.ID}
-	if len(posts) != len(wantIDs) {
-		t.Fatalf("返回 %d 条, 期望 %d: %+v", len(posts), len(wantIDs), posts)
+	if posts.Total != int64(len(wantIDs)) {
+		t.Fatalf("total = %d, 期望 %d", posts.Total, len(wantIDs))
+	}
+	if len(posts.Items) != len(wantIDs) {
+		t.Fatalf("返回 %d 条, 期望 %d: %+v", len(posts.Items), len(wantIDs), posts.Items)
 	}
 	for i, want := range wantIDs {
-		if posts[i].ID != want {
-			t.Fatalf("第 %d 条 id = %d, 期望 %d（应按创建时间/ID 倒序）", i, posts[i].ID, want)
+		if posts.Items[i].ID != want {
+			t.Fatalf("第 %d 条 id = %d, 期望 %d（应按创建时间/ID 倒序）", i, posts.Items[i].ID, want)
 		}
-		if posts[i].User.Username != owner.Username {
-			t.Fatalf("第 %d 条 username = %q, 期望 %q", i, posts[i].User.Username, owner.Username)
+		if posts.Items[i].User.Username != owner.Username {
+			t.Fatalf("第 %d 条 username = %q, 期望 %q", i, posts.Items[i].User.Username, owner.Username)
 		}
 	}
-	if posts[1].Status != models.PostStatusDraft {
-		t.Fatalf("作者列表应包含草稿，status = %q", posts[1].Status)
+	if posts.Items[1].Status != models.PostStatusDraft {
+		t.Fatalf("作者列表应包含草稿，status = %q", posts.Items[1].Status)
+	}
+}
+
+// 3.10：作者列表分页——首页、末页、越界页、空结果。
+func TestListMinePaged(t *testing.T) {
+	svc := newTestPostService(t)
+	owner := mustCreateUser(t, svc, "owner")
+
+	// 空结果：items 非 nil，total 为 0。
+	empty, err := svc.ListMine(context.Background(), owner.ID, pagination.Normalize(1, 2))
+	if err != nil {
+		t.Fatalf("空结果查询失败: %v", err)
+	}
+	if empty.Items == nil || len(empty.Items) != 0 || empty.Total != 0 {
+		t.Fatalf("空结果不对: %+v", empty)
+	}
+
+	// 5 篇：3 草稿 + 2 已发布。
+	var created []uint
+	for i := 0; i < 3; i++ {
+		created = append(created, mustCreateDraftPost(t, svc, owner.ID, "草稿", "内容").ID)
+	}
+	for i := 0; i < 2; i++ {
+		created = append(created, mustCreatePost(t, svc, owner.ID, "已发布", "内容").ID)
+	}
+	// 倒序期望：最后创建的排最前。
+	want := []uint{created[4], created[3], created[2], created[1], created[0]}
+
+	first, err := svc.ListMine(context.Background(), owner.ID, pagination.Normalize(1, 2))
+	if err != nil {
+		t.Fatalf("首页查询失败: %v", err)
+	}
+	if first.Total != 5 || first.Page != 1 || first.Size != 2 || len(first.Items) != 2 {
+		t.Fatalf("首页不对: total=%d page=%d size=%d len=%d", first.Total, first.Page, first.Size, len(first.Items))
+	}
+	if first.Items[0].ID != want[0] || first.Items[1].ID != want[1] {
+		t.Fatalf("首页顺序不对: %d, %d", first.Items[0].ID, first.Items[1].ID)
+	}
+
+	last, err := svc.ListMine(context.Background(), owner.ID, pagination.Normalize(3, 2))
+	if err != nil {
+		t.Fatalf("末页查询失败: %v", err)
+	}
+	if last.Total != 5 || len(last.Items) != 1 || last.Items[0].ID != want[4] {
+		t.Fatalf("末页不对: total=%d items=%+v", last.Total, last.Items)
+	}
+
+	out, err := svc.ListMine(context.Background(), owner.ID, pagination.Normalize(99, 2))
+	if err != nil {
+		t.Fatalf("越界页查询失败: %v", err)
+	}
+	if out.Total != 5 {
+		t.Fatalf("越界页 total = %d, want 5", out.Total)
+	}
+	if out.Items == nil || len(out.Items) != 0 {
+		t.Fatalf("越界页 items = %#v, want []", out.Items)
 	}
 }
 
@@ -880,7 +945,7 @@ func TestPostDatabaseError(t *testing.T) {
 	_, err = svc.Create(context.Background(), user.ID, "标题", "内容", nil)
 	assertDBError("Create", err)
 
-	_, err = svc.List(context.Background())
+	_, err = svc.List(context.Background(), "", pagination.Normalize(1, 10))
 	assertDBError("List", err)
 
 	_, err = svc.Get(context.Background(), post.ID)
@@ -899,7 +964,7 @@ func TestPostDatabaseError(t *testing.T) {
 	_, err = svc.GetMine(context.Background(), user.ID, post.ID)
 	assertDBError("GetMine", err)
 
-	_, err = svc.ListMine(context.Background(), user.ID)
+	_, err = svc.ListMine(context.Background(), user.ID, pagination.Normalize(1, 10))
 	assertDBError("ListMine", err)
 }
 

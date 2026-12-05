@@ -158,6 +158,24 @@ docker compose logs -f db
 
 > `docker compose down -v` 会**删除数据卷**，本地数据全没；只在确认可以重来时用。
 
+### 1.8 限流与 ClientIP（反向代理 / NAT）
+
+公开读与登录/注册按 `ClientIP()` 限流，默认令牌桶是 `rps=5`、`burst=10`（[environment.md](environment.md) 有四个配置项）。排障时先确认「服务看到的客户端 IP」是不是你以为的那个。
+
+- **本机直连**：`SetTrustedProxies(nil)` 下 `ClientIP()` 取 TCP 对端地址，`curl` 到 `localhost` 通常得到 `127.0.0.1` 或 `::1`，正常。
+- **经过 Nginx / 负载均衡**：TCP 对端是反代地址。当前 `router.New` 固定不信任任何代理，所有请求会共用反代那一个令牌桶，真实用户互相挤占。接入反代后必须把反代出口网段加入可信列表，例如在 `router/router.go` 创建 engine 后：
+
+  ```go
+  if err := r.SetTrustedProxies([]string{"10.0.0.0/8"}); err != nil {
+      return nil // 或按项目约定 fail fast
+  }
+  ```
+
+  只填真实反代网段，不要写 `0.0.0.0/0`；否则客户端可以伪造 `X-Forwarded-For` 绕过限流。
+- **NAT 误伤**：公司/校园/运营商 NAT 后的用户共享同一个公网 IP，会共用一个桶。若确认大量正常用户被 429，优先提高 `rate_limit_burst` / `rate_limit_rps`，或把限流前移到入口（WAF/网关）按更细维度计数；不要为了绕过误伤直接关掉全部限流。
+- **429 判定**：响应带 `Retry-After` 秒数；客户端应按该值等待后重试。日志里同一 `client_ip` 短时间大量 429，先查是否反代未配置可信网段或 NAT 集中。
+- **内存回收**：`rate_limit_idle_seconds` 内未出现的 IP 会被后台 ticker 删除，默认 300s；IP 数量不会无限增长。
+
 ## 二、测试环境
 
 测试用独立库 `blog_test`，不碰开发库。
@@ -351,7 +369,59 @@ JWT_SECRET="$(openssl rand -base64 32)" \
 - [ ] 前面有反向代理做 TLS
 - [ ] 已按 3.1 备份整库（至少 `users`），备份文件可被 `pg_restore -l` 读取
 
-### 3.2 目标态（迭代 1 起逐步落地）
+### 3.2 迁移中断恢复（`CREATE INDEX CONCURRENTLY` 失败）
+
+迭代 3 的 000005 在一个迁移里连续建三个索引，且语句逐条执行、不包事务（见 [database.md](database.md)「迭代 3」）。任意一步失败都会让版本停在 5 且 `dirty=true`，失败的索引以 `indisvalid=false` 残留。
+
+**现象**
+
+```bash
+go run ./cmd/migrate -url "$DATABASE_URL" version   # 5 dirty=true
+psql "$DATABASE_URL" -c "select c.relname, i.indisvalid from pg_index i join pg_class c on c.oid=i.indexrelid where not i.indisvalid;"
+# idx_posts_title_trgm | f
+```
+
+坏索引不会报错，也不会被查询使用——优化器直接忽略它，但写入仍会维护它，白占空间和写放大，必须清掉。
+
+**恢复步骤**
+
+```bash
+# 1. 删掉失效索引；必须用 CONCURRENTLY，且不能包在事务里
+psql "$DATABASE_URL" -c "DROP INDEX CONCURRENTLY idx_posts_title_trgm;"
+
+# 2. 把版本强制标记回 4（先确认库里实际结构：扩展在、坏索引已删）
+go run ./cmd/migrate -url "$DATABASE_URL" force 4
+# 本地测试库：make migrate-force V=4
+
+# 3. 重新执行
+go run ./cmd/migrate -url "$DATABASE_URL" up
+
+# 4. 验收：版本 5、dirty=false、三个索引 indisvalid=true
+go run ./cmd/migrate -url "$DATABASE_URL" version
+psql "$DATABASE_URL" -c "select c.relname, i.indisvalid from pg_index i join pg_class c on c.oid=i.indexrelid where c.relname in ('idx_posts_title_trgm','idx_posts_hot','idx_comments_post_status_created_id');"
+```
+
+> **失败点靠后时**：如果中断发生在第二个或第三个索引，前面已建成的索引仍然存在。直接 `up` 会因 `relation already exists` 再次失败，先把三个索引一起删掉（`DROP INDEX CONCURRENTLY IF EXISTS ...`）再 `force 4` → `up`。三个索引重建成本不高，比逐个判断更稳。
+
+**演练（一条命令）**
+
+```bash
+make db-drill
+```
+
+`scripts/db-drill.sh` 会自动完成：准备到版本 4 → 造 10 万文章 / 20 万评论（已有数据则跳过）→ 正常迁移并计时 → 打回版本 4 → 用 100ms 语句超时让第一条 `CREATE INDEX CONCURRENTLY` 失败 → 打印 `dirty` 与坏索引 → 按上面的恢复步骤修复 → 验收版本、索引与行数。
+
+- 默认连 `blog_mig005`；换库用 `DRILL_DATABASE_URL='... dbname=blog_drill ...' make db-drill`
+- 脚本拒绝 `blog`、`postgres`、`template0/1`，只允许独立演练库
+- 手工复现时，迁移只有 0.7s 左右，`pg_cancel_backend` 很难卡准时机；用语句超时才能稳定触发失败
+
+2026-12-04 在 `blog_mig005`（10 万文章 + 20 万评论）实测：
+
+- 超时后：版本 `5 | dirty=true`，`idx_posts_title_trgm | indisvalid=f`，另外两个索引未创建
+- 按文档恢复后：版本 `5 | dirty=false`，三个索引全部 `indisvalid=t`，`posts`、`comments` 行数不变
+- 单独演示坏索引：`indisvalid=f` 的索引会被 `EXPLAIN` 忽略（走 `Parallel Seq Scan`），`DROP INDEX CONCURRENTLY` 后从 `pg_class` 消失
+
+### 3.3 目标态（迭代 1 起逐步落地）
 
 | 项 | 目标 | 状态 |
 |---|---|---|

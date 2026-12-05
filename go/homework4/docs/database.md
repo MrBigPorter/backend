@@ -68,7 +68,8 @@
 - `idx_posts_created_at_id (created_at DESC, id DESC)`（列表排序）
 - `idx_posts_status_created_at (status, created_at DESC)`
 - `idx_posts_deleted_at (deleted_at)`
-- `idx_posts_title_trgm GIN (title gin_trgm_ops)`（迭代 3）
+- `idx_posts_title_trgm GIN (title gin_trgm_ops) WHERE status='published' AND deleted_at IS NULL`（迭代 3，标题搜索）
+- `idx_posts_hot (view_count DESC, id DESC) WHERE status='published' AND deleted_at IS NULL`（迭代 3，热门）
 
 ### comments
 
@@ -87,6 +88,7 @@
 - `idx_comments_user_id (user_id)`
 - `idx_comments_status (status)`
 - `idx_comments_deleted_at (deleted_at)`
+- `idx_comments_post_status_created_id (post_id, status, created_at ASC, id ASC) WHERE deleted_at IS NULL`（迭代 3，评论分页）
 
 阶段 1 没有审核流程：service 创建时直接写 `approved`，公开列表只返回 `approved AND deleted_at IS NULL`。数据库默认值仍是 `pending`，为后续人工审核保留安全默认。`post_id` 使用 `ON DELETE CASCADE`，因为迭代 2 之前文章仍是硬删除；文章的 `DELETE` 不能因存在评论而失败。
 
@@ -123,7 +125,7 @@ CREATE INDEX idx_post_tags_tag_id ON post_tags (tag_id);
 | 0（登录） | users 加 `token_version`；迭代 1 并入基线 | 无（AutoMigrate） |
 | 1 | 基线化（golang-migrate 库方式：`cmd/migrate` + Makefile）；新建 comments + 外键 + 索引；posts 补列表排序索引 | `000001_baseline`、`000002_comments`、`000003_posts_created_at_id` |
 | 2 | posts 加 status / view_count / deleted_at；建索引；老数据回填 published | `000004_post_lifecycle` |
-| 3 | pg_trgm 扩展 + 标题 GIN 索引 | `000005_search_index` |
+| 3 | pg_trgm 扩展 + 标题 GIN、热门、评论分页三个部分索引 | `000005_query_indexes` |
 | 4 | users 加 nickname / avatar_url / role / password_updated_at；回填；lower(email) 唯一索引 | `000006_user_profile` |
 | 5 | 新建 tags、post_tags | `000007_tags` |
 | 6 | 无结构变更（发布演练） | — |
@@ -185,6 +187,46 @@ ALTER TABLE posts DROP COLUMN IF EXISTS status;
 ```
 
 down 会同时丢掉 `status`、`view_count` 和软删除标记，软删行也不能恢复。生产上一般不回滚，改用「向前修复」（新写一个迁移）。
+
+### 迭代 3：查询索引（000005）
+
+up 与 `migrations/000005_query_indexes.up.sql` 逐行一致：
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
+
+CREATE INDEX CONCURRENTLY idx_posts_title_trgm
+  ON posts USING gin (title public.gin_trgm_ops)
+  WHERE status = 'published' AND deleted_at IS NULL;
+
+CREATE INDEX CONCURRENTLY idx_posts_hot
+  ON posts (view_count DESC, id DESC)
+  WHERE status = 'published' AND deleted_at IS NULL;
+
+CREATE INDEX CONCURRENTLY idx_comments_post_status_created_id
+  ON comments (post_id, status, created_at ASC, id ASC)
+  WHERE deleted_at IS NULL;
+```
+
+**`pg_trgm` 与 schema**：扩展把字符串切成连续 3 字符的 trigram，GIN 索引记录「片段 → 行」，所以 `title ILIKE '%关键词%'` 也能先走索引；普通 B-tree 遇到前导 `%` 只能全表扫描。opclass 写成 `public.gin_trgm_ops`，是因为扩展装进 `public`——扩展装到其他 schema 时必须改为对应 schema 的限定名。`CREATE EXTENSION` 需要超级用户或该扩展被标记为 trusted；托管数据库通常预装，若已存在则 `IF NOT EXISTS` 直接跳过。
+
+**三个部分索引的 `WHERE`**：`WHERE` 决定「哪些行进索引」，不是建索引的前提条件；建索引时扫全表、只抄符合条件的行，之后由写入自动维护。查询必须带上同样的条件，优化器才敢用；条件对上也不保证一定用，仍会比较成本。
+
+- `idx_posts_title_trgm`：只收已发布且未删除的文章，草稿和软删文章不进目录。
+- `idx_posts_hot`：目录内部按 `view_count DESC, id DESC` 排好，`ORDER BY ... LIMIT` 可顺序读前 N 条，不需要额外排序；没有 `LIMIT` 时优化器可能仍选全表扫描。
+- `idx_comments_post_status_created_id`：等值过滤列在前（`post_id`、`status`），排序列在后（`created_at`、`id`）。`status` 必须是索引列而不是放进 `WHERE`，因为查询要在 `pending/approved/rejected` 中选一个；`deleted_at IS NULL` 对所有查询固定，放进 `WHERE` 收窄目录即可。
+
+**`CONCURRENTLY` 不能进事务**：`CREATE INDEX CONCURRENTLY` 不能在事务块内执行，否则报错。`migrations/embed.go` 已开启 `MultiStatementEnabled`，一个文件里的多条语句逐条执行、不包事务；否则整份迁移会被驱动放进事务而直接失败。代价是迁移不再原子：中途失败时，前面已建好的索引会留下，失败的索引会以 `indisvalid=false` 残留，恢复步骤见 [runbook.md](runbook.md) 3.2。
+
+down 与 `migrations/000005_query_indexes.down.sql` 逐行一致：
+
+```sql
+DROP INDEX IF EXISTS idx_posts_title_trgm;
+DROP INDEX IF EXISTS idx_posts_hot;
+DROP INDEX IF EXISTS idx_comments_post_status_created_id;
+```
+
+down 只删三个索引，**保留 `pg_trgm` 扩展**：可能有其他查询依赖它，且删除扩展需要更高权限。注意 down 用的是普通 `DROP INDEX`（会短暂持 `ACCESS EXCLUSIVE` 锁）；大表上手工清理坏索引时应使用 `DROP INDEX CONCURRENTLY`。
 
 ### 迭代 4 示例
 

@@ -34,18 +34,6 @@ type authorPost struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// authorSummary 对应作者列表的摘要项：没有 content，但有 status/view_count。
-type authorSummary struct {
-	ID        uint      `json:"id"`
-	Title     string    `json:"title"`
-	UserID    uint      `json:"user_id"`
-	Username  string    `json:"username"`
-	Status    string    `json:"status"`
-	ViewCount int64     `json:"view_count"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
 // createPostWithStatus 显式指定状态创建文章，返回响应里的文章视图。
 // 只用到 ID 与状态；4.1 之前响应没有 status 字段，解码后为零值，不影响夹具。
 func createPostWithStatus(t *testing.T, engine *gin.Engine, token, title, content, status string) authorPost {
@@ -246,10 +234,12 @@ func TestListMineHandler(t *testing.T) {
 	aliceToken, aliceID := registerAndLogin(t, engine, "alice")
 
 	// 空列表必须是 []，不是 null。
-	rec := sendJSON(t, engine, http.MethodGet, "/api/v1/users/me/posts", "", aliceToken)
-	resp := assertStatus(t, rec, http.StatusOK, 0)
-	if string(resp.Data) != "[]" {
-		t.Fatalf("空作者列表 data = %s, 期望 []", resp.Data)
+	empty := getListAs(t, engine, "/api/v1/users/me/posts", aliceToken)
+	if empty.Items == nil || len(empty.Items) != 0 {
+		t.Fatalf("空作者列表 items = %#v, 期望 []", empty.Items)
+	}
+	if empty.Total != 0 {
+		t.Fatalf("空作者列表 total = %d, 期望 0", empty.Total)
 	}
 
 	a := createDraftPost(t, engine, aliceToken, "草稿 A", "a")
@@ -261,34 +251,39 @@ func TestListMineHandler(t *testing.T) {
 	createPublishedPost(t, engine, bobToken, "bob 的文章", "bob")
 
 	deleted := createPublishedPost(t, engine, aliceToken, "待删除 D", "d")
-	rec = sendJSON(t, engine, http.MethodDelete, fmt.Sprintf("/api/v1/posts/%d", deleted.ID), "", aliceToken)
+	rec := sendJSON(t, engine, http.MethodDelete, fmt.Sprintf("/api/v1/posts/%d", deleted.ID), "", aliceToken)
 	assertStatus(t, rec, http.StatusOK, 0)
 
 	rec = sendJSON(t, engine, http.MethodGet, "/api/v1/users/me/posts", "", aliceToken)
 	assertStatus(t, rec, http.StatusOK, 0)
 
-	var list []authorSummary
-	decodeData(t, rec, &list)
+	var env listEnvelope
+	decodeData(t, rec, &env)
 	wantOrder := []uint{c.ID, b.ID, a.ID} // created_at DESC, id DESC
-	if len(list) != len(wantOrder) {
-		t.Fatalf("作者列表长度 = %d, 期望 %d: %+v", len(list), len(wantOrder), list)
+	if env.Total != int64(len(wantOrder)) {
+		t.Fatalf("作者列表 total = %d, 期望 %d: %+v", env.Total, len(wantOrder), env)
+	}
+	if len(env.Items) != len(wantOrder) {
+		t.Fatalf("作者列表长度 = %d, 期望 %d: %+v", len(env.Items), len(wantOrder), env.Items)
 	}
 	for i, want := range wantOrder {
-		if list[i].ID != want {
-			t.Fatalf("第 %d 条 id = %d, 期望 %d（倒序）", i, list[i].ID, want)
+		if env.Items[i].ID != want {
+			t.Fatalf("第 %d 条 id = %d, 期望 %d（倒序）", i, env.Items[i].ID, want)
 		}
-		if list[i].UserID != aliceID || list[i].Username != "alice" {
-			t.Fatalf("第 %d 条作者 = %d/%q, 期望 %d/alice", i, list[i].UserID, list[i].Username, aliceID)
+		if env.Items[i].UserID != aliceID || env.Items[i].Username != "alice" {
+			t.Fatalf("第 %d 条作者 = %d/%q, 期望 %d/alice", i, env.Items[i].UserID, env.Items[i].Username, aliceID)
 		}
-		if list[i].Status != models.PostStatusDraft && list[i].Status != models.PostStatusPublished {
-			t.Fatalf("第 %d 条 status = %q, 期望 draft 或 published", i, list[i].Status)
+		if env.Items[i].Status != models.PostStatusDraft && env.Items[i].Status != models.PostStatusPublished {
+			t.Fatalf("第 %d 条 status = %q, 期望 draft 或 published", i, env.Items[i].Status)
 		}
 	}
 
 	// 列表是摘要：不能带 content，但要有 status/view_count。
-	var rawList []map[string]any
-	decodeData(t, rec, &rawList)
-	for i, item := range rawList {
+	var raw struct {
+		Items []map[string]any `json:"items"`
+	}
+	decodeData(t, rec, &raw)
+	for i, item := range raw.Items {
 		if _, ok := item["content"]; ok {
 			t.Fatalf("第 %d 条作者列表项不应包含 content: %+v", i, item)
 		}
@@ -298,6 +293,25 @@ func TestListMineHandler(t *testing.T) {
 		if _, ok := item["view_count"]; !ok {
 			t.Fatalf("第 %d 条作者列表项缺少 view_count: %+v", i, item)
 		}
+	}
+}
+
+// 3.11：非法分页在 handler 层直接 400，不查 posts 表；未登录仍优先 401。
+func TestListMineHandlerInvalidParams(t *testing.T) {
+	engine, conn := newTestEngine(t)
+	token, _ := registerAndLogin(t, engine, "alice")
+	counts := countPostQueries(t, conn)
+
+	for _, path := range []string{
+		"/api/v1/users/me/posts?page=abc",
+		"/api/v1/users/me/posts?size=1.5",
+	} {
+		t.Run(path, func(t *testing.T) {
+			before := counts.Load()
+			rec := sendJSON(t, engine, http.MethodGet, path, "", token)
+			assertStatus(t, rec, http.StatusBadRequest, 40000)
+			assertNoPostQuery(t, counts, before)
+		})
 	}
 }
 

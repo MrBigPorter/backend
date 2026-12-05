@@ -7,6 +7,9 @@
 //
 // SMOKE_BASE_URL 不写时默认 http://localhost:8080。
 //
+// 服务开启限流（默认开启）时，冒烟请求遇到 429 会按 Retry-After 自动重试，
+// 无需额外配置；想跑得更快可在启动服务时设 RATE_LIMIT_ENABLED=false。
+//
 // 这里保留一个无构建标签的文件：如果整个目录只有被 tag 排除的文件，
 // go build ./... 会报 "build constraints exclude all Go files"。
 package smoke

@@ -1,4 +1,4 @@
-.PHONY: migrate-up migrate-down migrate-version migrate-force test test-unit check-matrix verify
+.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix verify
 
 N ?= 1
 V ?= 0
@@ -15,6 +15,17 @@ migrate-version:
 
 migrate-force:
 	go run ./cmd/migrate force $(V)
+
+# 000005 迁移演练：造数 → 迁移计时 → 注入失败 → 恢复 → 验收。
+# 只对独立演练库执行（默认 blog_mig005），可用 DRILL_DATABASE_URL 覆盖。
+db-drill:
+	bash scripts/db-drill.sh
+
+# 造 10 万文章 + 20 万评论，供分页/搜索/热门/索引验证。
+# 只对独立测试库执行，必须显式给 SEED_DATABASE_URL。
+seed-large:
+	@test -n "$(SEED_DATABASE_URL)" || (echo "SEED_DATABASE_URL 未设置；请指向独立测试库 blog_test" >&2; exit 1)
+	bash scripts/seed-large.sh "$(SEED_DATABASE_URL)" $(if $(POSTS),$(POSTS),100000) $(if $(COMMENTS),$(COMMENTS),200000)
 
 test:
 	@test -n "$(TEST_DATABASE_URL)" || (echo "TEST_DATABASE_URL 未设置，数据库用例会全部 skip；请指向独立测试库 blog_test" >&2; exit 1)

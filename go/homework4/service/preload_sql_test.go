@@ -11,6 +11,7 @@ import (
 	"blog/db"
 	"blog/migrations"
 	"blog/pkg/logger"
+	"blog/pkg/pagination"
 	"blog/repository"
 
 	"gorm.io/gorm"
@@ -100,7 +101,7 @@ func TestPreloadUserSelectsPublicColumns(t *testing.T) {
 		}
 
 		buf.Reset()
-		if _, err := commentSvc.ListByPost(context.Background(), post.ID); err != nil {
+		if _, err := commentSvc.ListByPost(context.Background(), post.ID, pagination.Normalize(1, 10)); err != nil {
 			t.Fatalf("查询评论失败: %v", err)
 		}
 		assertUserQueryOnlyPublicColumns(t, buf.String())

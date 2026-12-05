@@ -48,10 +48,11 @@ type Handlers struct {
 type Option func(*options)
 
 type options struct {
-	logger   *slog.Logger
-	env      string
-	timeout  time.Duration
-	logQueue *logqueue.Queue
+	logger      *slog.Logger
+	env         string
+	timeout     time.Duration
+	logQueue    *logqueue.Queue
+	rateLimiter *middleware.RateLimiter
 }
 
 // WithLogger 指定访问日志和 panic 日志使用的 logger。
@@ -80,6 +81,13 @@ func WithLogQueue(q *logqueue.Queue) Option {
 func WithRequestTimeout(d time.Duration) Option {
 	return func(o *options) {
 		o.timeout = d
+	}
+}
+
+// WithRateLimiter 只给公开读接口与登录/注册挂限流；不传则不限流。
+func WithRateLimiter(rl *middleware.RateLimiter) Option {
+	return func(o *options) {
+		o.rateLimiter = rl
 	}
 }
 
@@ -123,16 +131,20 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 
 	// 所有业务接口统一挂在 /api/v1 下，handler 内只写相对路径。
 	v1 := r.Group("/api/v1")
-	// 公开组：就是 v1 本身，不加额外中间件
+	// 公开组：公开读接口与登录/注册，按 IP 限流。
 	public := v1
+	if o.rateLimiter != nil {
+		public = v1.Group("", o.rateLimiter.Middleware())
+	}
 
-	// 受保护组：前缀还是 /api/v1，但额外挂上鉴权中间件
+	// 受保护组：前缀还是 /api/v1，但额外挂上鉴权中间件。
+	// 受保护写接口不挂限流，避免已登录用户被误伤。
 	protected := v1.Group("", middleware.RequireAuth(db, jwtSecret))
 
 	// 路由由各 handler 自己声明，router 只负责分组和中间件。
-	// 健康检查在根路径，免鉴权、不挂 RequireAuth。
+	// 健康检查在根路径，免鉴权、不限流。
 	h.Health.HealthRoutes(r)
-	h.Auth.AuthRoutes(v1)
+	h.Auth.AuthRoutes(public)
 	h.Post.PostRoutes(public, protected)
 	h.Comment.CommentRoutes(public, protected)
 

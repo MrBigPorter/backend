@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"blog/pkg/requestid"
 	"blog/pkg/response"
 
 	"github.com/gin-gonic/gin"
@@ -90,5 +91,55 @@ func TestWriteSkipsSecondWrite(t *testing.T) {
 	}
 	if got.Code != 0 {
 		t.Errorf("code = %d，期望 0（第一次 Ok 的响应）", got.Code)
+	}
+}
+
+// 429 响应：状态码、业务码、消息、Retry-After 与 request_id 都要正确。
+func TestTooManyRequestsWrites429(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/limited", func(c *gin.Context) {
+		requestid.SetGin(c, "req-429")
+		response.TooManyRequests(c, "请求过于频繁，请稍后再试", 3)
+	})
+
+	w := doGet(r, "/limited")
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("状态码 = %d，期望 429", w.Code)
+	}
+	if got := w.Header().Get("Retry-After"); got != "3" {
+		t.Errorf("Retry-After = %q，期望 \"3\"", got)
+	}
+
+	var got struct {
+		Code      int    `json:"code"`
+		Message   string `json:"message"`
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v，body=%q", err, w.Body.String())
+	}
+	if got.Code != 42900 {
+		t.Errorf("code = %d，期望 42900", got.Code)
+	}
+	if got.Message != "请求过于频繁，请稍后再试" {
+		t.Errorf("message = %q", got.Message)
+	}
+	if got.RequestID != "req-429" {
+		t.Errorf("request_id = %q，期望 req-429", got.RequestID)
+	}
+}
+
+// retryAfter < 1 时兜底为 1 秒。
+func TestTooManyRequestsClampsRetryAfter(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/limited", func(c *gin.Context) {
+		response.TooManyRequests(c, "限流", 0)
+	})
+
+	w := doGet(r, "/limited")
+	if got := w.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("Retry-After = %q，期望 \"1\"", got)
 	}
 }

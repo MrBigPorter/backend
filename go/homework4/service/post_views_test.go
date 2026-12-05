@@ -24,6 +24,7 @@ import (
 
 	"blog/models"
 	"blog/pkg/counter"
+	"blog/pkg/pagination"
 	"blog/repository"
 )
 
@@ -89,10 +90,10 @@ func TestPublicGetCountsViewAndIncludesPending(t *testing.T) {
 	if _, err := svc.GetMine(context.Background(), user.ID, post.ID); err != nil {
 		t.Fatalf("作者详情失败: %v", err)
 	}
-	if _, err := svc.List(context.Background()); err != nil {
+	if _, err := svc.List(context.Background(), "", pagination.Normalize(1, 10)); err != nil {
 		t.Fatalf("公开列表失败: %v", err)
 	}
-	if _, err := svc.ListMine(context.Background(), user.ID); err != nil {
+	if _, err := svc.ListMine(context.Background(), user.ID, pagination.Normalize(1, 10)); err != nil {
 		t.Fatalf("作者列表失败: %v", err)
 	}
 	if got := views.Pending(post.ID); got != 2 {

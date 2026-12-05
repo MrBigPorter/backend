@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"testing"
 	"time"
 
@@ -44,6 +45,78 @@ func TestBuildWiresDependencies(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("/healthz status = %d, want 200", rec.Code)
+	}
+}
+
+// 重复关闭必须幂等：日志队列只排空一次，limiter/cache 各自可重复 Close，
+// sqlDB.Close 第二次也不应 panic。关闭顺序里的 drainLogs 会先被 Run 调一次。
+func TestDepsCloseTwiceNoPanic(t *testing.T) {
+	dsn := testDSNWithSchema(t, true)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	cfg := &config.Config{
+		Env:                  "prod",
+		DatabaseURL:          dsn,
+		JWTSecret:            "test-secret",
+		RequestTimeout:       3 * time.Second,
+		LogQueueSize:         8,
+		RateLimitEnabled:     true,
+		RateLimitRPS:         1,
+		RateLimitBurst:       1,
+		RateLimitIdleSeconds: 60,
+	}
+
+	d, err := build(cfg, log, slog.LevelInfo)
+	if err != nil {
+		t.Fatalf("build() error = %v", err)
+	}
+
+	// 模拟 Run 的收尾：先显式排空，再由 close 收尾；第二次 close 仍应安全。
+	d.drainLogs(log)
+	d.close(log)
+	d.close(log)
+}
+
+// 关闭后后台 goroutine 必须退出：限流器的 cleanupLoop、日志队列 worker、
+// 数据库连接池的维护 goroutine 都应在 close 返回后结束。
+// 没有引入 goleak，用粗粒度 goroutine 计数 + 轮询等待做等价验证。
+func TestDepsCloseStopsBackgroundGoroutines(t *testing.T) {
+	dsn := testDSNWithSchema(t, true)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	cfg := &config.Config{
+		Env:                  "prod",
+		DatabaseURL:          dsn,
+		JWTSecret:            "test-secret",
+		RequestTimeout:       3 * time.Second,
+		LogQueueSize:         8,
+		RateLimitEnabled:     true,
+		RateLimitRPS:         1,
+		RateLimitBurst:       1,
+		RateLimitIdleSeconds: 60,
+	}
+
+	baseline := runtime.NumGoroutine()
+	d, err := build(cfg, log, slog.LevelInfo)
+	if err != nil {
+		t.Fatalf("build() error = %v", err)
+	}
+	if got := runtime.NumGoroutine(); got <= baseline {
+		t.Fatalf("build 后 goroutine 数未增加：baseline=%d now=%d，测试失去意义", baseline, got)
+	}
+
+	d.drainLogs(log)
+	d.close(log)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if got := runtime.NumGoroutine(); got <= baseline {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("close 后 goroutine 未退出：baseline=%d now=%d", baseline, runtime.NumGoroutine())
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

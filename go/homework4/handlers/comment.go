@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"blog/pkg/logger"
+	"blog/pkg/pagination"
 	"blog/pkg/response"
 	"blog/service"
 	"errors"
@@ -74,8 +75,14 @@ func (h *CommentHandler) List(c *gin.Context) {
 		response.BadRequest(c, "参数不合法")
 		return
 	}
+	// 分页参数：非法直接 400，不查库
+	params, err := parsePage(c)
+	if err != nil {
+		response.BadRequest(c, "参数不合法")
+		return
+	}
 	// 调用service.ListByPost
-	comments, err := h.comment.ListByPost(c.Request.Context(), uint(id))
+	page, err := h.comment.ListByPost(c.Request.Context(), uint(id), params)
 	if err != nil {
 		if errors.Is(err, service.ErrPostNotFound) {
 			response.NotFound(c, "文章不存在")
@@ -85,8 +92,13 @@ func (h *CommentHandler) List(c *gin.Context) {
 		respondInternal(c, err, "服务器内部错误")
 		return
 	}
-	// 返回结果
-	response.Ok(c, toCommentResponses(comments))
+	// 六字段信封：items 为评论 DTO 数组
+	response.Ok(c, newPageResponse(pagination.Page[commentResponse]{
+		Items: toCommentResponses(page.Items),
+		Total: page.Total,
+		Page:  page.Page,
+		Size:  page.Size,
+	}))
 }
 
 // 删除评论

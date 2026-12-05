@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"blog/models"
+	"blog/pkg/pagination"
 	"blog/repository"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -73,23 +74,28 @@ func mapCommentCreateError(err error) error {
 	return err
 }
 
-// 返回文章下已通过的评论
-func (s *CommentService) ListByPost(ctx context.Context, postID uint) ([]models.Comment, error) {
+// 返回文章下已通过的评论（分页）
+func (s *CommentService) ListByPost(ctx context.Context, postID uint, params pagination.Params) (pagination.Page[models.Comment], error) {
 	// 查找文章 -> 不存在/未发布/已删除 -> 404，内部报错
 	if _, err := s.posts.FindPublishedByID(ctx, postID); err != nil {
 		//文章不存在
 		if errors.Is(err, repository.ErrNotFound) {
-			return nil, ErrPostNotFound
+			return pagination.Page[models.Comment]{}, ErrPostNotFound
 		}
-		return nil, fmt.Errorf("query post: %w", err)
+		return pagination.Page[models.Comment]{}, fmt.Errorf("query post: %w", err)
 	}
 	// 查找 comment：过滤 approved、按 created_at 正序、软删除排除都在 repository 里；
 	// 无数据时返回非 nil 空切片，JSON 才是 []。
-	comments, err := s.comments.ListApprovedByPost(ctx, postID)
+	comments, total, err := s.comments.ListApprovedByPost(ctx, postID, params.Limit, params.Offset)
 	if err != nil {
-		return nil, fmt.Errorf("query comments: %w", err)
+		return pagination.Page[models.Comment]{}, fmt.Errorf("query comments: %w", err)
 	}
-	return comments, nil
+	return pagination.Page[models.Comment]{
+		Items: comments,
+		Total: total,
+		Page:  params.Page,
+		Size:  params.Size,
+	}, nil
 }
 
 // 删除评论

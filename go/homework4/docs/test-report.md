@@ -895,3 +895,251 @@ FAIL limit=2 未生效（返回 10 条，等于全量 10）
 | 缓存降级 | 未引入缓存；浏览量计数是进程内聚合后批量落库，不是缓存层 |
 | SSRF / 命令注入 | 没有 URL 抓取、shell 调用、文件路径拼接等入口 |
 | SQL 注入 | **适用**，由 6.13 覆盖：注入 payload 作 title/status/id 均按业务错误处理，表结构不变，不列入不适用清单 |
+
+## 十六、迭代 3：singleflight 合并前后对比（2026-12-05）
+
+目的：在接入 6.10 之前先固定「没有 singleflight」的基线，再用隔离 demo 验证「有 singleflight」的效果，形成可复测的对照。
+
+- 环境：macOS (arm64) / Go 1.27.4 / PostgreSQL 18.7（Docker，宿主端口 5433）
+- 测试库：独立 `blog_test`，不触碰开发库
+- 场景：50 个并发请求同一个不存在的 ID（`999999`），统计 `posts` 表查询次数
+
+### 16.1 基线：当前 service 未接入 singleflight
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  go test ./service -run '^TestCachePenetrationConcurrentSameID$' -v -count=1
+```
+
+```text
+=== RUN   TestCachePenetrationConcurrentSameID
+    post_cache_penetration_burst_test.go:105: 同 ID 并发穿透：50 个请求，数据库 posts 查询 50 次
+    post_cache_penetration_burst_test.go:107: 数据库查询 50 次，期望合并为 1 次（singleflight）
+--- FAIL: TestCachePenetrationConcurrentSameID (0.08s)
+FAIL
+```
+
+| 指标 | 实测 | 期望 | 结果 |
+|---|---|---|---|
+| 数据库查询次数 | 50 | 1 | FAIL（符合当前未接入的现状） |
+
+### 16.2 隔离 demo：接入 `x/sync/singleflight` 后
+
+demo 位于 `/tmp/sfdemo2`，不入库；50 并发，每次回源模拟 50ms。
+
+```text
+不用 singleflight：50 个并发 -> 查库 50 次，耗时 51ms
+同 key 合并：      50 个并发 -> 查库 1 次（50 个等待者共享结果），耗时 51ms
+不同 key：        50 个并发 -> 查库 50 次，耗时 51ms
+```
+
+| 场景 | 数据库查询次数 | 耗时 | 说明 |
+|---|---|---|---|
+| 不用 singleflight | 50 | 51ms | 基线 |
+| 同 key + singleflight | 1 | 51ms | 合并生效 |
+| 不同 key + singleflight | 50 | 51ms | key 不同，合并不发生 |
+
+### 16.3 接入 service 后实测（6.10 完成后）
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  go test ./service -run 'TestCachePenetrationConcurrentSameID' -race -v -count=1
+```
+
+```text
+=== RUN   TestCachePenetrationConcurrentSameID
+    post_cache_penetration_burst_test.go:105: 同 ID 并发穿透：50 个请求，数据库 posts 查询 1 次
+--- PASS: TestCachePenetrationConcurrentSameID (0.05s)
+```
+
+| 指标 | 接入前 | 接入后 | 期望 |
+|---|---|---|---|
+| 数据库查询次数 | 50 | **1** | 1 |
+
+全量 service `-race` 通过（`ok blog/service 24.8s`）。
+
+### 16.4 对比结论
+
+- 同一个 ID：**50 次 → 1 次**，数据库负载降下来。
+- 耗时仍是 51ms：singleflight 不减少等待时间（请求本来就并行），只减少回源次数。
+- 不同 ID：仍是 **50 次**，singleflight 挡不住随机 ID；那部分要靠布隆过滤器（6.11）和限流（7.x）。
+
+## 十七、迭代 3：布隆过滤器前后对比（2026-12-05）
+
+目的：用同一批「1000 个不同的不存在 ID」对比开/关布隆过滤器的数据库访问次数。测试用 `fakeFilter` 隔离 service 逻辑；真实布隆的位数组行为另由 `pkg/bloom` 的 4 个用例覆盖。
+
+- 环境与测试库同第十六节
+- 场景：1000 个并发请求，每个请求一个不同的、不存在的 ID（`9_000_000` 起）
+
+### 17.1 没有布隆：1000 个不同 ID
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  go test ./service -run '^TestCachePenetrationManyDistinctIDs$' -v -count=1
+```
+
+```text
+=== RUN   TestCachePenetrationManyDistinctIDs
+    post_cache_penetration_burst_test.go:64: 不同 ID 并发穿透：1000 个请求，数据库 posts 查询 1000 次
+--- PASS: TestCachePenetrationManyDistinctIDs (0.17s)
+```
+
+这是缓存的结构性边界：每个 ID 都是首次 miss，负缓存挡不住。
+
+### 17.2 有布隆：同样的 1000 个不同 ID
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  go test ./service -run '^TestCachePenetrationManyDistinctIDsWithFilter$' -v -count=1
+```
+
+```text
+=== RUN   TestCachePenetrationManyDistinctIDsWithFilter
+    post_cache_penetration_burst_test.go:147: 不同 ID + 布隆：1000 个请求，数据库查询 0 次，缓存 gets=0 sets=0 dels=0
+--- PASS: TestCachePenetrationManyDistinctIDsWithFilter (0.04s)
+```
+
+### 17.3 对比
+
+| 场景 | 请求数 | 数据库查询 | 缓存访问（get/set/del） | 结果 |
+|---|---|---|---|---|
+| 无布隆，1000 个不同 ID | 1000 | 1000 | 0 / 0 / 0 | 基线 |
+| 有布隆，1000 个不同 ID | 1000 | **0** | 0 / 0 / 0 | 全部在 service 层被拒 |
+| 有布隆，误判放行（`TestGetFilterStalePositiveFallsThrough`） | 1 | 1 | 走缓存后回源 | 结果仍为 404，正确 |
+| 有布隆，单 ID 拒绝（`TestGetFilterRejectsMissingID`） | 1 | 0 | 0 / 0 / 0 | 404 |
+
+补充数据：`pkg/bloom` 在 1 万 ID、1% 目标误判率下实测误判 99/10000 = 0.99%，无假阴性；并发 `Add`/`Test` 在 `-race` 下通过。
+
+结论：布隆把「1000 个不同 ID → 1000 次查库」压到 **0 次**，且不碰缓存。代价是启动时全量加载 ID、新建/发布后补 `Add`；它只适用于单实例，多实例会因看不到其他实例的发布而误拒。
+
+## 十八、迭代 3 不适用项（9.10）
+
+以下项目在迭代 3 的代码与部署形态下不适用；**没有运行对应的容量或故障 probe**，只记录原因与留待的迭代，避免把「未实现」写成「已验证」。
+
+| 项 | 不适用原因 | 留待 |
+|---|---|---|
+| 分布式锁 | 当前是单实例部署。同一 ID 的并发回源由进程内 `singleflight` 合并；写路径的正确性由数据库唯一约束、条件更新与事务保证，不依赖跨进程锁。多实例时 `singleflight` 只能合并本实例请求，需要 Redis 锁或 `SET NX` 才能避免跨实例重复回源。 | 多实例部署时（迭代 4 及以后）引入 |
+| 消息队列 | 系统没有跨服务的异步事件：缓存失效在写请求内同步 `DEL`；浏览量是进程内计数 + 每 5s 批量落库；评论审核（迭代 4）也只需单库事务。引入 MQ 会增加投递、幂等、积压与运维成本，当前没有消费者。 | 出现异步通知、审核回调或跨服务事件时 |
+| 跨实例缓存一致性 | 迭代 3 只运行一个应用实例，写后 `DEL` 能覆盖本实例的读路径；多实例下别的实例仍可能读到旧缓存，直到 TTL（60s + 0–15s 抖动）过期。当前不实现 Redis Pub/Sub 失效广播或版本号。 | 多实例部署时 |
+| 多机房 | 本地/单区域部署，PostgreSQL 与 Redis 都是单点；没有跨机房复制、就近读或冲突合并的需求。跨机房会引入复制延迟与「读己之写」问题，超出本迭代范围。 | 多区域部署时 |
+| 缓存预热 | 详情缓存采用 cache-aside，首次请求回源并回填即可；热门列表直接查库（`idx_posts_hot`，10 万行实测 2ms），没有必须在启动时预热的强热点。预热需要额外维护「哪些 key 值得预热」和启动失败降级，当前收益不足。 | 出现稳定热点或冷启动 SLA 时 |
+| UV 去重 | `view_count` 统计的是浏览量（PV）：同一用户/同一 IP 重复访问都会累加，没有按用户或 IP 去重。去重需要 Redis `HyperLogLog`/集合或布隆过滤器，并处理跨天窗口与内存上限，属于独立功能。 | 产品需要 UV 指标时（迭代 4 及以后） |
+
+以上均不进入七行测试矩阵的「覆盖」；对应能力未实现，因此也不存在可复现的 probe 数字。
+
+## 十九、迭代 3 集成验收（9.1–9.11，2026-12-05）
+
+环境：macOS (arm64) / Go 1.27.4 / PostgreSQL 18.7（Docker，宿主端口 5433）/ Redis 7（Docker，宿主端口 6380）。所有数据库用例只连独立 `blog_test`；容量与迁移演练使用一次性库 `blog_mig005`、`blog_mig_empty`；probe 使用一次性 `JWT_SECRET`，不读取 `.env` 中的真实密钥。
+
+### 19.1 全量自动化回归
+
+```bash
+# 只传 TEST_DATABASE_URL，不要把 .env 整个 source 进测试进程
+# （CONFIG_ENV 等变量会覆盖 config 测试的期望）
+TEST_DATABASE_URL='postgres://blog:<password>@localhost:5433/blog_test?sslmode=disable' \
+  make test
+```
+
+```text
+ok  blog/config 1.484s
+ok  blog/db 3.156s
+ok  blog/handlers 84.687s
+ok  blog/internal/app 7.242s
+ok  blog/middleware 7.399s
+ok  blog/migrations 4.943s
+ok  blog/models 3.809s
+ok  blog/pkg/bloom 4.242s
+ok  blog/pkg/cache 4.379s
+ok  blog/pkg/counter 3.118s
+ok  blog/pkg/logger 1.373s
+ok  blog/pkg/logqueue 1.412s
+ok  blog/pkg/pagination 1.301s
+ok  blog/pkg/response 1.423s
+ok  blog/pkg/token 1.620s
+ok  blog/repository 11.295s
+ok  blog/router 1.800s
+ok  blog/service 33.820s
+```
+
+`go build ./...`、`go vet ./...` 均无输出（通过）。
+
+### 19.2 并发分页/写入与并发详情
+
+| 用例 | 场景 | 实测 |
+|---|---|---|
+| `TestConcurrentPaginationAndWrites` | 10 读协程 × 20 轮翻页 + 100 写协程（34 创建/33 发布/33 删除）同屏障起跑 | PASS（1.74s，`-race`）；收尾公开 `total=53`、作者 `total=87`，无丢写、无复活 |
+| `TestCacheConcurrentReadsAndUpdate` | 50 读协程 × 20 次读 + 1 次更新 | PASS（0.26s，`-race`）；只读到旧/新标题，`view_count` 不回退 |
+
+### 19.3 10 万数据容量与接口耗时（9.3）
+
+数据：`100000 posts / 200000 comments`（`scripts/seed-large.sh`），`ANALYZE` 后执行 `EXPLAIN (ANALYZE, BUFFERS)`。
+
+| 查询 | 实际计划/索引 | 耗时 |
+|---|---|---|
+| 热门 `ORDER BY view_count DESC, id DESC LIMIT 20` | `idx_posts_hot` | 0.096ms |
+| 标题搜索 `ILIKE '%...%'` | `Bitmap Index Scan on idx_posts_title_trgm` + 10 行 Sort | 5.856ms |
+| 评论基线（每篇 2 条） | `idx_comments_post_id` + 小 Sort | 0.082ms |
+| 公开列表（10% published 分布探针） | `idx_posts_status_created_at_id` | 0.045ms |
+| 作者列表（5000 篇归属临时作者） | `idx_posts_user_id_created_at_id` | 0.024ms |
+| 评论列表（2 万条集中到一篇） | `idx_comments_post_status_created_id` | 0.018ms |
+
+基线分布（90% published、单一作者拥有全部文章）下，规划器选择更便宜的 `idx_posts_created_at_id` 有序扫描，不是索引失效；分布探针在事务内改数据并 `ANALYZE` 后 `ROLLBACK`，证明三份复合/部分索引在选择性足够时生效。
+
+接口实测（字节 / 耗时）：公开列表 2173B/13ms、深页 `page=5000` 2273B/17ms、`page=9000` 2274B/30ms、搜索 2263B/9ms、热门 2213B/2ms、作者列表 2171B/9ms、评论 423B/21ms。响应体只含列表列，不随 `total` 线性增长。
+
+无 N+1：一次 `size=50` 公开列表只产生 3 条 SQL（posts count、1 条 users、posts 列表），没有逐条查作者。
+
+### 19.4 搜索、缓存、限流对抗（9.4–9.6）
+
+- 搜索：`%`、`_`、`\` 按字面量匹配；`' OR 1=1 --` 不改变表；大小写不敏感；草稿/软删排除；空 `q` 不过滤；200 rune 可搜、201 拒绝；NUL 与非法 UTF-8 在查库前返回 400/`40000`。
+- 缓存：首次 miss/二次 hit、写后失效、负缓存后发布、Redis 故障降级、损坏 JSON 按 miss 回库、50×20 并发读全部 PASS；地址为空或 Ping 失败时启动降级。
+- 限流：同 IP burst+1 → 429/`42900` + `Retry-After`；55 并发恰好 5 个 200、50 个 429；等待 `Retry-After` 后恢复 200；IP 间独立；受保护写、OPTIONS、`/healthz` 不受限；开关关闭后无 429。
+
+### 19.5 进程生命周期（9.7）
+
+真实进程 probe：锁住 `posts` 让列表请求阻塞 → 发 SIGTERM → 进程仍存活且新连接被拒绝（监听已关闭，`Shutdown` 等待在途请求）→ 释放锁后请求返回 **200**，退出码 0，端口释放，无 panic，日志顺序为「收到退出信号，开始优雅关闭」→「server 已退出」。
+
+关闭路径覆盖：HTTP Shutdown → 排空访问日志 → 停浏览量 ticker 并 `FlushAllViews` → limiter `Close` → Redis `Close` → `sqlDB.Close`。`TestDepsCloseStopsBackgroundGoroutines` 断言 build 后 goroutine 增加，`close` 后 3s 内回落到基线；`TestDepsCloseTwiceNoPanic` 验证重复 `Close()`。
+
+### 19.6 迁移生命周期（9.8）
+
+| 场景 | 结果 |
+|---|---|
+| 空库全量 up（`blog_mig_empty`） | 238ms，`version=5 dirty=false`，三索引 `indisvalid=true` |
+| 10 万行 4→5（`blog_mig005`） | 676ms，三索引 `indisvalid=true` |
+| down 1 | `version=4 dirty=false`，`pg_trgm=1`（扩展保留），三索引 0 份，行数仍 `100300/200000` |
+| 再 up | `version=5 dirty=false`，三索引 `true`，行数不变 |
+| 100ms 语句超时中断 `CONCURRENTLY` | 迁移失败，状态 `5\|t`，`idx_posts_title_trgm=f` |
+| 按 runbook 3.2 恢复 | `DROP INDEX CONCURRENTLY` + `migrate force 4` + `up` → `5\|f`，三索引 `true`，行数不变 |
+
+### 19.7 观测链路（9.9）
+
+固定 `X-Request-ID` 打四类请求，响应头、响应体、访问日志、SQL/错误日志使用同一个 ID：
+
+| 场景 | 结果 |
+|---|---|
+| 正常分页 `obs-normal-1` | 200；头/体一致；`http_request` INFO |
+| 缓存故障 `obs-cache-1`（真停 Redis） | 200 降级查库；`WARN 缓存操作失败` 带 `request_id`、`op`、`post_id`、`err`；无正文 |
+| 非法分页 `obs-400-1`（`page=abc`） | 400/`40000`；头/体一致；访问日志 WARN |
+| 触发限流 `obs-429-1` | 429/`42900`，`Retry-After=1000`；头/体一致；访问日志 WARN |
+
+`sensitive_hits=0`（无 password/`JWT_SECRET`/正文标题）。缓存告警原先不带 `request_id`，本轮改为优先使用 context 中的请求级 logger，并由 `TestCacheWarnHasNoContent` 回归。
+
+### 19.8 不适用项
+
+分布式锁、MQ、跨实例缓存一致性、多机房、缓存预热、UV 去重均未实现，原因与留待迭代见第十八节；没有对应的 probe 数字。
+
+### 19.9 已知边界
+
+| 边界 | 说明 |
+|---|---|
+| OFFSET 深分页 | `page/size` 底层仍是 `OFFSET`；10 万行 `page=9000` 实测 30ms，数据再大或页更深会线性变慢。游标分页留待后续迭代。 |
+| 热门近似排序 | `/posts/hot` 直接按 `view_count` 排序；浏览量每 5s 批量落库，最多 5s 延迟，且不是实时 UV。 |
+| 限流单实例 | 令牌桶在进程内存，多实例各算各的；按 IP 限流对 NAT/代理后的共享出口 IP 不精确。 |
+| 布隆单实例 | 启动全量载入已发布 ID；多实例看不到其他实例新发布的文章，会误拒，多实例部署需关闭或跨实例同步。 |
+| 缓存为加速层 | Redis 故障时全部请求回源；详情缓存 TTL 60s + 0–15s 抖动，写后 `DEL` 只覆盖本实例。 |
+| 迁移 down 有损 | `000004` down 会物理删除已软删文章并丢三列数据；`000005` down 只删索引、保留扩展。 |
+
+### 19.10 结论
+
+迭代 3 的分页、索引、缓存、限流、布隆与观测链路均通过自动化与真实进程/真实数据库 probe；并发、10 万数据、进程被 SIGTERM、迁移中断恢复四类场景有可复现输出。剩余边界已登记，不把未实现能力写成已验证。

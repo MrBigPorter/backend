@@ -114,6 +114,90 @@ func indexExists(t *testing.T, conn *gorm.DB, table, index string) bool {
 	return n == 1
 }
 
+func indexIsValid(t *testing.T, conn *gorm.DB, index string) bool {
+	t.Helper()
+
+	var valid bool
+	err := conn.Raw(`
+		SELECT indisvalid FROM pg_index
+		WHERE indexrelid = to_regclass(?)`, testSchema+"."+index).Scan(&valid).Error
+	if err != nil {
+		t.Fatalf("查询索引 %s 有效性失败: %v", index, err)
+	}
+	return valid
+}
+
+func indexDefinition(t *testing.T, conn *gorm.DB, index string) string {
+	t.Helper()
+
+	var def string
+	err := conn.Raw(`SELECT pg_get_indexdef(to_regclass(?))`, testSchema+"."+index).Scan(&def).Error
+	if err != nil {
+		t.Fatalf("查询索引 %s 定义失败: %v", index, err)
+	}
+	return def
+}
+
+func extensionExists(t *testing.T, conn *gorm.DB, name string) bool {
+	t.Helper()
+
+	var n int64
+	err := conn.Raw(`SELECT count(*) FROM pg_extension WHERE extname = ?`, name).Scan(&n).Error
+	if err != nil {
+		t.Fatalf("查询扩展 %s 失败: %v", name, err)
+	}
+	return n == 1
+}
+
+// assertQueryIndexes 断言 000005 的三个部分索引存在、indisvalid=true，
+// 且定义里的列、opclass 与 WHERE 条件符合预期。
+func assertQueryIndexes(t *testing.T, conn *gorm.DB) {
+	t.Helper()
+
+	checks := []struct {
+		table      string
+		index      string
+		substrings []string
+	}{
+		{
+			table: "posts",
+			index: "idx_posts_title_trgm",
+			substrings: []string{
+				"USING gin", "gin_trgm_ops", "status = 'published'", "deleted_at IS NULL",
+			},
+		},
+		{
+			table: "posts",
+			index: "idx_posts_hot",
+			substrings: []string{
+				"view_count DESC", "id DESC", "status = 'published'", "deleted_at IS NULL",
+			},
+		},
+		{
+			table: "comments",
+			index: "idx_comments_post_status_created_id",
+			substrings: []string{
+				"post_id", "status", "created_at", "id", "deleted_at IS NULL",
+			},
+		},
+	}
+
+	for _, c := range checks {
+		if !indexExists(t, conn, c.table, c.index) {
+			t.Fatalf("缺少索引 %s", c.index)
+		}
+		if !indexIsValid(t, conn, c.index) {
+			t.Fatalf("索引 %s 的 indisvalid=false", c.index)
+		}
+		def := indexDefinition(t, conn, c.index)
+		for _, want := range c.substrings {
+			if !strings.Contains(def, want) {
+				t.Fatalf("索引 %s 定义缺少 %q，实际: %s", c.index, want, def)
+			}
+		}
+	}
+}
+
 func assertTables(t *testing.T, conn *gorm.DB, want map[string]bool) {
 	t.Helper()
 
@@ -340,17 +424,17 @@ func insertUser(t *testing.T, conn *gorm.DB, username string) uint {
 }
 
 // TestMigrationUpDownUp 走一次完整生命周期：
-// up 建全表/索引/生命周期列 → down 1 回滚 000004 → up 恢复；
-// down 2 再回滚 000003 → up 恢复。
+// up 建全表/索引/生命周期列/查询索引 → down 1 回滚 000005 → up 恢复；
+// down 2 回滚 000005 + 000004 → down 1 回滚 000003 → up 恢复。
 func TestMigrationUpDownUp(t *testing.T) {
 	dsn := setupMigrationSchema(t)
 	conn := openScopedDB(t, dsn)
 
-	// 1. up：四个版本都执行，版本应为 4。
+	// 1. up：五个版本都执行，版本应为 5。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 4)
+	assertVersion(t, dsn, 5)
 	assertTables(t, conn, map[string]bool{
 		"users":    true,
 		"posts":    true,
@@ -358,13 +442,41 @@ func TestMigrationUpDownUp(t *testing.T) {
 	})
 	assertCommentsSchema(t, conn)
 	assertPostsLifecycleSchema(t, conn)
+	assertQueryIndexes(t, conn)
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
 		t.Fatal("up 后缺少索引 idx_posts_created_at_id")
 	}
 
-	// 2. down 1：只回滚 000004，生命周期列/CHECK/索引删除，表和数据保留。
+	// 2. down 1：只回滚 000005，三个查询索引删除，扩展保留。
 	if err := migrations.Down(dsn, 1); err != nil {
-		t.Fatalf("回滚 000004 失败: %v", err)
+		t.Fatalf("回滚 000005 失败: %v", err)
+	}
+	assertVersion(t, dsn, 4)
+	for _, idx := range []string{
+		"idx_posts_title_trgm",
+		"idx_posts_hot",
+		"idx_comments_post_status_created_id",
+	} {
+		if indexExists(t, conn, "posts", idx) || indexExists(t, conn, "comments", idx) {
+			t.Fatalf("down 1 后索引 %s 仍然存在", idx)
+		}
+	}
+	if !extensionExists(t, conn, "pg_trgm") {
+		t.Fatal("down 1 删除了 pg_trgm 扩展，期望保留")
+	}
+	// 000004 的结构与索引不受影响。
+	assertPostsLifecycleSchema(t, conn)
+
+	// 3. 再 up：000005 恢复，索引重新有效。
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("重新 up 失败: %v", err)
+	}
+	assertVersion(t, dsn, 5)
+	assertQueryIndexes(t, conn)
+
+	// 4. down 2：先回滚 000005，再回滚 000004，版本回到 3。
+	if err := migrations.Down(dsn, 2); err != nil {
+		t.Fatalf("回滚两步失败: %v", err)
 	}
 	assertVersion(t, dsn, 3)
 	assertTables(t, conn, map[string]bool{
@@ -374,49 +486,48 @@ func TestMigrationUpDownUp(t *testing.T) {
 	})
 	for _, col := range []string{"status", "view_count", "deleted_at"} {
 		if columnExists(t, conn, "posts", col) {
-			t.Fatalf("down 1 后 posts.%s 仍然存在", col)
+			t.Fatalf("down 2 后 posts.%s 仍然存在", col)
 		}
 	}
 	for _, idx := range []string{
 		"idx_posts_status_created_at_id",
 		"idx_posts_user_id_created_at_id",
 		"idx_posts_deleted_at",
+		"idx_posts_title_trgm",
+		"idx_posts_hot",
 	} {
 		if indexExists(t, conn, "posts", idx) {
-			t.Fatalf("down 1 后索引 %s 仍然存在", idx)
+			t.Fatalf("down 2 后索引 %s 仍然存在", idx)
 		}
 	}
-	// 000003 的索引不受 000004 down 影响。
+	if indexExists(t, conn, "comments", "idx_comments_post_status_created_id") {
+		t.Fatal("down 2 后评论查询索引仍然存在")
+	}
+	// 000003 的索引不受 000005/000004 down 影响。
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
-		t.Fatal("down 1 误删了 idx_posts_created_at_id")
+		t.Fatal("down 2 误删了 idx_posts_created_at_id")
 	}
 
-	// 3. 再 up：结构恢复。
-	if err := migrations.Up(dsn); err != nil {
-		t.Fatalf("重新 up 失败: %v", err)
-	}
-	assertVersion(t, dsn, 4)
-	assertPostsLifecycleSchema(t, conn)
-
-	// 4. down 2：先回滚 000004，再回滚 000003。
-	if err := migrations.Down(dsn, 2); err != nil {
-		t.Fatalf("回滚两步失败: %v", err)
+	// 5. down 1：回滚 000003，版本回到 2。
+	if err := migrations.Down(dsn, 1); err != nil {
+		t.Fatalf("回滚 000003 失败: %v", err)
 	}
 	assertVersion(t, dsn, 2)
 	if indexExists(t, conn, "posts", "idx_posts_created_at_id") {
-		t.Fatal("down 2 后索引 idx_posts_created_at_id 仍然存在")
+		t.Fatal("down 1 后索引 idx_posts_created_at_id 仍然存在")
 	}
 
-	// 5. 最后再 up，恢复全量结构。
+	// 6. 最后再 up，恢复全量结构。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("最后 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 4)
+	assertVersion(t, dsn, 5)
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
 		t.Fatal("重新 up 后索引 idx_posts_created_at_id 没有恢复")
 	}
 	assertCommentsSchema(t, conn)
 	assertPostsLifecycleSchema(t, conn)
+	assertQueryIndexes(t, conn)
 }
 
 // TestMigration000004Backfill 验证存量回填和新行默认值：
@@ -428,9 +539,9 @@ func TestMigration000004Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	// 退掉 000004，回到「没有 status 列」的版本 3。
-	if err := migrations.Down(dsn, 1); err != nil {
-		t.Fatalf("回滚 000004 失败: %v", err)
+	// 退掉 000005 和 000004，回到「没有 status 列」的版本 3。
+	if err := migrations.Down(dsn, 2); err != nil {
+		t.Fatalf("回滚 000005/000004 失败: %v", err)
 	}
 	assertVersion(t, dsn, 3)
 
@@ -530,8 +641,8 @@ func TestMigration000004DownIsLossy(t *testing.T) {
 		t.Fatalf("软删除文章失败: %v", err)
 	}
 
-	if err := migrations.Down(dsn, 1); err != nil {
-		t.Fatalf("回滚 000004 失败: %v", err)
+	if err := migrations.Down(dsn, 2); err != nil {
+		t.Fatalf("回滚 000005/000004 失败: %v", err)
 	}
 
 	var n int64
@@ -541,4 +652,82 @@ func TestMigration000004DownIsLossy(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("down 后软删文章仍有 %d 行，期望被物理删除", n)
 	}
+}
+
+// TestMigration000005DownKeepsData 000005 的 down 只删三个查询索引：
+// 数据行、000004 的结构与 pg_trgm 扩展都必须保留，再 up 索引恢复有效。
+func TestMigration000005DownKeepsData(t *testing.T) {
+	dsn := setupMigrationSchema(t)
+	conn := openScopedDB(t, dsn)
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行 up 失败: %v", err)
+	}
+	assertVersion(t, dsn, 5)
+	assertQueryIndexes(t, conn)
+
+	userID := insertUser(t, conn, "keep-index-data")
+	var postID uint
+	err := conn.Raw(`
+		INSERT INTO posts (title, content, user_id, status)
+		VALUES ('保留文章', 'x', ?, 'published') RETURNING id`,
+		userID).Scan(&postID).Error
+	if err != nil {
+		t.Fatalf("插入文章失败: %v", err)
+	}
+	if err := conn.Exec(`
+		INSERT INTO comments (content, post_id, user_id)
+		VALUES ('保留评论', ?, ?)`, postID, userID).Error; err != nil {
+		t.Fatalf("插入评论失败: %v", err)
+	}
+
+	type counts struct {
+		Posts    int64
+		Comments int64
+	}
+	queryCounts := func() counts {
+		var c counts
+		err := conn.Raw(`
+			SELECT (SELECT count(*) FROM posts) AS posts,
+			       (SELECT count(*) FROM comments) AS comments`).Scan(&c).Error
+		if err != nil {
+			t.Fatalf("查询行数失败: %v", err)
+		}
+		return c
+	}
+	before := queryCounts()
+
+	if err := migrations.Down(dsn, 1); err != nil {
+		t.Fatalf("回滚 000005 失败: %v", err)
+	}
+	assertVersion(t, dsn, 4)
+
+	for _, idx := range []string{
+		"idx_posts_title_trgm",
+		"idx_posts_hot",
+	} {
+		if indexExists(t, conn, "posts", idx) {
+			t.Fatalf("down 后索引 %s 仍然存在", idx)
+		}
+	}
+	if indexExists(t, conn, "comments", "idx_comments_post_status_created_id") {
+		t.Fatal("down 后评论查询索引仍然存在")
+	}
+	if !extensionExists(t, conn, "pg_trgm") {
+		t.Fatal("down 删除了 pg_trgm 扩展，期望保留")
+	}
+
+	after := queryCounts()
+	if after != before {
+		t.Fatalf("down 后行数变化: before=%+v after=%+v", before, after)
+	}
+
+	// 000004 的结构不受 000005 down 影响。
+	assertPostsLifecycleSchema(t, conn)
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("重新 up 失败: %v", err)
+	}
+	assertVersion(t, dsn, 5)
+	assertQueryIndexes(t, conn)
 }

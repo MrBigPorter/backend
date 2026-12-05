@@ -135,6 +135,65 @@ CREATE INDEX CONCURRENTLY idx_comments_post_status_created_id
 - 关闭顺序保证在途请求仍能读写缓存与数据库，之后才释放依赖。
 - 限流与缓存都实现 `Close()`，重复调用必须安全（测试会覆盖）。
 
+### 11. 详情拦截层与布隆过滤器（6.11）
+
+公开详情是最容易被随机 ID 穿透的入口。单靠缓存与负缓存只能挡住「同一个不存在的 ID 重复访问」，挡不住「每个请求换一个不存在的 ID」。本节先给出企业级参考分层，再说明本项目做到哪几层，最后展开 6.11 的布隆过滤器。
+
+**企业级参考分层（8 层）**：
+
+| 层 | 位置 | 挡什么 | 典型手段 |
+|---|---|---|---|
+| L1 | 边缘 / 网关 | 流量洪峰、恶意来源 | WAF、CDN、网关限流、IP 黑名单 |
+| L2 | 传输层 | 慢连接、超大请求 | `ReadHeaderTimeout`、`ReadTimeout`、`WriteTimeout`、请求体上限 |
+| L3 | 认证授权 | 未登录、越权 | JWT、角色校验、资源归属校验 |
+| L4 | 参数校验 | 非法 ID、超长字符串 | 类型/范围/长度校验，ID 上限 |
+| L5 | 应用限流 | 单 IP / 单账号高频 | 令牌桶、`Retry-After`、429 |
+| L6 | 存在性与缓存 | 不存在的 ID、热点重复读 | 布隆过滤器 → 详情缓存 → 负缓存 → TTL 抖动 |
+| L7 | 并发回源 | 缓存失效瞬间的并发穿透 | singleflight、分布式锁、逻辑过期 |
+| L8 | 数据访问 | 慢查询、连接耗尽 | 连接池上限、索引、查询超时、熔断 |
+
+可观测性（日志、指标、追踪）不单独成层，横切所有层。
+
+**排序原则**：
+
+- 越便宜越靠前：内存判断先于网络，网络先于数据库。
+- 每层回答不同问题：布隆回答「有没有可能」，缓存回答「最近读过没有」，singleflight 回答「是否已有同 key 在查」。
+- 失败方向必须安全：存在性过滤只能「放行 + 多查一次」，不能「误拒真实文章」。
+
+**本项目最终 7 层（代码内 L2–L8）**：
+
+| 层 | 状态 | 落点 |
+|---|---|---|
+| L2 传输与超时 | 已有 | `http.Server` 超时、BodyLimit、Timeout 中间件 |
+| L3 认证授权 | 已有 | JWT + `RequireAuth` + 作者归属校验 |
+| L4 参数校验 | 部分 | `Atoi` + `id <= 0` 返回 400；尚无 ID 上限 |
+| L5 应用限流 | 待做 | 任务 7.x，`middleware/ratelimit.go` |
+| L6 存在性与缓存 | 部分 | 详情缓存/负缓存/抖动已完成（6.5–6.7）；布隆过滤器 6.11 |
+| L7 并发回源 | 待做 | singleflight，任务 6.10 |
+| L8 数据访问 | 已有 | 连接池上限、版本化索引、迁移 |
+
+**布隆过滤器设计（6.11）**：
+
+- `pkg/bloom` 包装 `github.com/bits-and-blooms/bloom/v3`，暴露线程安全的 `New(n uint, p float64)`、`Add(id uint)`、`Test(id uint) bool`。
+- 启动时 `repository.ListPublishedIDs` 全量载入已发布且未删除的 ID；加载失败只 `warn`，过滤器置空，服务照常启动。
+- `PostService.Get` 在读写缓存之前先 `Test`：`false` 直接 `ErrPostNotFound`；`true` 继续缓存 → 负缓存 → 数据库。过滤器为 nil 时整段跳过。
+- `Create` 以 `published` 成功、`Publish` 的「更新成功」「已是发布态」「并发已发布」三个成功分支都 `Add`；草稿不加入。
+- 删除不删位（布隆不支持删除）：残留位只会让已删文章多查一次库，最终仍由数据库返回 404。
+- 误判率默认 1%。内存量级：1 万 ID ≈ 117KB，100 万 ≈ 1.2MB，1000 万 ≈ 12MB。
+- 多实例边界：本实例看不到其他实例的发布事件，会把新文章误判为不存在。因此该过滤器**只在单实例部署启用**；多实例要么关闭，要么后续引入跨实例事件/定期重建，本轮不做。
+
+**暂缓方案**：
+
+| 方案 | 适用场景 | 本轮不做原因 |
+|---|---|---|
+| 分布式锁（Redis） | 多实例共享回源 | 多一次网络往返与锁失效处理，singleflight 已够单实例 |
+| 逻辑过期 | 热点 key 永不过期、异步刷新 | 需要后台刷新与一致性窗口，复杂度高 |
+| 熔断 | 下游持续故障时快速失败 | 当前依赖只有 DB/Redis，已有超时与降级 |
+| 布隆自动重建 | 长时间运行后误判率上升 | 单实例重启即重建，本轮先手动 |
+| 边缘 WAF / CDN | 公网大流量 | 属部署层，不在应用代码范围 |
+
+**现状**：`pkg/bloom` 与 service 的测试已写好（`TestBloomNoFalseNegative`、`TestBloomFalsePositiveRate`、`TestBloomConcurrent`、`TestBloomEmpty`、`TestGetFilterRejectsMissingID`、`TestGetFilterStalePositiveFallsThrough`、`TestPublishAddsToFilter`、`TestCreatePublishedAddsToFilter`、`TestDraftCreateDoesNotAddToFilter`），实现待做，当前为红。
+
 ## Risks / Trade-offs
 
 - **BREAKING 响应结构** → 客户端与既有测试会失败。`docs/api.md` 标 BREAKING，迁移指南给出旧/新结构；先改测试 helper，再改实现。
@@ -143,6 +202,10 @@ CREATE INDEX CONCURRENTLY idx_comments_post_status_created_id
 - **缓存与 flush 的浏览量一致性问题** → 快照不含 `view_count`，命中时读一次 DB 计数，避免响应回退。
 - **写后失效失败** → Redis 删除失败会留下旧快照，最长 75s。记录 warn；TTL 是最后兜底，不把缓存当作强一致存储。
 - **负缓存掩盖新建/发布** → `Publish`/`Create` 后删除 miss key；负缓存 TTL 仅 10s，最坏情况短暂 404。
+- **布隆误判** → 只放行，多查一次库，不影响正确性；误判率按 1% 设计，测试断言 ≤2%。
+- **布隆删除残留** → 位不可删除，已删文章仍可能被判为存在；只会多查一次库，不会返回 200。
+- **布隆多实例不一致** → 其他实例发布后本实例可能误拒真实文章；仅在单实例部署启用，多实例必须关闭或引入跨实例同步。
+- **启动全量载入** → 大表加载慢且占内存；失败只 warn 并降级为不过滤，不阻塞启动。
 - **NAT/代理后共享 IP** → 限流可能误伤同一出口的用户。配额可配置，文档要求正确配置 trusted proxies；不做按用户限流。
 - **多实例限流不共享** → 每个实例独立计算，总配额是实例数倍。非目标，文档写明。
 - **迁移失败留下 invalid 索引** → runbook 提供 `DROP INDEX CONCURRENTLY` + `force 4` + 重跑；迁移测试覆盖 `indisvalid`。

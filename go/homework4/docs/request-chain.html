@@ -1,0 +1,1050 @@
+<title>公开请求拦截链路</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;700;900&family=Space+Grotesk:wght@500;700&display=swap">
+<style>
+  :root {
+    --bg: #f3f5f2;
+    --surface: #ffffff;
+    --surface-2: #e9ede7;
+    --fg: #17211d;
+    --muted: #5b6963;
+    --line: #cbd4cc;
+    --line-strong: #9eaca4;
+    --accent: #0f766e;
+    --accent-soft: #d8efea;
+    --warn: #8a5a00;
+    --warn-soft: #f6e7c8;
+    --danger: #a83226;
+    --danger-soft: #f8e1dc;
+    --code-bg: #eef1ec;
+    --grid: rgba(15, 118, 110, 0.055);
+    --shadow: 0 1px 2px rgba(23, 33, 29, 0.06), 0 18px 40px -26px rgba(23, 33, 29, 0.45);
+    --mono: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+    --sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --display: "Space Grotesk", "Noto Sans SC", sans-serif;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #101513;
+      --surface: #171e1a;
+      --surface-2: #1f2823;
+      --fg: #e6ece7;
+      --muted: #98a69f;
+      --line: #2f3c35;
+      --line-strong: #48594f;
+      --accent: #5eead4;
+      --accent-soft: #12332e;
+      --warn: #f2c66d;
+      --warn-soft: #332a13;
+      --danger: #f2a39a;
+      --danger-soft: #361b18;
+      --code-bg: #1c2520;
+      --grid: rgba(94, 234, 212, 0.05);
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 22px 44px -24px rgba(0, 0, 0, 0.8);
+      color-scheme: dark;
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #101513;
+    --surface: #171e1a;
+    --surface-2: #1f2823;
+    --fg: #e6ece7;
+    --muted: #98a69f;
+    --line: #2f3c35;
+    --line-strong: #48594f;
+    --accent: #5eead4;
+    --accent-soft: #12332e;
+    --warn: #f2c66d;
+    --warn-soft: #332a13;
+    --danger: #f2a39a;
+    --danger-soft: #361b18;
+    --code-bg: #1c2520;
+    --grid: rgba(94, 234, 212, 0.05);
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 22px 44px -24px rgba(0, 0, 0, 0.8);
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background-color: var(--bg);
+    background-image:
+      linear-gradient(var(--grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size: 32px 32px;
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: 15px;
+    line-height: 1.7;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap { max-width: 1120px; margin-inline: auto; }
+
+  a { color: var(--accent); }
+  a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+  code {
+    font-family: var(--mono);
+    font-size: 0.86em;
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 0.08em 0.34em;
+    white-space: nowrap;
+  }
+
+  .hero { padding-block: 64px 40px; }
+
+  .kicker {
+    margin: 0 0 14px;
+    font-family: var(--mono);
+    font-size: 12px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+
+  h1 {
+    margin: 0;
+    font-family: var(--display);
+    font-weight: 700;
+    font-size: clamp(2.2rem, 5.6vw, 3.6rem);
+    line-height: 1.08;
+    letter-spacing: -0.02em;
+    text-wrap: balance;
+  }
+
+  .lede {
+    max-width: 62ch;
+    margin: 20px 0 0;
+    color: var(--muted);
+    font-size: 1.03rem;
+    line-height: 1.8;
+  }
+
+  .lede strong { color: var(--fg); font-weight: 700; }
+
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 26px;
+  }
+
+  .meta span {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    letter-spacing: 0.02em;
+    color: var(--muted);
+    border: 1px solid var(--line);
+    background: var(--surface);
+    border-radius: 999px;
+    padding: 4px 11px;
+  }
+
+  .section { padding-block: 44px; border-top: 1px solid var(--line); }
+
+  .sec-head { display: grid; gap: 6px; margin-bottom: 24px; }
+
+  .sec-label {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+
+  h2 {
+    margin: 0;
+    font-family: var(--display);
+    font-size: clamp(1.35rem, 2.6vw, 1.8rem);
+    line-height: 1.25;
+    letter-spacing: -0.01em;
+    text-wrap: balance;
+  }
+
+  h3 {
+    margin: 0;
+    font-size: 15px;
+    line-height: 1.45;
+    font-weight: 700;
+  }
+
+  .sec-head p {
+    margin: 2px 0 0;
+    color: var(--muted);
+    max-width: 70ch;
+    font-size: 14px;
+  }
+
+  /* ---------- 八层 ---------- */
+  .ladder {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(238px, 1fr));
+    gap: 12px;
+  }
+
+  .layer {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-top: 3px solid var(--line-strong);
+    border-radius: 10px;
+    padding: 14px 15px 15px;
+    display: grid;
+    gap: 8px;
+    align-content: start;
+  }
+
+  .layer.is-on { border-top-color: var(--accent); }
+  .layer.is-cond { border-top-color: var(--warn); }
+  .layer.is-off { border-top-color: var(--line-strong); background: var(--surface-2); }
+
+  .layer-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .l-id {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent);
+    letter-spacing: 0.05em;
+  }
+
+  .is-off .l-id { color: var(--muted); }
+  .is-cond .l-id { color: var(--warn); }
+
+  .l-state {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.04em;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .is-on .l-state { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+  .is-cond .l-state { color: var(--warn); border-color: var(--warn); background: var(--warn-soft); }
+
+  .layer p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.65; }
+
+  .crosscut {
+    margin: 14px 0 0;
+    padding: 12px 15px;
+    border: 1px dashed var(--line-strong);
+    border-radius: 10px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .crosscut b { color: var(--fg); }
+
+  /* ---------- 主链路图 ---------- */
+  .figure-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 18px;
+    box-shadow: var(--shadow);
+  }
+
+  .diagram-scroll {
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+
+  .flow-svg {
+    display: block;
+    width: 100%;
+    min-width: 780px;
+    height: auto;
+  }
+
+  .flow-svg text { font-family: var(--mono); }
+  .flow-svg .box { fill: var(--surface); stroke: var(--line-strong); stroke-width: 1.2; }
+  .flow-svg .node .title { fill: var(--fg); font-family: var(--sans); font-size: 14px; font-weight: 600; }
+  .flow-svg .node .detail { fill: var(--muted); font-size: 10.5px; }
+  .flow-svg .node .detail-mono { fill: var(--muted); font-size: 10px; }
+  .flow-svg .idx-bg { fill: var(--accent-soft); }
+  .flow-svg .idx { fill: var(--accent); font-size: 11px; font-weight: 600; }
+  .flow-svg .edge { stroke: var(--line-strong); stroke-width: 1.4; fill: none; }
+  .flow-svg .edge-ok { stroke: var(--accent); }
+  .flow-svg .edge-bad { stroke: var(--danger); }
+  .flow-svg .edge-return { stroke: var(--warn); stroke-dasharray: 5 4; }
+  .flow-svg .edge-label { fill: var(--muted); font-size: 10px; }
+
+  .flow-svg .node.ok .box { stroke: var(--accent); stroke-width: 1.6; }
+  .flow-svg .node.ok .title { fill: var(--accent); }
+  .flow-svg .node.bad .box { stroke: var(--danger); stroke-width: 1.4; }
+  .flow-svg .node.bad .title { fill: var(--danger); }
+  .flow-svg .node.note .box { fill: var(--surface-2); }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+
+  .swatch {
+    width: 16px;
+    height: 8px;
+    border-radius: 2px;
+    border: 1px solid var(--line-strong);
+    display: inline-block;
+  }
+
+  .swatch.ok { background: var(--accent); border-color: var(--accent); }
+  .swatch.bad { background: var(--danger); border-color: var(--danger); }
+  .swatch.ret { background: transparent; border: 1px dashed var(--warn); }
+
+  .figcaption {
+    margin: 14px 0 0;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.7;
+  }
+
+  .scroll-hint {
+    margin: 8px 0 0;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  @media (min-width: 700px) { .scroll-hint { display: none; } }
+
+  .callouts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 12px;
+    margin-top: 16px;
+  }
+
+  .callout {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--accent);
+    border-radius: 8px;
+    padding: 13px 15px;
+  }
+
+  .callout .tag {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+
+  .callout p { margin: 4px 0 0; font-size: 13.5px; color: var(--fg); line-height: 1.7; }
+
+  /* ---------- 表格 ---------- */
+  .table-scroll {
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--surface);
+  }
+
+  table {
+    width: 100%;
+    min-width: 720px;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+
+  th {
+    text-align: left;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+    background: var(--surface-2);
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+
+  td {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+    line-height: 1.6;
+  }
+
+  tr:last-child td { border-bottom: 0; }
+
+  td.route {
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: nowrap;
+    color: var(--fg);
+  }
+
+  .pill {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .pill.on { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+  .pill.off { color: var(--warn); border-color: var(--warn); background: var(--warn-soft); }
+
+  /* ---------- 数据轨迹 ---------- */
+  .traces {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+
+  @media (max-width: 920px) { .traces { grid-template-columns: 1fr; } }
+
+  .trace-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 16px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .trace-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .trace-head h3 { font-family: var(--mono); font-size: 13px; font-weight: 600; }
+
+  .trace-head .out { flex: none; }
+
+  .out {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    border: 1px solid var(--line);
+    color: var(--muted);
+  }
+
+  .out.ok { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+  .out.bad { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
+  .out.warn { color: var(--warn); border-color: var(--warn); background: var(--warn-soft); }
+
+  .trace {
+    list-style: none;
+    margin: 12px 0 0;
+    padding: 0;
+    display: grid;
+    gap: 7px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.55;
+  }
+
+  .trace li {
+    display: grid;
+    grid-template-columns: 1.25rem 4.3rem minmax(0, 1fr);
+    gap: 6px;
+    align-items: baseline;
+  }
+
+  .t-step { color: var(--line-strong); text-align: right; }
+  .t-key { color: var(--muted); white-space: nowrap; }
+  .t-val { color: var(--fg); overflow-wrap: anywhere; }
+  .t-val .hl { color: var(--accent); }
+  .t-val .bad { color: var(--danger); }
+  .t-val .warn { color: var(--warn); }
+
+  .trace-note {
+    margin: 12px 0 0;
+    padding-top: 10px;
+    border-top: 1px dashed var(--line);
+    color: var(--muted);
+    font-size: 12.5px;
+    line-height: 1.65;
+  }
+
+  /* ---------- 边界卡片 ---------- */
+  .edges {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  @media (max-width: 760px) { .edges { grid-template-columns: 1fr; } }
+
+  .edge-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 15px 16px;
+  }
+
+  .edge-card h3 { display: flex; align-items: center; gap: 8px; }
+
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex: none;
+    background: var(--accent);
+  }
+
+  .dot.warn { background: var(--warn); }
+  .dot.bad { background: var(--danger); }
+
+  .edge-card p { margin: 7px 0 0; color: var(--muted); font-size: 13.5px; line-height: 1.75; }
+  .edge-card p b { color: var(--fg); font-weight: 600; }
+
+  /* ---------- 配置 ---------- */
+  .knobs {
+    display: grid;
+    gap: 16px;
+  }
+
+  .foot {
+    padding-block: 28px 64px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+
+  .foot h2 { font-size: 14px; margin-bottom: 10px; color: var(--fg); }
+
+  .foot ul {
+    margin: 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 5px;
+  }
+
+  .foot code { white-space: normal; }
+
+  @media (max-width: 560px) {
+    .hero { padding-block: 44px 30px; }
+    .section { padding-block: 34px; }
+    .figure-card { padding: 12px; }
+    .trace li { grid-template-columns: 1.1rem 3.9rem minmax(0, 1fr); }
+  }
+</style>
+
+<div class="wrap">
+  <header class="hero">
+    <p class="kicker">homework4 · 迭代 3 · 请求链路</p>
+    <h1>公开请求拦截链路</h1>
+    <p class="lede">
+      从 IP 令牌桶到布隆过滤器、Redis 详情缓存，再到 PostgreSQL。
+      每一层先回答一个问题：<strong>这个请求还值不值得往下走</strong>。
+      越便宜的判断越靠前；被挡住的请求不碰后面的任何资源。
+    </p>
+    <div class="meta">
+      <span>RATE_LIMIT_RPS=5</span>
+      <span>BURST=10</span>
+      <span>detail TTL 60s + 0–15s</span>
+      <span>miss TTL 10s</span>
+      <span>timeout 3s</span>
+      <span>布隆：仅单实例</span>
+    </div>
+  </header>
+
+  <section class="section" aria-labelledby="layers-title">
+    <div class="sec-head">
+      <span class="sec-label">拦截层</span>
+      <h2 id="layers-title">八层心智模型：越便宜越靠前</h2>
+      <p>参考企业级分层的完整形状，再对应到本项目代码里真正有的东西。</p>
+    </div>
+
+    <div class="ladder">
+      <article class="layer is-off">
+        <div class="layer-top"><span class="l-id">L1</span><span class="l-state">未接入</span></div>
+        <h3>边缘 / WAF / CDN</h3>
+        <p>在进程之外挡洪水。本项目没有这一层，只有 1MB 的请求体上限。</p>
+      </article>
+
+      <article class="layer is-on">
+        <div class="layer-top"><span class="l-id">L2</span><span class="l-state">已接入</span></div>
+        <h3>传输与超时</h3>
+        <p>BodyLimit 1MB；Timeout 3s。deadline 沿着 context 一路带进数据库。</p>
+      </article>
+
+      <article class="layer is-cond">
+        <div class="layer-top"><span class="l-id">L3</span><span class="l-state">仅受保护组</span></div>
+        <h3>认证</h3>
+        <p>公开读不带 token；写接口先过 RequireAuth，再进 handler。</p>
+      </article>
+
+      <article class="layer is-on">
+        <div class="layer-top"><span class="l-id">L4</span><span class="l-state">已接入</span></div>
+        <h3>参数校验</h3>
+        <p>id ≤ 0、page/size 非法、q 超长，都在碰 Redis 与数据库之前拒绝。</p>
+      </article>
+
+      <article class="layer is-on">
+        <div class="layer-top"><span class="l-id">L5</span><span class="l-state">已接入</span></div>
+        <h3>应用限流</h3>
+        <p>每个 IP 一个令牌桶，不信任 X-Forwarded-For。超限 429 + Retry-After。</p>
+      </article>
+
+      <article class="layer is-on">
+        <div class="layer-top"><span class="l-id">L6</span><span class="l-state">已接入</span></div>
+        <h3>存在性与缓存</h3>
+        <p>布隆 → 详情缓存 → 负缓存。布隆说“一定没有”时，连 Redis 都不读。</p>
+      </article>
+
+      <article class="layer is-on">
+        <div class="layer-top"><span class="l-id">L7</span><span class="l-state">已接入</span></div>
+        <h3>并发回源</h3>
+        <p>singleflight 把同一篇文章的并发查库合并成一次，其余等结果。</p>
+      </article>
+
+      <article class="layer is-on">
+        <div class="layer-top"><span class="l-id">L8</span><span class="l-state">已接入</span></div>
+        <h3>数据访问</h3>
+        <p>部分索引、连接池、请求 deadline。排序和分页交给数据库，不在内存里做。</p>
+      </article>
+    </div>
+
+    <p class="crosscut">
+      <b>横切所有层：</b>RequestID → AccessLog → Recovery。AccessLog 在 Recovery 外层，
+      所以 panic 被转成 500 之后，访问日志仍能记下这次请求。
+    </p>
+  </section>
+
+  <section class="section" aria-labelledby="flow-title">
+    <div class="sec-head">
+      <span class="sec-label">主链路</span>
+      <h2 id="flow-title">详情请求：一条主线，五个岔口</h2>
+      <p>实际代码顺序。缓存命中不是终点：还要用一条主键小 SQL 确认文章仍在。</p>
+    </div>
+
+    <div class="figure-card">
+      <div class="diagram-scroll">
+        <svg class="flow-svg" viewBox="0 0 1000 870" role="img"
+             aria-label="公开详情请求的完整链路：中间件之后依次经过参数校验、布隆过滤器、详情缓存、负缓存、singleflight 和数据库；每个阶段都有拒绝或回源的出口。">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--line-strong)"/>
+            </marker>
+            <marker id="arrow-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent)"/>
+            </marker>
+            <marker id="arrow-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--danger)"/>
+            </marker>
+            <marker id="arrow-return" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--warn)"/>
+            </marker>
+          </defs>
+
+          <!-- 入口 -->
+          <g class="node">
+            <rect class="box" x="100" y="16" width="340" height="52" rx="10"/>
+            <text class="title" x="120" y="40">GET /api/v1/posts/42</text>
+            <text class="detail" x="120" y="58">公开组 · 已过 6 层中间件</text>
+          </g>
+          <path class="edge" d="M270 68 V100" marker-end="url(#arrow)"/>
+
+          <!-- 1 参数 -->
+          <g class="node">
+            <rect class="box" x="100" y="108" width="340" height="56" rx="10"/>
+            <circle class="idx-bg" cx="122" cy="136" r="11"/>
+            <text class="idx" x="122" y="140" text-anchor="middle">1</text>
+            <text class="title" x="144" y="132">参数校验</text>
+            <text class="detail" x="144" y="150">Atoi(id) · id ≤ 0 直接拒绝</text>
+          </g>
+          <path class="edge edge-bad" d="M440 136 H552" marker-end="url(#arrow-bad)"/>
+          <text class="edge-label" x="496" y="128" text-anchor="middle">失败</text>
+          <g class="node bad">
+            <rect class="box" x="560" y="108" width="400" height="56" rx="10"/>
+            <text class="title" x="580" y="132">400 / 40000 · 参数不合法</text>
+            <text class="detail" x="580" y="150">不进 service，不碰 Redis / DB</text>
+          </g>
+          <path class="edge" d="M270 164 V196" marker-end="url(#arrow)"/>
+
+          <!-- 2 布隆 -->
+          <g class="node">
+            <rect class="box" x="100" y="204" width="340" height="56" rx="10"/>
+            <circle class="idx-bg" cx="122" cy="232" r="11"/>
+            <text class="idx" x="122" y="236" text-anchor="middle">2</text>
+            <text class="title" x="144" y="228">布隆过滤器 Test(42)</text>
+            <text class="detail" x="144" y="246">false = 一定不存在 · true = 可能</text>
+          </g>
+          <path class="edge edge-bad" d="M440 232 H552" marker-end="url(#arrow-bad)"/>
+          <text class="edge-label" x="496" y="224" text-anchor="middle">false</text>
+          <g class="node bad">
+            <rect class="box" x="560" y="204" width="400" height="56" rx="10"/>
+            <text class="title" x="580" y="228">404 / 40400 · 资源不存在</text>
+            <text class="detail" x="580" y="246">缓存读取 0 次 · SQL 0 次</text>
+          </g>
+          <path class="edge edge-ok" d="M270 260 V292" marker-end="url(#arrow-ok)"/>
+          <text class="edge-label" x="282" y="288">true / 未配置</text>
+
+          <!-- 3 详情缓存 -->
+          <g class="node">
+            <rect class="box" x="100" y="300" width="340" height="64" rx="10"/>
+            <circle class="idx-bg" cx="122" cy="332" r="11"/>
+            <text class="idx" x="122" y="336" text-anchor="middle">3</text>
+            <text class="title" x="144" y="326">详情缓存 Get detail:42</text>
+            <text class="detail-mono" x="144" y="346">blog:v1:post:detail:42</text>
+          </g>
+          <path class="edge edge-ok" d="M440 332 H552" marker-end="url(#arrow-ok)"/>
+          <text class="edge-label" x="496" y="324" text-anchor="middle">hit</text>
+          <g class="node ok">
+            <rect class="box" x="560" y="288" width="400" height="104" rx="10"/>
+            <text class="title" x="580" y="316">命中：仍要确认文章仍在</text>
+            <text class="detail-mono" x="580" y="340">JSON 解析 → FindPublishedViewCount</text>
+            <text class="detail" x="580" y="358">成功 → 200，浏览量取最新库值</text>
+            <text class="detail" x="580" y="376">解析失败 / 查询失败 → 回源</text>
+          </g>
+          <path class="edge edge-return" d="M560 376 H490 V424 H452" marker-end="url(#arrow-return)"/>
+          <text class="edge-label" x="500" y="368">回源</text>
+          <path class="edge" d="M270 364 V392" marker-end="url(#arrow)"/>
+          <text class="edge-label" x="282" y="386">miss / error（warn）</text>
+
+          <!-- 4 负缓存 -->
+          <g class="node">
+            <rect class="box" x="100" y="400" width="340" height="56" rx="10"/>
+            <circle class="idx-bg" cx="122" cy="428" r="11"/>
+            <text class="idx" x="122" y="432" text-anchor="middle">4</text>
+            <text class="title" x="144" y="424">负缓存 Get miss:42</text>
+            <text class="detail-mono" x="144" y="442">blog:v1:post:miss:42 · TTL 10s</text>
+          </g>
+          <path class="edge edge-bad" d="M440 428 H552" marker-end="url(#arrow-bad)"/>
+          <text class="edge-label" x="496" y="420" text-anchor="middle">hit</text>
+          <g class="node bad">
+            <rect class="box" x="560" y="400" width="400" height="56" rx="10"/>
+            <text class="title" x="580" y="424">404 / 40400</text>
+            <text class="detail" x="580" y="442">10 秒内不再回源</text>
+          </g>
+          <path class="edge" d="M270 456 V488" marker-end="url(#arrow)"/>
+          <text class="edge-label" x="282" y="480">miss</text>
+
+          <!-- 5 singleflight -->
+          <g class="node">
+            <rect class="box" x="100" y="496" width="340" height="56" rx="10"/>
+            <circle class="idx-bg" cx="122" cy="524" r="11"/>
+            <text class="idx" x="122" y="528" text-anchor="middle">5</text>
+            <text class="title" x="144" y="520">singleflight Do(detail:42)</text>
+            <text class="detail" x="144" y="538">同 key 只放一个请求进 DB</text>
+          </g>
+          <path class="edge" d="M270 552 V584" marker-end="url(#arrow)"/>
+          <text class="edge-label" x="282" y="576">leader 查库</text>
+
+          <!-- 6 DB -->
+          <g class="node">
+            <rect class="box" x="100" y="592" width="340" height="56" rx="10"/>
+            <circle class="idx-bg" cx="122" cy="620" r="11"/>
+            <text class="idx" x="122" y="624" text-anchor="middle">6</text>
+            <text class="title" x="144" y="616">DB FindPublishedByID</text>
+            <text class="detail" x="144" y="634">published + deleted_at IS NULL</text>
+          </g>
+          <path class="edge" d="M440 620 H552" marker-end="url(#arrow)"/>
+          <text class="edge-label" x="496" y="612" text-anchor="middle">结果</text>
+          <g class="node note">
+            <rect class="box" x="560" y="580" width="400" height="104" rx="10"/>
+            <text class="title" x="580" y="606">DB 的两种结果</text>
+            <text class="detail" x="580" y="632">命中 → 回填 detail，TTL 60 + rand(0–15)s</text>
+            <text class="detail" x="580" y="650">未命中 → 写 miss，TTL 10s → 404</text>
+          </g>
+          <path class="edge edge-ok" d="M270 648 V692" marker-end="url(#arrow-ok)"/>
+          <text class="edge-label" x="282" y="684">found</text>
+
+          <!-- 7 响应 -->
+          <g class="node">
+            <rect class="box" x="100" y="700" width="340" height="64" rx="10"/>
+            <circle class="idx-bg" cx="122" cy="732" r="11"/>
+            <text class="idx" x="122" y="736" text-anchor="middle">7</text>
+            <text class="title" x="144" y="726">组装响应</text>
+            <text class="detail" x="144" y="746">view_count = 库值 + 未落库增量</text>
+          </g>
+          <path class="edge edge-ok" d="M270 764 V792" marker-end="url(#arrow-ok)"/>
+
+          <!-- 出口 -->
+          <g class="node ok">
+            <rect class="box" x="100" y="800" width="340" height="52" rx="10"/>
+            <text class="title" x="120" y="824">200 / 0 · PostResponse</text>
+            <text class="detail" x="120" y="842">缓存失败也不会改这个状态码</text>
+          </g>
+        </svg>
+      </div>
+      <p class="scroll-hint">↔ 手机上横向滑动看完整链路</p>
+      <div class="legend">
+        <span><i class="swatch ok"></i>放行 / 命中</span>
+        <span><i class="swatch bad"></i>拒绝返回</span>
+        <span><i class="swatch ret"></i>降级回源</span>
+        <span>中间件链：RequestID → AccessLog → Recovery → BodyLimit → Timeout → 限流</span>
+      </div>
+      <p class="figcaption">
+        中间件全部通过后才进入 handler。布隆判定为 false 时直接 404，不读 Redis、不查库；
+        缓存命中也要用 <code>FindPublishedViewCount</code> 确认文章没被删或下线，并拿最新浏览量。
+      </p>
+    </div>
+
+    <div class="callouts">
+      <div class="callout">
+        <span class="tag">顺序 · 限流</span>
+        <p>放在最前：429 之前不花任何缓存或 SQL 成本，被限的请求连 handler 都不进。</p>
+      </div>
+      <div class="callout">
+        <span class="tag">顺序 · 布隆</span>
+        <p>放在缓存前：一次进程内位运算，比一次 Redis 往返便宜；false 连缓存都不读。</p>
+      </div>
+      <div class="callout">
+        <span class="tag">易错 · 命中</span>
+        <p>缓存命中不是终点：还要一条主键小 SQL 确认文章仍在，避免删除后仍返回 200。</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="branches-title">
+    <div class="sec-head">
+      <span class="sec-label">路由分叉</span>
+      <h2 id="branches-title">其他公开路由走哪条</h2>
+      <p>只有详情走「布隆 → 缓存 → singleflight」；列表、热门、评论直接查库，各自有索引。</p>
+    </div>
+
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>路由</th>
+            <th>组 / 入口</th>
+            <th>查询要点</th>
+            <th>索引</th>
+            <th>缓存</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="route">GET /posts?page=&amp;size=&amp;q=</td>
+            <td><span class="pill on">公开 · 限流</span></td>
+            <td>只查 published、未删除；按 <code>created_at DESC, id DESC</code>。q 非空时标题模糊匹配。</td>
+            <td>q 非空：<code>idx_posts_title_trgm</code>（GIN + pg_trgm）<br>q 为空：<code>idx_posts_status_created_at_id</code></td>
+            <td>无</td>
+          </tr>
+          <tr>
+            <td class="route">GET /posts/hot</td>
+            <td><span class="pill on">公开 · 限流</span></td>
+            <td>published、未删除；按浏览量倒序取前 N 条。</td>
+            <td><code>idx_posts_hot</code>（view_count DESC, id DESC）</td>
+            <td>无</td>
+          </tr>
+          <tr>
+            <td class="route">GET /posts/:id/comments</td>
+            <td><span class="pill on">公开 · 限流</span></td>
+            <td>先按主键确认文章已发布，再分页查 approved 评论，按时间正序。</td>
+            <td><code>idx_comments_post_status_created_id</code></td>
+            <td>无</td>
+          </tr>
+          <tr>
+            <td class="route">GET /users/me/posts</td>
+            <td><span class="pill off">受保护 · 认证</span></td>
+            <td>作者自己的文章，含草稿；按创建时间倒序分页。</td>
+            <td><code>idx_posts_user_id_created_at_id</code></td>
+            <td>无</td>
+          </tr>
+          <tr>
+            <td class="route">GET /users/me/posts/:id</td>
+            <td><span class="pill off">受保护 · 认证</span></td>
+            <td>主键 + user_id 双重条件；只带出作者公开字段。</td>
+            <td>主键</td>
+            <td>无</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="crosscut">
+      <b>受保护组只挂 RequireAuth，不挂限流</b>；<code>/healthz</code> 在 <code>/api/v1</code> 之外，同样不经过限流。
+      OPTIONS 预检不消耗令牌。
+    </p>
+  </section>
+
+  <section class="section" aria-labelledby="traces-title">
+    <div class="sec-head">
+      <span class="sec-label">数据轨迹</span>
+      <h2 id="traces-title">三次请求，三种成本</h2>
+      <p>把变量和存储状态写全，照着走一遍就能记住顺序。</p>
+    </div>
+
+    <div class="traces">
+      <article class="trace-card">
+        <div class="trace-head">
+          <h3>GET /posts/42</h3>
+          <span class="out ok">200 · 缓存命中</span>
+        </div>
+        <ol class="trace">
+          <li><span class="t-step">1</span><span class="t-key">限流</span><span class="t-val">桶里有票 → 放行</span></li>
+          <li><span class="t-step">2</span><span class="t-key">参数</span><span class="t-val">42 &gt; 0</span></li>
+          <li><span class="t-step">3</span><span class="t-key">布隆</span><span class="t-val">Test(42) = <span class="hl">true</span></span></li>
+          <li><span class="t-step">4</span><span class="t-key">详情缓存</span><span class="t-val"><span class="hl">HIT</span>，读到快照 JSON</span></li>
+          <li><span class="t-step">5</span><span class="t-key">解析</span><span class="t-val">JSON → postSnapshot</span></li>
+          <li><span class="t-step">6</span><span class="t-key">确认</span><span class="t-val">FindPublishedViewCount(42) → 136</span></li>
+          <li><span class="t-step">7</span><span class="t-key">计数</span><span class="t-val">内存 +1，Pending = 1</span></li>
+          <li><span class="t-step">8</span><span class="t-key">返回</span><span class="t-val"><span class="hl">200</span>，view_count = 137</span></li>
+        </ol>
+        <p class="trace-note">DB 值 136 + 未落库的 1 = 137。第一次访问就能看到 +1，不会先显示旧值。</p>
+      </article>
+
+      <article class="trace-card">
+        <div class="trace-head">
+          <h3>GET /posts/999999</h3>
+          <span class="out bad">404 · 布隆挡住</span>
+        </div>
+        <ol class="trace">
+          <li><span class="t-step">1</span><span class="t-key">限流</span><span class="t-val">桶里有票 → 放行</span></li>
+          <li><span class="t-step">2</span><span class="t-key">参数</span><span class="t-val">999999 &gt; 0</span></li>
+          <li><span class="t-step">3</span><span class="t-key">布隆</span><span class="t-val">Test(999999) = <span class="bad">false</span></span></li>
+          <li><span class="t-step">4</span><span class="t-key">返回</span><span class="t-val"><span class="bad">404 / 40400</span></span></li>
+          <li><span class="t-step">5</span><span class="t-key">成本</span><span class="t-val">Redis 0 次 · Postgres 0 次</span></li>
+        </ol>
+        <p class="trace-note">布隆没配置或加载失败时，会退回「缓存 miss → 负缓存 miss → 查库未找到 → 写 miss → 404」，结果相同，成本更高。</p>
+      </article>
+
+      <article class="trace-card">
+        <div class="trace-head">
+          <h3>第 11 个请求 / 1 秒内</h3>
+          <span class="out warn">429 · 限流</span>
+        </div>
+        <ol class="trace">
+          <li><span class="t-step">1</span><span class="t-key">中间件</span><span class="t-val">RequestID / AccessLog / Recovery / BodyLimit / Timeout 已过</span></li>
+          <li><span class="t-step">2</span><span class="t-key">令牌桶</span><span class="t-val">Reserve() → Delay &gt; 0</span></li>
+          <li><span class="t-step">3</span><span class="t-key">归还</span><span class="t-val">Cancel()，不占未来的票</span></li>
+          <li><span class="t-step">4</span><span class="t-key">返回</span><span class="t-val"><span class="warn">429 / 42900</span>，Retry-After: 1</span></li>
+          <li><span class="t-step">5</span><span class="t-key">成本</span><span class="t-val">handler 没进，布隆/缓存/DB 都没碰</span></li>
+        </ol>
+        <p class="trace-note">dev 配置 rps=5、burst=10：瞬间用光 10 个令牌后，第 11 个要等 0.2 秒，直接拒绝并建议 1 秒后重试。</p>
+      </article>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="edges-title">
+    <div class="sec-head">
+      <span class="sec-label">降级与边界</span>
+      <h2 id="edges-title">坏掉的时候，往哪里退</h2>
+      <p>每层的失败方向都必须是安全的：能降级就降级，不能降级就明确拒绝。</p>
+    </div>
+
+    <div class="edges">
+      <article class="edge-card">
+        <h3><i class="dot"></i>Redis 挂了：降级不是失败</h3>
+        <p>Get / Set / Del 报错只记 <b>warn</b>，日志带 request_id、post_id、op，请求继续查库。详情仍返回 200，404 仍是 404，不会变成 5xx；写操作清缓存失败也不影响写本身的结果。</p>
+      </article>
+
+      <article class="edge-card">
+        <h3><i class="dot warn"></i>布隆说“可能” ≠ 存在</h3>
+        <p>误判只会多查一次库，最终结果仍以数据库为准。删除不清位：残留最多让已删文章多查一次库，<b>不会返回 200</b>，因为后面还有 published 条件与负缓存。</p>
+      </article>
+
+      <article class="edge-card">
+        <h3><i class="dot"></i>写后失效</h3>
+        <p>Update / Delete / Publish 成功后删除 <code>detail</code> 和 <code>miss</code> 两个 key。删除后即使旧详情仍被读到，<code>FindPublishedViewCount</code> 也会失败并触发回源，最终 404。</p>
+      </article>
+
+      <article class="edge-card">
+        <h3><i class="dot bad"></i>单实例边界</h3>
+        <p>限流的 map 和布隆的位图都在进程内：多实例各自计数、各自一份 ID 集合。发布事件不同步会<b>误拒真实文章</b>，所以多实例必须关闭布隆；限流也只是单机上限。</p>
+      </article>
+
+      <article class="edge-card">
+        <h3><i class="dot"></i>3 秒是总预算</h3>
+        <p>Timeout 把 deadline 塞进请求 context，handler、鉴权、GORM 共用。数据库被锁超过 3 秒，请求以 <b>504 / 50400</b> 结束；前提是每一层都用了 <code>WithContext(ctx)</code>。</p>
+      </article>
+
+      <article class="edge-card">
+        <h3><i class="dot"></i>停机时的收尾</h3>
+        <p>限流器的 cleanupLoop 由 Close 停；日志队列先排空再关；Redis client 与数据库连接池依次关闭；浏览量在停机前 FlushAllViews，未落库的增量不丢。</p>
+      </article>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="knobs-title">
+    <div class="sec-head">
+      <span class="sec-label">配置与出口</span>
+      <h2 id="knobs-title">旋钮、TTL 与状态码</h2>
+      <p>调参之前先知道每个值在挡什么。</p>
+    </div>
+
+    <div class="knobs">
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th>旋钮 / 常量</th><th>默认值</th><th>作用</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>request_timeout</code></td><td>3s</td><td>单请求总预算，deadline 一路传到 DB。</td></tr>
+            <tr><td><code>rate_limit_enabled</code></td><td>true</td><td>公开组是否挂限流；关闭后连令牌桶都不创建。</td></tr>
+            <tr><td><code>rate_limit_rps</code></td><td>5</td><td>每个 IP 每秒补 5 个令牌，管平均速率。</td></tr>
+            <tr><td><code>rate_limit_burst</code></td><td>10</td><td>桶容量，管瞬时突发。</td></tr>
+            <tr><td><code>rate_limit_idle_seconds</code></td><td>300</td><td>5 分钟没出现的 IP，回收它的桶，防止 map 无限增长。</td></tr>
+            <tr><td><code>cache_ttl_seconds</code></td><td>60</td><td>详情缓存基础 TTL；实际写入再随机加 0–15s，避免同时过期。</td></tr>
+            <tr><td>负缓存 TTL</td><td>10s（常量）</td><td>刚确认不存在的 id，10 秒内不再回源。</td></tr>
+            <tr><td>请求体上限</td><td>1MB（常量）</td><td>BodyLimit 在超时与鉴权之前生效。</td></tr>
+            <tr><td>详情 key</td><td><code>blog:v1:post:detail:{id}</code></td><td>带版本前缀，缓存结构变化时可整体切换。</td></tr>
+            <tr><td>负缓存 key</td><td><code>blog:v1:post:miss:{id}</code></td><td>与详情 key 分开，删除文章时两个都清。</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th>出口</th><th>状态码 / code</th><th>触发</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>参数不合法</td><td>400 / 40000</td><td>id ≤ 0、page/size 非法、q 超长；都在碰库前。</td></tr>
+            <tr><td>状态不合法</td><td>400 / 40001</td><td>status 不是 draft / published。</td></tr>
+            <tr><td>资源不存在</td><td>404 / 40400</td><td>布隆 false、负缓存命中、DB 未找到三者之一。</td></tr>
+            <tr><td>请求过于频繁</td><td>429 / 42900</td><td>公开组令牌桶拒绝；带 <code>Retry-After</code>，最小 1 秒。</td></tr>
+            <tr><td>服务器内部错误</td><td>500 / 50000</td><td>未预期错误；细节只进日志，不回给客户端。</td></tr>
+            <tr><td>请求超时</td><td>504 / 50400</td><td>3 秒 deadline 到点，且 handler 还没写响应。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <h2>代码依据</h2>
+    <ul>
+      <li><code>router/router.go</code> — 中间件顺序、公开组 / 受保护组划分</li>
+      <li><code>middleware/ratelimit.go</code> — 按 IP 令牌桶、429、Retry-After、空闲回收</li>
+      <li><code>middleware/timeout.go</code> — 3s deadline、504 的写出条件</li>
+      <li><code>service/post.go</code> — 布隆 → 详情缓存 → 负缓存 → singleflight → DB → 浏览量</li>
+      <li><code>pkg/cache/cache.go</code> — detail / miss key 格式</li>
+      <li><code>migrations/000004_post_lifecycle.up.sql</code>、<code>000005_query_indexes.up.sql</code> — 部分索引、trgm、热门与评论索引</li>
+      <li><code>openspec/changes/archive/2026-12-05-add-scale-and-query/design.md</code> §11 — 分层参考与单实例边界</li>
+    </ul>
+  </footer>
+</div>

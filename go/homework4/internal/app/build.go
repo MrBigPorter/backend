@@ -1,15 +1,20 @@
 package app
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"blog/config"
 	"blog/db"
 	"blog/handlers"
+	"blog/middleware"
+	"blog/pkg/bloom"
+	"blog/pkg/cache"
 	"blog/pkg/counter"
 	"blog/pkg/logqueue"
 	"blog/repository"
@@ -21,11 +26,14 @@ import (
 
 // deps 是启动后要一直持有的东西：Run 用它起服务、关库。
 type deps struct {
-	db       *gorm.DB
-	sqlDB    *sql.DB
-	handler  http.Handler
-	logQueue *logqueue.Queue // 访问日志异步队列；nil 表示同步写
-	postSvc  *service.PostService
+	db          *gorm.DB
+	sqlDB       *sql.DB
+	handler     http.Handler
+	logQueue    *logqueue.Queue // 访问日志异步队列；nil 表示同步写
+	postSvc     *service.PostService
+	cacheStore  cache.Store
+	rateLimiter *middleware.RateLimiter // nil 表示限流关闭
+	drainOnce   sync.Once               // 访问日志只排空一次
 }
 
 // build 从配置开始完成连库、结构检查和全部装配。
@@ -68,6 +76,35 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 		return nil, err
 	}
 
+	// 1. 默认空实现：没配 Redis 时缓存自动禁用
+	var cacheStore cache.Store = cache.Noop{}
+	// 2. 配了地址才尝试连接
+	if cfg.RedisAddr != "" {
+		r := cache.NewRedis(cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB)
+		pingCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		err := r.Ping(pingCtx)
+		cancel()
+
+		if err != nil {
+			log.Warn("Redis 连接失败，详情缓存已禁用", "err", err)
+			_ = r.Close()
+		} else {
+			cacheStore = r
+		}
+	}
+	// 交给 deps 统一关闭；Noop 的 Close 也是 nil。
+	d.cacheStore = cacheStore
+
+	// 限流器只依赖配置，先于 repository/service 装配；
+	// 后面交给 router 挂到公开路由组。
+	if cfg.RateLimitEnabled {
+		d.rateLimiter = middleware.NewRateLimiter(
+			cfg.RateLimitRPS,
+			cfg.RateLimitBurst,
+			time.Duration(cfg.RateLimitIdleSeconds)*time.Second,
+		)
+	}
+
 	healthHandler := handlers.NewHealthHandler(sqlDB)
 
 	userRepo := repository.NewUserRepository(dbConn)
@@ -75,13 +112,41 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 	authHandler := handlers.NewAuthHandler(authSvc)
 
 	postRepo := repository.NewPostRepository(dbConn)
-	postSvc := service.NewPostService(postRepo).WithCounter(counter.New())
+	postSvc := service.NewPostService(postRepo).
+		WithCounter(counter.New()).
+		WithCache(cacheStore).
+		WithCacheTTL(time.Duration(cfg.CacheTTLSeconds) * time.Second).
+		WithLogger(log)
 	d.postSvc = postSvc
 	postHandler := handlers.NewPostHandler(postSvc)
+
+	ids, err := postRepo.ListPublishedIDs(context.Background())
+	if err != nil {
+		log.Warn("加载已发布文章 ID 失败，布隆过滤器降级", "error", err)
+	} else {
+		bf := bloom.New(uint(len(ids)), 0.01)
+		for _, id := range ids {
+			bf.Add(id)
+		}
+		postSvc.WithFilter(bf)
+	}
 
 	commentRepo := repository.NewCommentRepository(dbConn)
 	commentSvc := service.NewCommentService(commentRepo, postRepo)
 	commentHandler := handlers.NewCommentHandler(commentSvc)
+
+	routerOpts := []router.Option{
+		router.WithLogger(log),
+		router.WithEnv(cfg.Env),
+		router.WithRequestTimeout(cfg.RequestTimeout),
+		// 队列经 router 传给 AccessLog：2xx/4xx 入队异步写，
+		// 5xx（含 panic 转 500）仍由请求线程同步写，不经过队列。
+		router.WithLogQueue(logQueue),
+	}
+	// 限流只挂在公开读接口与登录/注册；受保护写接口不受影响。
+	if d.rateLimiter != nil {
+		routerOpts = append(routerOpts, router.WithRateLimiter(d.rateLimiter))
+	}
 
 	d.handler = router.New(
 		router.Handlers{
@@ -92,30 +157,44 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 		},
 		dbConn,
 		cfg.JWTSecret,
-		router.WithLogger(log),
-		router.WithEnv(cfg.Env),
-		router.WithRequestTimeout(cfg.RequestTimeout),
-		// 队列经 router 传给 AccessLog：2xx/4xx 入队异步写，
-		// 5xx（含 panic 转 500）仍由请求线程同步写，不经过队列。
-		router.WithLogQueue(logQueue),
+		routerOpts...,
 	)
 
 	return d, nil
 }
 
-// close 先排空访问日志队列，再关底层连接池；GORM 句柄共用同一个池，不用单独关。
+// drainLogs 排空访问日志队列，可重复调用。
+// 关闭顺序里它要排在浏览量 FlushAll 之前，所以从 close 里独立出来，
+// 由 Run 在 HTTP Shutdown 之后、FlushAll 之前显式调用一次；close 里再调是幂等的。
+func (d *deps) drainLogs(log *slog.Logger) {
+	if d == nil || d.logQueue == nil {
+		return
+	}
+	// Close 先 close(ch)，worker 把剩余闭包全部执行完才返回。
+	// 必须在 HTTP Shutdown 之后调用：那时不再有新请求 Enqueue，
+	// 既不会 send on closed channel，也不会丢掉最后一批日志。
+	d.drainOnce.Do(func() {
+		logDrainTimeout := 5 * time.Second
+		if !d.logQueue.CloseTimeout(logDrainTimeout) {
+			log.Warn("访问日志排空超时，剩余日志已丢弃", "dropped", d.logQueue.Dropped())
+		}
+	})
+}
+
+// close 的关闭顺序：先排空访问日志队列，再关限流器、缓存，最后关底层连接池。
+// GORM 句柄共用同一个池，不用单独关。
 // 队列必须在 HTTP server 停止收新请求之后才关，否则会丢最后一批日志。
 func (d *deps) close(log *slog.Logger) {
 	if d == nil {
 		return
 	}
-	if d.logQueue != nil {
-		// Close 先 close(ch)，worker 把剩余闭包全部执行完才返回。
-		// 必须在 HTTP Shutdown 之后调用：那时不再有新请求 Enqueue，
-		// 既不会 send on closed channel，也不会丢掉最后一批日志。
-		logDrainTimeout := 5 * time.Second
-		if !d.logQueue.CloseTimeout(logDrainTimeout) {
-			log.Warn("访问日志排空超时，剩余日志已丢弃", "dropped", d.logQueue.Dropped())
+	d.drainLogs(log)
+	if d.rateLimiter != nil {
+		d.rateLimiter.Close()
+	}
+	if d.cacheStore != nil {
+		if err := d.cacheStore.Close(); err != nil {
+			log.Warn("关闭缓存失败", "err", err)
 		}
 	}
 	if d.sqlDB == nil {

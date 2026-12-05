@@ -10,7 +10,7 @@
 | 迁移 | golang-migrate + information_schema | up/down/回填/索引 | 每个迁移文件 |
 | 并发 | `go test -race` + 多 goroutine | 文章状态机与 repository 竞态（当前）；counter/logqueue（迭代 2 落地后）；缓存（迭代 3） | 并发代码 |
 | 基准 | `go test -bench` + `b.RunParallel` | 当前仅鉴权链路；热点查询基准待补 | 性能相关改动 |
-| 冒烟 | `go test -tags smoke ./smoke`（需先起服务） / Postman | 端到端业务流 | 每轮结束 |
+| 冒烟 | `go test -tags smoke ./smoke`（需先起服务；遇 429 按 `Retry-After` 自动重试） / Postman | 端到端业务流 | 每轮结束 |
 
 ## 二、测试环境与数据库约定
 
@@ -191,13 +191,70 @@
 
 ### 迭代 3 — 规模与查询
 
-- 公开列表分页：page=0/负数/size>100 归一化；total 正确；空页返回 `[]`
-- 作者列表分页：同样参数与信封；只统计本人未删除文章；非法参数 400 且不查库
-- 分页切换：迭代 2 的裸数组断言改为 `items`，作者列表同时从全量返回改为分页
-- 搜索：命中/不命中/大小写/`%` `_` 转义/SQL 注入串不报错
-- 缓存：首次 miss、第二次 hit；更新/删除失效；Redis 不可用降级不 500
-- 限流：第 N+1 次 429，窗口过后恢复
-- 索引：`EXPLAIN ANALYZE` 结果记录进文档（不自动断言）
+执行前提同迭代 2，另有三个约定：
+
+- **Redis 可选**：缓存单测用 fake store 或 `cache.Noop`，不连真实 Redis；`TestCacheDownDegradesToDatabase` 连死端口验证降级。跑 `go test` 不需要启动 Redis，真实容器行为只在手工联调时验证。
+- **限流隔离**：限流器是进程内 map，同一 IP 会共享令牌桶。测试用 `req.RemoteAddr` 指定不同 IP（`TestRateLimiterDifferentIPsIndependent`、`TestRouterRateLimitOnlyPublic`），需要复现 429 的用例故意用同一 IP（`TestBuildRateLimitEnabled`）。不要用默认 IP 连打多个用例。
+- **大表数据**：10 万文章/20 万评论用脚本单独准备，不放进 `go test`；脚本只许指向独立测试库。
+
+**正例**
+
+- 公开列表分页：`TestListPagedAndSearch`、`TestPostRepositoryListPublishedPaged`；`page` 归一化、`total/total_pages/has_next` 正确、空页 `items=[]`
+- 作者列表分页：`TestListMinePaged`；只统计本人未删除文章，信封与公开列表一致
+- 搜索：`TestPostRepositoryListPublishedSearch`；命中/不命中/大小写；`%`、`_`、`\` 按字面量处理
+- 热门：`TestPostRepositoryListHot`、`TestHotPostsHandler`；只含 published 未删，按 `view_count DESC, id DESC`
+- 评论分页：`TestListCommentsPaged`、`TestListCommentsHandlerPaged`；只含 approved 未删，顺序 `created_at ASC, id ASC`
+- 缓存：`TestPostCacheMissThenHit`（首次回库、二次命中）、`TestCacheStaleAfterUpdate`、`TestCacheHitDeletedPostReturnsNotFound`
+- 布隆：`TestBloomNoFalseNegative`、`TestPublishAddsToFilter`、`TestCreatePublishedAddsToFilter`、`TestGetFilterRejectsMissingID`
+- 限流：`TestRateLimiterBurstPlusOne`、`TestBuildRateLimitDisabled`；burst 内放行，第 burst+1 个 429
+
+**反例**
+
+- 分页参数：`page=0/负数` 归一化为 1，`size<=0` 用默认值，`size>100` 截到 100；非数字参数 400 且不查库（handler 用例断言）
+- 搜索空串/超长/非法 UTF-8：空 `q` 等价于不搜索；非法 UTF-8、NUL、超过 200 rune 返回 400；不出现 500
+- 缓存坏数据：`TestCacheCorruptJSONFallsBackToDatabase`；坏 JSON 按 miss 回库并重写
+- 布隆误判：`TestGetFilterStalePositiveFallsThrough`；过滤器说“可能存在”但库里没有，最终 404
+- 限流：`TestRateLimiterBurstPlusOne` 断言 429/`42900` 与 `Retry-After >= 1`；`TestRouterRateLimitOnlyPublic` 断言受保护写、OPTIONS、healthz 不被限
+
+**并发**
+
+- 同 ID 首访：`TestCachePenetrationConcurrentSameID`，50 并发 → DB 1 次（singleflight）
+- 缓存读写：`TestCacheConcurrentReadsAndUpdate`，50×20 读 + 1 更新，`-race`
+- 布隆：`TestBloomConcurrent`
+- 限流 map：`TestRateLimiterConcurrentAllow`，多 IP 并发打点无 race
+- 分页与写入交叉：见 9.1（集成验收）
+
+**异常/故障**
+
+- Redis 报错/超时：`TestCacheErrorDegradesToDatabase`、`TestCacheErrorNotFoundStillNotFound`、`TestCacheDownDegradesToDatabase`；按 miss 查库，不返回 5xx
+- 失效失败：`TestCacheDelErrorDoesNotFailUpdate`；写操作仍成功，只 warn
+- 启动 Ping 失败：`TestBuildCacheDisabledWhenPingFails`、`TestBuildCacheDisabledWithoutAddr`；降级为 `Noop` 照常启动
+- 限流关闭：`TestBuildRateLimitDisabled`；连续请求不出现 429
+
+**生命周期**
+
+- 详情/负缓存过期：`TestDetailCacheExpires`、`TestNegativeCacheExpires`
+- 停机：`TestDepsCloseClosesCache`、`TestDepsCloseTwiceNoPanic`；limiter/cache 只关一次，重复 close 不 panic
+- 限流 ticker：`TestRateLimiterCleanupRemovesIdle`；空闲 IP 被回收，`Close()` 幂等
+
+**数据量**
+
+- 准备 10 万文章 + 20 万评论：
+
+  ```bash
+  export TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable'
+  make seed-large SEED_DATABASE_URL="$TEST_DATABASE_URL"
+  # 自定义数量：POSTS=50000 COMMENTS=100000 make seed-large ...
+  ```
+
+  脚本只写 `blog_test` 的 `public` schema；跑 `go test ./...` 后 `public` 会被清空，容量检查要放在测试之后单独做。
+- 用 `EXPLAIN (ANALYZE, BUFFERS)` 检查公开列表、作者列表、搜索、热门、评论分页的索引命中，结果记录到 [test-report.md](test-report.md)；不自动断言执行计划
+
+**安全**
+
+- 搜索注入：`q=' OR 1=1 --`、`%`、`_`、`\` 不改变查询语义、不 500
+- 随机 ID 穿透：`TestGetFilterRejectsMissingID` 在布隆层直接 404，不读缓存、不查库
+- 限流只按 `ClientIP()` 计数；伪造 `X-Forwarded-For` 不影响（`TestRouterClientIPIgnoresForwardedHeaders`）
 
 ### 迭代 4 — 用户体系
 

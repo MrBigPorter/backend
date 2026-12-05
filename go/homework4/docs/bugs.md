@@ -23,6 +23,101 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-05 负缓存挡住重复 ID，挡不住并发首访和随机 ID
+
+- **现象**：同一套负缓存下，两个并发用例给出不同结果：
+
+  ```text
+  不同 ID 并发穿透：1000 个请求，数据库 posts 查询 1000 次
+  同 ID 并发穿透：    50 个请求，数据库 posts 查询 50 次
+  ```
+
+  第一个是缓存的结构性边界；第二个是缺陷——50 个请求同时访问同一个不存在的 id，负缓存还没写进去，全部落到数据库。顺序重复访问则是正常的：`TestCachePenetration` 200 次只查库 1 次。
+
+- **影响**：刷接口时每次换一个不存在的 id，就能完全绕过负缓存，把压力直接打到数据库；热点文章 key 过期的一瞬间，同 key 的并发首访也会全部查库（缓存击穿）。负缓存只记「不存在」，对已发布文章不生效。
+
+- **原因**：负缓存是「查库确认不存在之后」才写，从第一个请求 miss 到 miss key 落盘之间有一个时间窗，窗口内的并发请求都会查库。不同 id 各自都是首次访问，本来就全部 miss。负缓存解决的是「同一个 id 的重复访问」，不是并发首访或随机 id。
+
+- **解法**：
+
+  1. **同 ID 并发用 singleflight 合并**。只包 `Get` 的查库段，缓存命中的快速路径保持在外层（命中路径每次都要单独查 `view_count`，合并没有意义）。等待者共享赢家的结果，避免重复查库和重复写缓存：
+
+     ```go
+     v, err, _ := s.sf.Do(strconv.FormatUint(uint64(postID), 10), func() (any, error) {
+         post, err := s.posts.FindPublishedByID(ctx, postID)
+         if errors.Is(err, repository.ErrNotFound) {
+             if err := s.cache.Set(ctx, cache.PostMissKey(postID), []byte{1}, missTTL); err != nil {
+                 s.warnCache("set", postID, err)
+             }
+             return nil, ErrPostNotFound
+         }
+         if err != nil {
+             return nil, err
+         }
+         if data, err := json.Marshal(newPostSnapshot(post)); err == nil {
+             if err := s.cache.Set(ctx, cache.PostDetailKey(postID), data, detailTTL()); err != nil {
+                 s.warnCache("set", postID, err)
+             }
+         }
+         return post, nil
+     })
+     if err != nil {
+         return nil, err
+     }
+     // 关键：Do 把同一个 *models.Post 发给所有等待者，
+     // applyViewCount 会改 ViewCount —— 每个调用方必须拿副本，否则 -race 报竞争。
+     post := *v.(*models.Post)
+     return s.applyViewCount(ctx, &post), nil
+     ```
+
+     `golang.org/x/sync` 已在 `go.mod` 中（indirect），import 后 `go mod tidy` 会转成直接依赖。
+
+  2. **不同 ID 只能靠入口防护**。缓存结构本身挡不住随机 id：布隆过滤器可以提前挡掉不存在的 id，但位不可删除、多实例需同步；已排期 6.11 作为练习引入进程内实现（单实例），设计见 `openspec/changes/add-scale-and-query/design.md` §11。部署层仍建议 IP/账号限流兜底。
+
+- **怎么提前发现**：`TestCachePenetrationConcurrentSameID`（当前红，修后应 DB 查询 1 次）、`TestCachePenetrationManyDistinctIDs`（固定「不同 ID 挡不住」的现状，避免误以为负缓存是万能的）、`TestCachePenetration`（顺序重复访问）。
+
+  ```bash
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+    go test -race ./service -run 'TestCachePenetration' -v -count=1
+  ```
+
+- **关联**：[post_cache_penetration_burst_test.go](../service/post_cache_penetration_burst_test.go)；[post.go](../service/post.go) 的 `Get`；下一条「缓存五坑」表的击穿行；`openspec/changes/add-scale-and-query/tasks.md` 任务组 6。
+
+## 2026-12-05 缓存五坑：先复现再修（任务组 6 实验清单）
+
+这篇是**预演**，不是已经踩到的坑：先写一个「裸缓存」版本（查库、回填、命中直接返回，不加任何防护），让下面五个问题真实出现，再逐项修复。每个实验都要先看到「修前」的数字，修完再看「修后」。
+
+| 实验 | 怎么复现 | 修前 | 修复 | 修后 |
+|---|---|---|---|---|
+| 穿透 | 500 并发请求不存在的 `id=999999` | DB 查 500 次 | 查库确认不存在后写 miss key，TTL 10s | DB 查 1 次 |
+| 击穿 | 50 并发请求同一个不存在的 `id`（或同一热点 key 刚过期） | DB 查 50 次 | `singleflight` 合并同 key，详见上一条「负缓存挡住重复 ID」 | DB 查 1 次（测试已写好，待实现） |
+| 雪崩 | 100 个 key 同一时刻写入、TTL 都是 60s | 同一秒 100 个 key 集体过期 | 实际 TTL = 60s + 0–15s 随机抖动 | 过期分散到 60–75s |
+| 脏读 | 读一次 → 改标题 → 再读 | TTL 到期前一直返回旧标题 | Update/Publish/Delete 成功后删 detail 和 miss key | 写后第一次读就是新值 |
+| 故障/慢响应 | `docker compose stop redis`；fake store 延迟 200ms | 500，或请求卡 200ms+ | 启动 Ping 失败注入 Noop；50ms 超时、不重试、错误当 miss | 仍 200，额外延迟 ≤50ms |
+
+**复现夹具**
+
+- fake `cache.Store`：记录 `Get/Set/Del` 次数，支持注入错误和延迟；记录每个 key 的 `expireAt`，可在不真等 60s 的情况下验证抖动。
+- 查库次数：GORM 查询回调 `atomic.AddInt64`，或在 service 测试里用计数版 repository fake。口径只数文章详情/浏览量查询，不数夹具 setup。
+
+**跑法**
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test ./service -run 'TestCache' -v -count=1
+
+docker compose up -d --wait redis && docker compose exec redis redis-cli ping   # PONG
+docker compose stop redis                                                        # 再跑接口，仍应 200
+```
+
+**怎么提前发现**
+
+建议测试名：`TestCachePenetration`、`TestCachePenetrationConcurrentSameID`（击穿/并发首访）、`TestCachePenetrationManyDistinctIDs`（随机 ID 边界）、`TestDetailTTLRange`、`TestInvalidationDeletesBothKeys`、`TestCacheErrorDegradesToDatabase`、`TestCacheDownDegradesToDatabase`。先确认修前指标（50 次、旧标题）真实出现，再写修复。
+
+**关联**
+
+`openspec/changes/add-scale-and-query/tasks.md` 6.1–6.9；[adversarial-checklist.md](adversarial-checklist.md) 的并发、异常故障、生命周期项。
+
 ## 2026-12-04 驱动超时错误不包 DeadlineExceeded，慢请求被报成 500
 
 - **现象**：6.8 观测探针用事务锁住 `posts` 表，让 INSERT 卡住，3 秒后请求返回 `500/50000` 而不是 `504/50400`：

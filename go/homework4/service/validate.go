@@ -87,3 +87,25 @@ func validatePostContent(content string) error {
 	}
 	return nil
 }
+
+// validateSearchQuery 校验搜索词，返回 trim 后的值；空串表示不过滤。
+func validateSearchQuery(raw string) (string, error) {
+	//去掉首尾
+	q := strings.TrimSpace(raw)
+	if q == "" {
+		return "", nil
+	}
+	//非法 UTF-8
+	if !utf8.ValidString(q) {
+		return "", fmt.Errorf("%w: 搜索词包含非法 UTF-8", ErrInvalidInput)
+	}
+	//含 NUL
+	if strings.ContainsRune(q, 0) {
+		return "", fmt.Errorf("%w: 搜索词包含 NUL 字符", ErrInvalidInput)
+	}
+	//长度
+	if utf8.RuneCountInString(q) > 200 {
+		return "", fmt.Errorf("%w: 搜索词长度不能超过 200 个字符", ErrInvalidInput)
+	}
+	return q, nil
+}

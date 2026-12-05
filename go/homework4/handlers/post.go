@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"blog/pkg/logger"
+	"blog/pkg/pagination"
 	"blog/pkg/response"
 	"blog/service"
 	"errors"
@@ -29,6 +30,7 @@ func (h *PostHandler) PostRoutes(public, protected *gin.RouterGroup) {
 	protected.PATCH("posts/:id/publish", h.Publish)
 	protected.GET("/users/me/posts", h.ListMine)
 	protected.GET("/users/me/posts/:id", h.GetMine)
+	public.GET("/posts/hot", h.Hot)
 	public.GET("/posts/:id", h.Get)
 	public.GET("/posts", h.List)
 }
@@ -97,16 +99,32 @@ func (h *PostHandler) Get(c *gin.Context) {
 
 // 获取列表
 func (h *PostHandler) List(c *gin.Context) {
-	//1.调用service
-	posts, err := h.post.List(c.Request.Context())
-	//2.只有数据库报错
+	// 1. 先解析 page/size；非法直接 400，不碰数据库
+	params, err := parsePage(c)
 	if err != nil {
+		response.BadRequest(c, "参数不合法")
+		return
+	}
+
+	// 2. q 原样传，trim/长度校验在 service 里
+	page, err := h.post.List(c.Request.Context(), c.Query("q"), params)
+	if err != nil {
+		if errors.Is(err, service.ErrInvalidInput) {
+			response.BadRequest(c, "参数不合法")
+			return
+		}
 		logger.FromContext(c.Request.Context()).Error("get post list failed", "err", err)
 		respondInternal(c, err, "服务器内部错误")
 		return
 	}
-	// 3. 转换 + 返回
-	response.Ok(c, toPostResponses(posts))
+
+	// 3. 摘要 DTO 装回 page，再套六字段信封
+	response.Ok(c, newPageResponse(pagination.Page[postSummaryResponse]{
+		Items: toPostResponses(page.Items),
+		Total: page.Total,
+		Page:  page.Page,
+		Size:  page.Size,
+	}))
 }
 
 // 更新文章
@@ -219,19 +237,31 @@ func (h *PostHandler) Publish(c *gin.Context) {
 
 // ListMine自己的文章列
 func (h *PostHandler) ListMine(c *gin.Context) {
-	//获取userID
+	// 1. 登录用户（中间件已拦 401，这里保持原样兜底）
 	userID, ok := currentUserID(c)
 	if !ok {
 		return
 	}
-	posts, err := h.post.ListMine(c, userID)
+	// 2. 分页参数：非法直接 400，不查库
+	params, err := parsePage(c)
 	if err != nil {
-		//报错的加logger
+		response.BadRequest(c, "参数不合法")
+		return
+	}
+	// 3. 调 service
+	page, err := h.post.ListMine(c.Request.Context(), userID, params)
+	if err != nil {
 		logger.FromContext(c.Request.Context()).Error("获取我的文章列表失败", "err", err)
 		respondInternal(c, err, "服务器内部错误")
 		return
 	}
-	response.Ok(c, toPostResponses(posts))
+	// 4. 八字段摘要 + 六字段信封
+	response.Ok(c, newPageResponse(pagination.Page[postSummaryResponse]{
+		Items: toPostResponses(page.Items),
+		Total: page.Total,
+		Page:  page.Page,
+		Size:  page.Size,
+	}))
 }
 
 // GetMine自己的某一篇文章
@@ -257,4 +287,42 @@ func (h *PostHandler) GetMine(c *gin.Context) {
 		return
 	}
 	response.Ok(c, toPostResponse(post))
+}
+
+// 热门文章
+func (h *PostHandler) Hot(c *gin.Context) {
+	limit, err := parseLimit(c)
+	if err != nil {
+		response.BadRequest(c, "参数不合法")
+		return
+	}
+	posts, err := h.post.Hot(c.Request.Context(), limit)
+	if err != nil {
+		logger.FromContext(c.Request.Context()).Error("get hot posts failed", "err", err)
+		respondInternal(c, err, "服务器内部错误")
+		return
+	}
+	response.Ok(c, hotResponse{
+		Items: toPostResponses(posts),
+		Limit: limit,
+	})
+}
+
+// parseLimit：空 → 10；非整数 → 错误；<1 → 10；>50 → 50。
+func parseLimit(c *gin.Context) (int, error) {
+	raw := c.Query("limit")
+	if raw == "" {
+		return 10, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, err
+	}
+	if n < 1 {
+		return 10, nil
+	}
+	if n > 50 {
+		return 50, nil
+	}
+	return n, nil
 }

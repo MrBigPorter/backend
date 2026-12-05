@@ -39,13 +39,14 @@
 | 0 | POST | /api/v1/posts | 是 | 创建文章 |
 | 0 | PUT | /api/v1/posts/:id | 是 | 更新，仅作者（迭代 4 起 admin 可操作） |
 | 0 | DELETE | /api/v1/posts/:id | 是 | 删除，仅作者（迭代 4 起 admin 可操作） |
-| 1 | GET | /api/v1/posts/:id/comments | 否 | 某文章评论列表 |
+| 1 | GET | /api/v1/posts/:id/comments | 否 | 某文章评论列表（迭代 3 起分页） |
 | 1 | POST | /api/v1/posts/:id/comments | 是 | 发表评论 |
 | 1 | DELETE | /api/v1/comments/:id | 是 | 删除评论，仅评论作者 |
 | 2 | PATCH | /api/v1/posts/:id/publish | 是 | 草稿发布，重复发布幂等 |
-| 2 | GET | /api/v1/users/me/posts | 是 | 作者文章列表，含草稿（本迭代全量） |
+| 2 | GET | /api/v1/users/me/posts | 是 | 作者文章列表，含草稿（迭代 3 起分页） |
 | 2 | GET | /api/v1/users/me/posts/:id | 是 | 作者文章详情，含草稿 |
-| 3 | GET | /api/v1/posts?page=&size=&q=&tag= | 否 | 分页/搜索/标签筛选 |
+| 3 | GET | /api/v1/posts?page=&size=&q= | 否 | 分页/搜索 |
+| 3 | GET | /api/v1/posts/hot?limit= | 否 | 热门文章，按浏览量近似排序 |
 | 4 | GET | /api/v1/users/me | 是 | 当前用户资料 |
 | 4 | PUT | /api/v1/users/me | 是 | 更新昵称/头像 |
 | 4 | PUT | /api/v1/users/me/password | 是 | 修改密码 |
@@ -133,23 +134,57 @@ Content-Type: application/json
 
 列表类接口（公开列表、作者列表）返回不含 `content` 的八字段摘要。响应不包含 `email`、`password`、`token_version`、`deleted_at`。
 
-### 文章列表（迭代 0，公开）
+### 文章列表（迭代 3，公开，分页 + 搜索）
 
 ```http
-GET /api/v1/posts
+GET /api/v1/posts?page=1&size=10&q=并发
 ```
 
-成功返回 200，data 为数组，按 `created_at` 倒序、同一时间按 `id` 倒序；无数据时是 `[]`，不是 `null`。本迭代不分页。
+成功返回 200，`data` 是[分页信封](#分页迭代-3)：`items` 为当前页摘要，按 `created_at` 倒序、同一时间按 `id` 倒序；无数据时 `items` 是 `[]`。**BREAKING**：迭代 2 的 `data` 是裸数组，客户端改为从 `data.items` 取列表。
 
 列表只返回摘要字段，**不包含 `content`**；正文只在详情接口返回。只包含 `status=published` 且未软删除的文章，草稿和已删除文章一律不可见。
 
+`q` 是可选标题搜索词：先 trim，空串等于不过滤；按字符计最多 200 个，超长、含 NUL 或非法 UTF-8 返回 400/`40000`。`%`、`_`、`\` 按字面匹配，不会被当成通配符（`LIKE` 转义在 repository 完成）。
+
 ```json
-{"code":0,"message":"ok","data":[
-  {"id":2,"title":"第二篇","user_id":1,"username":"porter","status":"published","view_count":12,"created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"}
-]}
+{"code":0,"message":"ok","data":{
+  "items":[
+    {"id":2,"title":"第二篇","user_id":1,"username":"porter","status":"published","view_count":12,"created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"}
+  ],
+  "page":1,
+  "size":10,
+  "total":1,
+  "total_pages":1,
+  "has_next":false
+}}
 ```
 
-公开接口不读取 `Authorization`：带上无效或旧 token 仍返回 200。数据库错误返回 500。
+- 400 `page`/`size` 非法，或 `q` 超长/含 NUL/非法 UTF-8（`code=40000`），不查库
+- 500 数据库错误（`code=50000`）
+
+公开接口不读取 `Authorization`：带上无效或旧 token 仍返回 200。
+
+### 热门文章（迭代 3，公开）
+
+```http
+GET /api/v1/posts/hot?limit=10
+```
+
+- 200：`data` 为 `{items, limit}`，`items` 是不含 `content` 的八字段摘要，按 `view_count` 倒序、同浏览量按 `id` 倒序
+- 只包含 `status=published` 且未软删除的文章；没有数据时 `items` 是 `[]`，不是 404
+- `limit`：默认 10；空或 `<1` 归一化为 10；`>50` 截断为 50；非整数（`abc`、`2.5`、超大数）返回 400/`40000`，不查库
+- 500：数据库错误（`code=50000`）
+
+```json
+{"code":0,"message":"ok","data":{
+  "items":[
+    {"id":9,"title":"最热","user_id":1,"username":"porter","status":"published","view_count":100,"created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"}
+  ],
+  "limit":10
+}}
+```
+
+`view_count` 是近似值：浏览量先累加在内存，由 Ticker 每 5 秒批量落库（迭代 2 tasks 5.2），因此热门排序最多滞后约一个刷新周期，刚产生的浏览可能尚未体现。热门接口不参与分页，只按 `limit` 取 Top N。
 
 ### 文章详情（迭代 0，公开）
 
@@ -248,26 +283,32 @@ Authorization: Bearer <token>
 - 404 文章不存在、已软删除，或目标是他人的草稿（`code=40400`），不泄露草稿存在
 - 500 数据库错误（`code=50000`）
 
-### 作者文章列表（迭代 2，需登录）
+### 作者文章列表（迭代 3，需登录，分页）
 
 ```http
-GET /api/v1/users/me/posts
+GET /api/v1/users/me/posts?page=1&size=10
 Authorization: Bearer <token>
 ```
 
-返回当前用户所有未删除文章，**包含草稿**，不包含他人文章。按 `created_at DESC, id DESC` 排序；无文章时 `data` 为 `[]`。
+返回当前用户未删除文章，**包含草稿**，不包含他人文章。`data` 是[分页信封](#分页迭代-3)，按 `created_at DESC, id DESC` 排序；无文章时 `items` 为 `[]`。**BREAKING**：迭代 2 的 `data` 是裸数组，客户端改为从 `data.items` 取列表。
 
 每项是不含 `content` 的八字段摘要，包含 `status` 与 `view_count`：
 
 ```json
-{"code":0,"message":"ok","data":[
-  {"id":3,"title":"草稿","user_id":1,"username":"porter","status":"draft","view_count":0,"created_at":"2026-11-29T11:00:00Z","updated_at":"2026-11-29T11:00:00Z"}
-]}
+{"code":0,"message":"ok","data":{
+  "items":[
+    {"id":3,"title":"草稿","user_id":1,"username":"porter","status":"draft","view_count":0,"created_at":"2026-11-29T11:00:00Z","updated_at":"2026-11-29T11:00:00Z"}
+  ],
+  "page":1,
+  "size":10,
+  "total":1,
+  "total_pages":1,
+  "has_next":false
+}}
 ```
 
-本迭代全量返回，不分页；分页在迭代 3 接入。
-
-- 200 成功；无文章时为 `[]`
+- 200 成功；页越界时 `items: []`，`total` 为真实总数
+- 400 `page`/`size` 非法（`code=40000`），不查库；未登录仍优先 401
 - 401 未登录或 token 失效（`code=40100`）
 - 503 鉴权时数据库不可用（`code=50301`）
 - 500 数据库错误（`code=50000`）
@@ -287,23 +328,32 @@ Authorization: Bearer <token>
 - 404 文章不存在、已软删除，或属于他人（`code=40400`）
 - 500 数据库错误（`code=50000`）
 
-### 评论列表（迭代 1，公开）
+### 评论列表（迭代 3，公开，分页）
 
 ```http
-GET /api/v1/posts/1/comments
+GET /api/v1/posts/1/comments?page=1&size=10
 ```
 
-成功返回 200，data 为数组，按 `created_at` 升序、同一时间按 `id` 升序；无评论时是 `[]`。只返回已通过（`status=approved`）且未删除的评论。
+成功返回 200，`data` 是[分页信封](#分页迭代-3)：`items` 按 `created_at` 升序、同一时间按 `id` 升序；无评论时 `items` 是 `[]`。只返回已通过（`status=approved`）且未删除的评论。**BREAKING**：迭代 1 的 `data` 是裸数组，客户端改为从 `data.items` 取列表。
+
+每项是六字段评论 DTO，**不包含 `status`**：
 
 ```json
-{"code":0,"message":"ok","data":[
-  {"id":1,"post_id":1,"user_id":2,"username":"alice","content":"写得不错","created_at":"2026-11-30T10:00:00Z"}
-]}
+{"code":0,"message":"ok","data":{
+  "items":[
+    {"id":1,"post_id":1,"user_id":2,"username":"alice","content":"写得不错","created_at":"2026-11-30T10:00:00Z"}
+  ],
+  "page":1,
+  "size":10,
+  "total":1,
+  "total_pages":1,
+  "has_next":false
+}}
 ```
 
-- 200：公开接口，不读取 `Authorization`；带无效或旧 token 仍返回 200
-- 400：`:id` 为 `0`、负数或非数字（`code=40000`），不查库
-- 404：文章不存在（`code=40400`，「资源不存在」）
+- 200：公开接口，不读取 `Authorization`；带无效或旧 token 仍返回 200；页越界时 `items: []`，`total` 仍是真实总数
+- 400：`:id` 为 `0`、负数或非数字，或 `page`/`size` 非法（`code=40000`），不查库
+- 404：文章不存在、草稿或已软删除（`code=40400`，「资源不存在」）；文章不可见优先于返回空列表
 - 500：数据库错误（`code=50000`）
 
 ### 发表评论（迭代 1，需登录）
@@ -350,19 +400,51 @@ Authorization: Bearer <token>
 
 ### 分页（迭代 3）
 
+公开文章列表、作者文章列表、评论列表共用同一套参数与响应信封。**BREAKING**：迭代 2 的列表 `data` 是裸数组，迭代 3 起改为下面的对象，客户端必须从 `data.items` 取列表。
+
+请求参数：
+
+| 参数 | 默认 | 合法范围 | 非法时 |
+|---|---|---|---|
+| page | 1 | 1–1000000，越界自动归一化 | `abc`、`1.5`、超出 int64 → 400/`40000`，不查库 |
+| size | 10 | 1–100，越界自动归一化 | 同上 |
+| q | 空 | trim 后 1–200 个字符；仅公开文章列表支持 | 超长、含 NUL、非法 UTF-8 → 400/`40000`，不查库 |
+
+`page=0`、`page=-1`、`size=0`、`size=101` 这类整数不做报错，按最近合法值处理（1 / 1 / 10 / 100）。`q` 的 `%`、`_`、`\` 按字面匹配，由 repository 做 `LIKE` 转义；空白 `q` 等价于不传。
+
 ```http
-GET /api/v1/posts?page=2&size=10&q=gorm&tag=go
+GET /api/v1/posts?page=2&size=10
 ```
 
-`page` 默认 1，`size` 默认 10、上限 100，越界自动归一化；空结果返回 `[]`。
+成功返回 200，`data` 恰好六个字段：
 
-作者列表计划复用同一套参数与六字段信封：
-
-```http
-GET /api/v1/users/me/posts?page=2&size=10
+```json
+{"code":0,"message":"ok","data":{
+  "items":[{"id":20,"title":"第二十篇","user_id":1,"username":"porter","status":"published","view_count":12,"created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"}],
+  "page":2,
+  "size":10,
+  "total":25,
+  "total_pages":3,
+  "has_next":true
+}}
 ```
 
-需要登录，只返回当前用户的 `draft` 与 `published` 文章，每项是不含 `content` 的八字段摘要。**迭代 2 尚未分页**，作者列表当前全量返回；上表参数在迭代 3 接入，不要按已支持分页使用。
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| items | 数组 | 当前页数据；无数据时是 `[]`，不是 `null` |
+| page | 整数 | 当前页码，从 1 开始 |
+| size | 整数 | 每页条数 |
+| total | 整数 | 过滤后的总条数，来自数据库 `count(*)` |
+| total_pages | 整数 | 总页数，向上取整；`total=0` 时为 0 |
+| has_next | 布尔 | 当前页之后是否还有数据，等价于 `page*size < total` |
+
+排序与过滤不变：公开列表只含 `published` 且未软删除的文章，按 `created_at DESC, id DESC`；作者列表含本人 `draft` 与 `published`，同样排序；评论只含 `approved` 且未删除，按 `created_at ASC, id ASC`。热门接口不走分页，只有 `limit`（见[热门文章](#热门文章迭代-3公开)）。
+
+- 200 成功；页越界时 `items: []`，`total` 仍是真实总数
+- 400 `page`/`size` 不是整数或超出 int64，或 `q` 非法（`code=40000`），不查询数据库
+- 其他错误（401、404、500）与各列表接口原有约定一致
+
+> 实现状态：公开文章列表、作者列表、热门文章、评论列表均已接入（迭代 3 第 3–5 组）。
 
 ## 四、迭代 0 冒烟脚本
 
@@ -396,5 +478,7 @@ curl -s -X DELETE $BASE/posts/1 -H "Authorization: Bearer $TOKEN"
 # 先在另一个终端起服务（air 或 go run .）
 SMOKE_BASE_URL=http://localhost:8080 go test -tags smoke -count=1 -v ./smoke
 ```
+
+服务默认开启限流，冒烟串行请求可能触发 429；测试客户端会按 `Retry-After` 自动重试（最多 5 次），无需额外配置。想跑得更快，可在启动服务时设 `RATE_LIMIT_ENABLED=false`。
 
 覆盖注册、重复注册、username/email 登录、枚举防护、缺字段、1MB 请求体上限；第 8 条覆盖文章全流程与受保护接口 401/旧 token/403/404；第 9、10 条覆盖未知路由 404、错误方法 405 与 `X-Request-ID`/`request_id` 回显。评论流程、`/healthz` 冒烟待实现后补入。默认 `go test ./...` 不会运行冒烟。

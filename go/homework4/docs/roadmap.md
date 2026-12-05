@@ -9,11 +9,35 @@
 | 0 | MVP | 注册/登录、文章 CRUD | 项目骨架、Viper 配置、handler/service、统一返回、Compose 起 PG、AutoMigrate | 无（故意留技术债） | 可演示 |
 | 1 | 评论 + 生产基线 | 评论 | golang-migrate、优雅关闭、Request-ID、healthz、slog 结构化日志、统一错误出口、Makefile、首批测试 | 基线迁移、建表+外键+索引、down | **作业交付点** |
 | 2 | 文章生命周期 | 草稿/发布、软删除、浏览量 | 状态机、GORM 软删除、atomic 计数+Ticker、异步日志、超时中间件 | 加列+默认值+回填、数据迁移、索引 | 可交付 |
-| 3 | 规模与查询 | 公开/作者列表分页、评论分页、标题搜索、热门文章 | 分页、Preload 防 N+1、EXPLAIN、Redis 缓存、限流 | 索引、pg_trgm、并发建索引的坑 | 可交付 |
+| 3 | 规模与查询 | 公开/作者列表分页、评论分页、标题搜索、热门文章 | 六字段分页信封、`pg_trgm` 搜索、热门 Top N、Redis 缓存（TTL 抖动/负缓存/singleflight/布隆）、IP 令牌桶限流 | 索引、`pg_trgm` 扩展、并发建索引的坑 | 已交付并归档（2026-12-05） |
 | 4 | 用户体系 | 昵称/头像、角色、改密码、评论审核/管理员 | RBAC、JWT claims 兼容旧 token、评论审核状态机 | 加列回填、大小写不敏感唯一索引 | 可交付 |
 | 5 | 标签系统 | 标签、按标签筛选 | GORM many2many | 关联表、复合主键、唯一约束 | 可交付 |
 | 6 | 生产化收尾 | 无新业务 | Prometheus、Swagger、CORS、CI、lint、全量测试、日志采集（Vector/Alloy → Loki → Grafana）、发布演练 | 版本升级演练、兼容旧代码发布 | 可交付 |
 | 7 | 并发与高负载专项 | 详情聚合、缓存击穿防护、审核/通知队列、计数分片 | errgroup、singleflight、worker pool、atomic 分片、pprof/goleak、连接池调优、Kafka 日志缓冲演练 | 无新增结构（点赞分片依赖点赞功能） | 压测报告 + 并发测试 |
+
+## 迭代 3 交付状态（2026-12-05）
+
+`add-scale-and-query` 已实现第 1–9 节，集成与对抗性验收通过并归档（2026-12-05）。证据见 `openspec/changes/archive/2026-12-05-add-scale-and-query/tasks.md` 与 `docs/test-report.md` 第十八、十九节；规格已并入 `posts`、`comments`、`production-baseline`。
+
+**已交付能力**
+
+- 公开列表、作者列表、评论列表统一分页：`page/size` 归一化，默认 `1/10`，`size` 上限 100，返回 `items/total/page/size/total_pages/has_next` 六字段信封。
+- 公开列表标题搜索：`q` 走 `pg_trgm` GIN 索引，空 `q` 视为不过滤；非法 UTF-8、NUL、超长查询返回 400。
+- 热门文章：`GET /api/v1/posts/hot?limit=`，按 `view_count` 取已发布文章 Top N，同分按 `id` 倒序。
+- 迁移 000005：`pg_trgm` 扩展与标题 GIN 索引、列表复合索引（并发建索引注意事项见迁移注释）。
+- Redis 详情缓存：`cache_ttl_seconds` 为基础 TTL（默认 60s）+ 0–15s 抖动；负缓存 10s；singleflight 合并同 key 回源；布隆过滤器在缓存前挡不存在的 ID。Redis 未配置或故障时降级直查数据库。
+- 公开读与登录/注册按 `ClientIP()` 令牌桶限流：`rate_limit_rps/burst/idle_seconds` 可配，超限 429/`42900` + `Retry-After`；OPTIONS、`/healthz` 与受保护写不消耗令牌。
+
+**已知边界**
+
+- 分页基于 `OFFSET`：翻到很深时数据库仍需扫描并丢弃前 N 行，成本随页码增长；游标分页未实现。
+- 热门排序是近似的：`view_count` 来自迭代 2 的进程内计数 + 5 秒批量落库，最多滞后一个刷新周期；进程被强杀时未落库的增量会丢。
+- 限流是单实例语义：每个进程各自维护 IP 限流器 `map`，多实例部署时实际阈值是「单实例阈值 × 实例数」；同一 NAT 出口的多个用户共享一个 IP 配额。
+- 布隆过滤器只适合单实例：本实例看不到其他实例的发布事件，多实例须关闭或改为共享/定期重建；删除不从位图移除，残留只会多查一次库。
+
+## 热门文章（迭代 3）
+
+热门按 `view_count` 取 Top N（`GET /api/v1/posts/hot?limit=`），只含 `status=published` 且未软删除的文章，同浏览量按 `id` 倒序。`view_count` 由迭代 2 的内存计数 + 5 秒 Ticker 批量落库维护，因此排序是**近似**的：最多滞后约一个刷新周期，刚产生的浏览可能还没计入；正常停机前会 `FlushAllViews` 排空，只有进程被强杀时未落库的增量才会丢。规模再大时再引入 Redis 排行榜或定时物化 `hot_posts` 表，不在迭代 3 做。
 
 ## 评论后续项（迭代 1 非目标）
 
@@ -24,7 +48,7 @@
 | 评论审核接口（approve/reject） | 迭代 4 | 复用 `status` 列：`pending → approved/rejected`，终态不可再改，重复审核 409 |
 | 管理员身份 | 迭代 4 | `users.role` 或配置白名单，随审核接口一起定；复用 `RequireAuth` |
 | 审核队列 | 迭代 4 | 管理员分页查看 pending 评论；与评论分页共用分页方案 |
-| 评论分页 | 迭代 3 | 与文章分页一起定参数、响应结构；列表当前全量返回 |
+| 评论分页 | 迭代 3（已完成） | `page/size` + 六字段信封，默认 1/10、上限 100；与文章分页共用 `pkg/pagination` |
 | 敏感词过滤 | 迭代 4 | 审核配套；命中可转 `pending` 或直接 `rejected` |
 | 楼中楼回复 | 未排期（候选「互动增强」） | 需迁移加 `parent_id`，先定层级上限与父评论删除策略 |
 | 点赞 | 未排期（候选「互动增强」） | 需新表与计数，注意并发与幂等 |

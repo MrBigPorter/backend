@@ -10,6 +10,12 @@ import (
 	"gorm.io/gorm"
 )
 
+type PostListOptions struct {
+	Query  string
+	Limit  int
+	Offset int
+}
+
 // PostRepository 收口 posts 表的读写。
 type PostRepository interface {
 	// Create 插入文章；成功后 GORM 会把自增 ID 回填到 post.ID。
@@ -20,16 +26,25 @@ type PostRepository interface {
 	FindByID(ctx context.Context, id uint) (*models.Post, error)
 
 	// ListPublished 返回全部已发布且未删除的文章，按创建时间倒序。
-	ListPublished(ctx context.Context) ([]models.Post, error)
+	ListPublished(ctx context.Context, ops PostListOptions) ([]models.Post, int64, error)
 
 	//只查当前用户，包含 draft 和 published；不含他人文章。
-	ListByAuthor(ctx context.Context, userID uint) ([]models.Post, error)
+	ListByAuthor(ctx context.Context, userID uint, limit, offset int) ([]models.Post, int64, error)
+
+	// ListHot 返回浏览量最高的已发布文章，只含未软删。
+	ListHot(ctx context.Context, limit int) ([]models.Post, error)
 
 	//按id，user_id条件，草稿和已发布都能查到
 	FindByIDForAuthor(ctx context.Context, usrID, postID uint) (*models.Post, error)
 
 	// FindPublishedByID 只查已发布且未删除的文章；草稿/已删/不存在都返回 ErrNotFound。
 	FindPublishedByID(ctx context.Context, id uint) (*models.Post, error)
+
+	//把所有已发布文章的 id 一次列出来
+	ListPublishedIDs(ctx context.Context) ([]uint, error)
+
+	// FindPublishedViewCount 只查已发布文章的 view_count 单列，命中缓存时用。
+	FindPublishedViewCount(ctx context.Context, id uint) (int64, error)
 
 	// FindForAuth 只查 id、user_id，用于 404 和 403 判断。
 	// 不加载作者，也不读正文，减少不必要的数据。
@@ -78,19 +93,47 @@ func (r *postRepository) FindByID(ctx context.Context, id uint) (*models.Post, e
 	return &post, nil
 }
 
-// ListPublished 返回全部已发布且未删除的文章，按创建时间倒序。
-func (r *postRepository) ListPublished(ctx context.Context) ([]models.Post, error) {
-	//初始化切片，确保没有数据的时候可以返回[]
-	posts := []models.Post{}
-	// 查作者(公开信息)以及发布且未删除的文章，按创建时间倒序
-	err := r.db.WithContext(ctx).
-		Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at").
-		Preload("User", selectUserPublic).Where("status = ?", models.PostStatusPublished).
-		Order("created_at DESC, id DESC").Find(&posts).Error
-	if err != nil {
-		return nil, err
+// ListPublished 分页查询公开文章（已发布、未删除），并返回过滤后的总条数。
+//
+// 两个返回值各管一件事：
+//   - posts：当前页那几行，受 Limit/Offset 限制
+//   - total：满足同一套过滤条件的全部条数，分页器用它算 total_pages/has_next
+//
+// 过滤条件只写一份，count 和列表各调用一次，避免两处条件不一致导致 total 错。
+func (r *postRepository) ListPublished(ctx context.Context, ops PostListOptions) ([]models.Post, int64, error) {
+	// applyFilters 只负责拼 WHERE 条件，不执行 SQL；每次调用都从一条新链开始。
+	// 不复用同一个 *gorm.DB，是因为 Count() 会改写这条链的 SELECT 子句，
+	// 复用会让后面的 Find 带上 count(*) 的残留。
+	applyFilters := func(db *gorm.DB) *gorm.DB {
+		// Model(&models.Post{})：指定查 posts 表，GORM 同时自动补 deleted_at IS NULL。
+		db = db.Model(&models.Post{}).Where("status = ?", models.PostStatusPublished)
+		// Query 为空表示不搜索；非空时按标题做字面量包含匹配：
+		// 先转义 % _ \，再包上 %...%，交给 ILIKE 做不区分大小写的包含。
+		if ops.Query != "" {
+			db = db.Where(`title ILIKE ? ESCAPE '\'`, "%"+escapeLikePattern(ops.Query)+"%")
+		}
+		return db
 	}
-	return posts, nil
+
+	// 第一步：只查数量。条件必须和下面列表完全一致。
+	var total int64
+	if err := applyFilters(r.db.WithContext(ctx)).Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	// 第二步：取当前页。Select 只取列表要展示的列，不读正文 content。
+	posts := []models.Post{} // 空结果也返回 []，不能是 nil
+	err := applyFilters(r.db.WithContext(ctx)).
+		Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at").
+		Preload("User", selectUserPublic).
+		Order("created_at DESC, id DESC").
+		Limit(ops.Limit).
+		Offset(ops.Offset).
+		Find(&posts).Error
+	if err != nil {
+		return nil, 0, err
+	}
+	return posts, total, nil
 }
 
 // FindPublishedByID 只查已发布且未删除的文章；草稿/已删/不存在都返回 ErrNotFound。
@@ -110,19 +153,76 @@ func (r *postRepository) FindPublishedByID(ctx context.Context, id uint) (*model
 	return &post, nil
 }
 
-// 只查当前用户，包含 draft 和 published；不含他人文章。
-func (r *postRepository) ListByAuthor(ctx context.Context, userID uint) ([]models.Post, error) {
-	//初始化空切片
-	posts := []models.Post{}
-	//查用户的文章，包含draft、published,排序时间，ID
+// 把所有已发布文章的 id 一次列出来
+func (r *postRepository) ListPublishedIDs(ctx context.Context) ([]uint, error) {
+	var ids []uint
 	err := r.db.WithContext(ctx).
-		Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at").
-		Preload("User", selectUserPublic).Where("user_id = ?", userID).Order("created_at DESC, id DESC").Find(&posts).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, ErrNotFound
-	}
-	return posts, err
+		Model(&models.Post{}).
+		Where("status = ?", models.PostStatusPublished).
+		Order("id").
+		Pluck("id", &ids).Error
+	return ids, err
+}
 
+// FindPublishedViewCount 只查已发布且未删除文章的 view_count，命中缓存时用。
+// 不读正文、不加载作者，避免为了一个计数把整行拖出来。
+func (r *postRepository) FindPublishedViewCount(ctx context.Context, id uint) (int64, error) {
+	var post models.Post
+
+	err := r.db.WithContext(ctx).
+		Select("view_count").
+		Where("id = ? AND status = ?", id, models.PostStatusPublished).
+		First(&post).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	return post.ViewCount, nil
+}
+func (r *postRepository) ListByAuthor(ctx context.Context, userID uint, limit, offset int) ([]models.Post, int64, error) {
+
+	// 同一个过滤条件给 count 和列表用，total 才和 items 对得上
+	applyFilters := func(db *gorm.DB) *gorm.DB {
+		// Model 自动带 deleted_at IS NULL
+		return db.Model(&models.Post{}).Where("user_id = ?", userID)
+	}
+
+	var total int64
+	if err := applyFilters(r.db.WithContext(ctx)).Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	posts := []models.Post{}
+	err := applyFilters(r.db.WithContext(ctx)).
+		Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at").
+		Preload("User", selectUserPublic).
+		Order("created_at DESC,id DESC").
+		Limit(limit).Offset(offset).Find(&posts).Error
+	if err != nil {
+		return nil, 0, err
+	}
+	return posts, total, nil
+
+}
+
+// ListHot 返回浏览量最高的已发布文章，只含未软删。
+func (r *postRepository) ListHot(ctx context.Context, limit int) ([]models.Post, error) {
+	posts := []models.Post{}
+	err := r.db.WithContext(ctx).
+		Model(&models.Post{}).
+		Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at").
+		Preload("User", selectUserPublic).
+		Where("status = ?", models.PostStatusPublished).
+		Order("view_count DESC,id DESC").
+		Limit(limit).
+		Find(&posts).Error
+	if err != nil {
+		return nil, err
+	}
+
+	return posts, err
 }
 
 // 按id，user_id条件查一条数据，草稿和已发布都能查到
@@ -226,4 +326,12 @@ func (r *postRepository) BatchIncrementViewCount(ctx context.Context, deltas map
 		"WHERE posts.id = v.id AND posts.deleted_at IS NULL"
 	return r.db.WithContext(ctx).Exec(sql, args...).Error
 
+}
+
+// LIKE / ILIKE 的模式串里，这三个字符有特殊含义；不转义，用户在搜索框输入的字面量就会被当成通配符
+func escapeLikePattern(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`) // 1. 反斜杠先换
+	s = strings.ReplaceAll(s, "%", `\%`) // 2. 百分号
+	s = strings.ReplaceAll(s, "_", `\_`) // 3. 下划线
+	return s
 }

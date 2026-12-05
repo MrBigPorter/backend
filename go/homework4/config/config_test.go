@@ -245,6 +245,61 @@ log_queue_size: 0
 			wantErr: "log_queue_size",
 		},
 		{
+			name: "缓存 TTL 为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+cache_ttl_seconds: 0
+`,
+			wantErr: "cache_ttl_seconds",
+		},
+		{
+			name: "Redis DB 为负数",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+redis_db: -1
+`,
+			wantErr: "redis_db",
+		},
+		{
+			name: "限流 RPS 为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+rate_limit_rps: 0
+`,
+			wantErr: "rate_limit_rps",
+		},
+		{
+			name: "限流桶容量为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+rate_limit_burst: 0
+`,
+			wantErr: "rate_limit_burst",
+		},
+		{
+			name: "限流空闲回收时间为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+rate_limit_idle_seconds: 0
+`,
+			wantErr: "rate_limit_idle_seconds",
+		},
+		{
 			name: "合法 prod",
 			env:  "prod",
 			body: `
@@ -416,5 +471,123 @@ jwt_secret: "`+devJWTSecret+`"
 	}
 	if cfg.LogQueueSize != 8 {
 		t.Fatalf("LogQueueSize = %d，期望 8", cfg.LogQueueSize)
+	}
+}
+
+// 缓存未配置时：地址为空（禁用），TTL 落到默认 60s，DB 编号 0。
+func TestLoadCacheDefaults(t *testing.T) {
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if cfg.RedisAddr != "" {
+		t.Fatalf("RedisAddr = %q，期望空（禁用缓存）", cfg.RedisAddr)
+	}
+	if cfg.RedisPassword != "" {
+		t.Fatalf("RedisPassword = %q，期望空", cfg.RedisPassword)
+	}
+	if cfg.RedisDB != 0 {
+		t.Fatalf("RedisDB = %d，期望 0", cfg.RedisDB)
+	}
+	if cfg.CacheTTLSeconds != 60 {
+		t.Fatalf("CacheTTLSeconds = %d，期望 60", cfg.CacheTTLSeconds)
+	}
+}
+
+// 四个缓存参数都要能被环境变量覆盖。
+func TestLoadCacheEnvOverride(t *testing.T) {
+	t.Setenv("REDIS_ADDR", "redis.internal:6379")
+	t.Setenv("REDIS_PASSWORD", "secret")
+	t.Setenv("REDIS_DB", "3")
+	t.Setenv("CACHE_TTL_SECONDS", "120")
+
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if cfg.RedisAddr != "redis.internal:6379" {
+		t.Fatalf("RedisAddr = %q", cfg.RedisAddr)
+	}
+	if cfg.RedisPassword != "secret" {
+		t.Fatalf("RedisPassword = %q", cfg.RedisPassword)
+	}
+	if cfg.RedisDB != 3 {
+		t.Fatalf("RedisDB = %d，期望 3", cfg.RedisDB)
+	}
+	if cfg.CacheTTLSeconds != 120 {
+		t.Fatalf("CacheTTLSeconds = %d，期望 120", cfg.CacheTTLSeconds)
+	}
+}
+
+// 四个限流参数缺省时落到默认值：开启、每秒 5 个、突发 10、空闲 5 分钟。
+func TestLoadRateLimitDefaults(t *testing.T) {
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if !cfg.RateLimitEnabled {
+		t.Fatal("RateLimitEnabled = false，期望默认开启")
+	}
+	if cfg.RateLimitRPS != 5 {
+		t.Fatalf("RateLimitRPS = %g，期望 5", cfg.RateLimitRPS)
+	}
+	if cfg.RateLimitBurst != 10 {
+		t.Fatalf("RateLimitBurst = %d，期望 10", cfg.RateLimitBurst)
+	}
+	if cfg.RateLimitIdleSeconds != 300 {
+		t.Fatalf("RateLimitIdleSeconds = %d，期望 300", cfg.RateLimitIdleSeconds)
+	}
+}
+
+// 四个限流参数都要能被环境变量覆盖，包括布尔开关。
+func TestLoadRateLimitEnvOverride(t *testing.T) {
+	t.Setenv("RATE_LIMIT_ENABLED", "false")
+	t.Setenv("RATE_LIMIT_RPS", "2.5")
+	t.Setenv("RATE_LIMIT_BURST", "20")
+	t.Setenv("RATE_LIMIT_IDLE_SECONDS", "60")
+
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if cfg.RateLimitEnabled {
+		t.Fatal("RateLimitEnabled = true，期望被环境变量覆盖为 false")
+	}
+	if cfg.RateLimitRPS != 2.5 {
+		t.Fatalf("RateLimitRPS = %g，期望 2.5", cfg.RateLimitRPS)
+	}
+	if cfg.RateLimitBurst != 20 {
+		t.Fatalf("RateLimitBurst = %d，期望 20", cfg.RateLimitBurst)
+	}
+	if cfg.RateLimitIdleSeconds != 60 {
+		t.Fatalf("RateLimitIdleSeconds = %d，期望 60", cfg.RateLimitIdleSeconds)
 	}
 }

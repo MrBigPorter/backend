@@ -30,6 +30,18 @@ type Config struct {
 	ViewFlushTimeout   time.Duration `mapstructure:"view_flush_timeout"`
 	ViewFlushBatchSize int           `mapstructure:"view_flush_batch_size"`
 	LogQueueSize       int           `mapstructure:"log_queue_size"`
+
+	// Redis 详情缓存；RedisAddr 为空表示不启用（上层注入 Noop）
+	RedisAddr       string `mapstructure:"redis_addr"`
+	RedisPassword   string `mapstructure:"redis_password"`
+	RedisDB         int    `mapstructure:"redis_db"`
+	CacheTTLSeconds int    `mapstructure:"cache_ttl_seconds"`
+
+	// 公开接口限流；RateLimitEnabled 为 false 时 router 不挂中间件
+	RateLimitEnabled     bool    `mapstructure:"rate_limit_enabled"`
+	RateLimitRPS         float64 `mapstructure:"rate_limit_rps"`
+	RateLimitBurst       int     `mapstructure:"rate_limit_burst"`
+	RateLimitIdleSeconds int     `mapstructure:"rate_limit_idle_seconds"`
 }
 
 func Load() (*Config, error) {
@@ -81,6 +93,18 @@ func Load() (*Config, error) {
 	v.SetDefault("view_flush_timeout", "2s")
 	v.SetDefault("view_flush_batch_size", 500)
 	v.SetDefault("log_queue_size", 1024)
+
+	// Redis 详情缓存：默认不启用，开发环境在 config.dev.yaml 里指向本地容器
+	v.SetDefault("redis_addr", "")
+	v.SetDefault("redis_password", "")
+	v.SetDefault("redis_db", 0)
+	v.SetDefault("cache_ttl_seconds", 60)
+
+	// 公开接口限流：默认开启，按 IP 每秒 5 个、突发 10 个，空闲 5 分钟回收
+	v.SetDefault("rate_limit_enabled", true)
+	v.SetDefault("rate_limit_rps", 5.0)
+	v.SetDefault("rate_limit_burst", 10)
+	v.SetDefault("rate_limit_idle_seconds", 300)
 
 	// 3. 环境变量覆盖：DATABASE_URL 对应 database_url
 	v.AutomaticEnv()
@@ -135,6 +159,25 @@ func Load() (*Config, error) {
 	}
 	if cfg.LogQueueSize <= 0 {
 		return nil, fmt.Errorf("log_queue_size 必须大于 0，当前 %d", cfg.LogQueueSize)
+	}
+
+	// Redis 缓存：地址为空合法（禁用缓存），但 TTL 和 DB 编号必须有效
+	if cfg.CacheTTLSeconds <= 0 {
+		return nil, fmt.Errorf("cache_ttl_seconds 必须大于 0，当前 %d", cfg.CacheTTLSeconds)
+	}
+	if cfg.RedisDB < 0 {
+		return nil, fmt.Errorf("redis_db 不能为负数，当前 %d", cfg.RedisDB)
+	}
+
+	// 限流：即使关闭开关也校验，避免配置写错后打开开关才暴露
+	if cfg.RateLimitRPS <= 0 {
+		return nil, fmt.Errorf("rate_limit_rps 必须大于 0，当前 %g", cfg.RateLimitRPS)
+	}
+	if cfg.RateLimitBurst <= 0 {
+		return nil, fmt.Errorf("rate_limit_burst 必须大于 0，当前 %d", cfg.RateLimitBurst)
+	}
+	if cfg.RateLimitIdleSeconds <= 0 {
+		return nil, fmt.Errorf("rate_limit_idle_seconds 必须大于 0，当前 %d", cfg.RateLimitIdleSeconds)
 	}
 
 	// prod 的 yaml 里 database_url 是空字符串，会覆盖上面的默认值；

@@ -5,6 +5,7 @@ package response
 import (
 	"blog/pkg/requestid"
 	"net/http"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
 )
@@ -89,4 +90,13 @@ func BusinessBadRequest(c *gin.Context, msg string) {
 // Timeout 返回 504，用于请求超过 deadline 且响应尚未写出。
 func Timeout(c *gin.Context, msg string) {
 	write(c, http.StatusGatewayTimeout, 50400, msg, nil)
+}
+
+// TooManyRequests 返回 429，用于限流；retryAfter 是建议客户端等待的秒数。
+func TooManyRequests(c *gin.Context, msg string, retryAfter int) {
+	if retryAfter < 1 {
+		retryAfter = 1
+	}
+	c.Header("Retry-After", strconv.Itoa(retryAfter))
+	write(c, http.StatusTooManyRequests, 42900, msg, nil)
 }
