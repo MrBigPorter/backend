@@ -21,3 +21,33 @@ rate_limit_enabled: true
 rate_limit_rps: 5            # 每秒补 5 个令牌
 rate_limit_burst: 10         # 瞬时最多放行 10 个
 rate_limit_idle_seconds: 300 # 5 分钟未出现的 IP 回收
+
+# 文件上传：R2 凭据（account/access key/secret）只从环境变量注入，不写进 yaml；
+# 桶名与公开域名也建议在 .env 里按环境填写。全部留空时 dev/test 降级为 Disabled。
+upload_enabled: true
+r2_account_id: ""
+r2_endpoint: ""          # 留空时用 https://<account_id>.r2.cloudflarestorage.com
+r2_region: auto
+r2_access_key_id: ""
+r2_secret_access_key: ""
+r2_private_bucket: ""    # 暂存、附件、HLS
+r2_public_bucket: ""     # 只放已校验头像
+r2_public_base_url: ""   # 公开桶域名，https 且末尾不带 /
+
+upload_presign_ttl: 15m     # 预签名 PUT 有效期
+upload_pending_ttl: 24h     # pending 行清理期限
+upload_file_url_ttl: 15m    # 附件下载/播放签名有效期
+upload_request_timeout: 30s # complete/delete 组超时
+
+upload_avatar_max_bytes: 2097152    # 2 MiB
+upload_image_max_bytes: 10485760    # 10 MiB
+upload_video_max_bytes: 104857600   # 100 MiB
+upload_document_max_bytes: 26214400 # 25 MiB
+upload_avatar_max_dimension: 1024
+upload_image_max_dimension: 8192
+upload_max_pending_per_user: 20
+upload_user_quota_bytes: 1073741824 # 每用户原始文件 1 GiB
+
+# 上传接口按用户限流，独立于公开接口的 IP 限流
+upload_rate_rps: 1
+upload_rate_burst: 10

@@ -23,6 +23,15 @@ func checkSchema(conn *gorm.DB) error {
 	if !conn.Migrator().HasTable(&models.Post{}) {
 		return fmt.Errorf("%w: posts 表不存在", errSchemaNotMigrated)
 	}
+	if !conn.Migrator().HasTable(&models.File{}) {
+		return fmt.Errorf("%w: files 表不存在", errSchemaNotMigrated)
+	}
+	if !conn.Migrator().HasTable(&models.VideoTranscode{}) {
+		return fmt.Errorf("%w: video_transcodes 表不存在", errSchemaNotMigrated)
+	}
+	if !conn.Migrator().HasTable(&models.Outbox{}) {
+		return fmt.Errorf("%w: outbox 表不存在", errSchemaNotMigrated)
+	}
 	for _, col := range postLifecycleColumns {
 		if !conn.Migrator().HasColumn(&models.Post{}, col) {
 			return fmt.Errorf("%w: posts 缺少列 %s", errSchemaNotMigrated, col)

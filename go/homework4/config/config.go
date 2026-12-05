@@ -42,6 +42,41 @@ type Config struct {
 	RateLimitRPS         float64 `mapstructure:"rate_limit_rps"`
 	RateLimitBurst       int     `mapstructure:"rate_limit_burst"`
 	RateLimitIdleSeconds int     `mapstructure:"rate_limit_idle_seconds"`
+
+	// 文件上传开关；false 时 storage 注入 Disabled，上传接口返回 503
+	UploadEnabled bool `mapstructure:"upload_enabled"`
+
+	// Cloudflare R2；凭据只从环境变量注入，不写进 yaml
+	R2AccountID       string `mapstructure:"r2_account_id"`
+	R2Endpoint        string `mapstructure:"r2_endpoint"`
+	R2Region          string `mapstructure:"r2_region"`
+	R2AccessKeyID     string `mapstructure:"r2_access_key_id"`
+	R2SecretAccessKey string `mapstructure:"r2_secret_access_key"`
+	R2PrivateBucket   string `mapstructure:"r2_private_bucket"`
+	R2PublicBucket    string `mapstructure:"r2_public_bucket"`
+	R2PublicBaseURL   string `mapstructure:"r2_public_base_url"`
+
+	// 上传 TTL 与接口超时
+	UploadPresignTTL     time.Duration `mapstructure:"upload_presign_ttl"`
+	UploadPendingTTL     time.Duration `mapstructure:"upload_pending_ttl"`
+	UploadFileURLTTL     time.Duration `mapstructure:"upload_file_url_ttl"`
+	UploadRequestTimeout time.Duration `mapstructure:"upload_request_timeout"`
+
+	// 四类文件上限；按 content_type 选择，不新增 purpose 值
+	UploadAvatarMaxBytes   int64 `mapstructure:"upload_avatar_max_bytes"`
+	UploadImageMaxBytes    int64 `mapstructure:"upload_image_max_bytes"`
+	UploadVideoMaxBytes    int64 `mapstructure:"upload_video_max_bytes"`
+	UploadDocumentMaxBytes int64 `mapstructure:"upload_document_max_bytes"`
+
+	// 图片尺寸上限与每用户配额
+	UploadAvatarMaxDimension int   `mapstructure:"upload_avatar_max_dimension"`
+	UploadImageMaxDimension  int   `mapstructure:"upload_image_max_dimension"`
+	UploadMaxPendingPerUser  int   `mapstructure:"upload_max_pending_per_user"`
+	UploadUserQuotaBytes     int64 `mapstructure:"upload_user_quota_bytes"`
+
+	// 上传接口按用户限流，独立于公开接口的 IP 限流
+	UploadRateRPS   float64 `mapstructure:"upload_rate_rps"`
+	UploadRateBurst int     `mapstructure:"upload_rate_burst"`
 }
 
 func Load() (*Config, error) {
@@ -105,6 +140,34 @@ func Load() (*Config, error) {
 	v.SetDefault("rate_limit_rps", 5.0)
 	v.SetDefault("rate_limit_burst", 10)
 	v.SetDefault("rate_limit_idle_seconds", 300)
+
+	// 文件上传：R2 凭据/桶名默认留空，由 .env 注入；全部为空时 dev/test 降级 Disabled
+	v.SetDefault("upload_enabled", true)
+	v.SetDefault("r2_account_id", "")
+	v.SetDefault("r2_endpoint", "")
+	v.SetDefault("r2_region", "auto")
+	v.SetDefault("r2_access_key_id", "")
+	v.SetDefault("r2_secret_access_key", "")
+	v.SetDefault("r2_private_bucket", "")
+	v.SetDefault("r2_public_bucket", "")
+	v.SetDefault("r2_public_base_url", "")
+
+	v.SetDefault("upload_presign_ttl", "15m")
+	v.SetDefault("upload_pending_ttl", "24h")
+	v.SetDefault("upload_file_url_ttl", "15m")
+	v.SetDefault("upload_request_timeout", "30s")
+
+	v.SetDefault("upload_avatar_max_bytes", 2*1024*1024)
+	v.SetDefault("upload_image_max_bytes", 10*1024*1024)
+	v.SetDefault("upload_video_max_bytes", 100*1024*1024)
+	v.SetDefault("upload_document_max_bytes", 25*1024*1024)
+	v.SetDefault("upload_avatar_max_dimension", 1024)
+	v.SetDefault("upload_image_max_dimension", 8192)
+	v.SetDefault("upload_max_pending_per_user", 20)
+	v.SetDefault("upload_user_quota_bytes", 1024*1024*1024)
+
+	v.SetDefault("upload_rate_rps", 1.0)
+	v.SetDefault("upload_rate_burst", 10)
 
 	// 3. 环境变量覆盖：DATABASE_URL 对应 database_url
 	v.AutomaticEnv()
@@ -178,6 +241,77 @@ func Load() (*Config, error) {
 	}
 	if cfg.RateLimitIdleSeconds <= 0 {
 		return nil, fmt.Errorf("rate_limit_idle_seconds 必须大于 0，当前 %d", cfg.RateLimitIdleSeconds)
+	}
+
+	// 文件上传：TTL 与超时范围。R2 字段的“部分缺失/全空”降级放到存储装配阶段，
+	// 这里只校验数值，保证配置写错在连库前失败。
+	if cfg.UploadPresignTTL < time.Minute || cfg.UploadPresignTTL > time.Hour {
+		return nil, fmt.Errorf("upload_presign_ttl 必须在 1m-1h 之间，当前 %s", cfg.UploadPresignTTL)
+	}
+	if cfg.UploadPendingTTL < time.Hour || cfg.UploadPendingTTL > 7*24*time.Hour {
+		return nil, fmt.Errorf("upload_pending_ttl 必须在 1h-7d 之间，当前 %s", cfg.UploadPendingTTL)
+	}
+	if cfg.UploadFileURLTTL < time.Minute || cfg.UploadFileURLTTL > time.Hour {
+		return nil, fmt.Errorf("upload_file_url_ttl 必须在 1m-1h 之间，当前 %s", cfg.UploadFileURLTTL)
+	}
+	if cfg.UploadRequestTimeout < 5*time.Second || cfg.UploadRequestTimeout > 60*time.Second {
+		return nil, fmt.Errorf("upload_request_timeout 必须在 5-60s 之间，当前 %s", cfg.UploadRequestTimeout)
+	}
+
+	// 四类上限必须为正，且按头像 ≤ 通用图片 ≤ 视频递增；
+	// 文档可以落在中间，不参与这条顺序。
+	if cfg.UploadAvatarMaxBytes <= 0 {
+		return nil, fmt.Errorf("upload_avatar_max_bytes 必须大于 0，当前 %d", cfg.UploadAvatarMaxBytes)
+	}
+	if cfg.UploadImageMaxBytes <= 0 {
+		return nil, fmt.Errorf("upload_image_max_bytes 必须大于 0，当前 %d", cfg.UploadImageMaxBytes)
+	}
+	if cfg.UploadVideoMaxBytes <= 0 {
+		return nil, fmt.Errorf("upload_video_max_bytes 必须大于 0，当前 %d", cfg.UploadVideoMaxBytes)
+	}
+	if cfg.UploadDocumentMaxBytes <= 0 {
+		return nil, fmt.Errorf("upload_document_max_bytes 必须大于 0，当前 %d", cfg.UploadDocumentMaxBytes)
+	}
+	if cfg.UploadAvatarMaxBytes > cfg.UploadImageMaxBytes {
+		return nil, fmt.Errorf("upload_avatar_max_bytes 不能大于 upload_image_max_bytes，当前 %d > %d",
+			cfg.UploadAvatarMaxBytes, cfg.UploadImageMaxBytes)
+	}
+	if cfg.UploadImageMaxBytes > cfg.UploadVideoMaxBytes {
+		return nil, fmt.Errorf("upload_image_max_bytes 不能大于 upload_video_max_bytes，当前 %d > %d",
+			cfg.UploadImageMaxBytes, cfg.UploadVideoMaxBytes)
+	}
+
+	if cfg.UploadAvatarMaxDimension <= 0 {
+		return nil, fmt.Errorf("upload_avatar_max_dimension 必须大于 0，当前 %d", cfg.UploadAvatarMaxDimension)
+	}
+	if cfg.UploadImageMaxDimension <= 0 {
+		return nil, fmt.Errorf("upload_image_max_dimension 必须大于 0，当前 %d", cfg.UploadImageMaxDimension)
+	}
+	if cfg.UploadAvatarMaxDimension > cfg.UploadImageMaxDimension {
+		return nil, fmt.Errorf("upload_avatar_max_dimension 不能大于 upload_image_max_dimension，当前 %d > %d",
+			cfg.UploadAvatarMaxDimension, cfg.UploadImageMaxDimension)
+	}
+	if cfg.UploadMaxPendingPerUser <= 0 {
+		return nil, fmt.Errorf("upload_max_pending_per_user 必须大于 0，当前 %d", cfg.UploadMaxPendingPerUser)
+	}
+	if cfg.UploadUserQuotaBytes <= 0 {
+		return nil, fmt.Errorf("upload_user_quota_bytes 必须大于 0，当前 %d", cfg.UploadUserQuotaBytes)
+	}
+	if cfg.UploadRateRPS <= 0 {
+		return nil, fmt.Errorf("upload_rate_rps 必须大于 0，当前 %g", cfg.UploadRateRPS)
+	}
+	if cfg.UploadRateBurst <= 0 {
+		return nil, fmt.Errorf("upload_rate_burst 必须大于 0，当前 %d", cfg.UploadRateBurst)
+	}
+
+	// 公开桶域名只用于拼头像 URL：必须 https，且末尾不能带 /，否则会拼出双斜杠。
+	if cfg.R2PublicBaseURL != "" {
+		if !strings.HasPrefix(cfg.R2PublicBaseURL, "https://") {
+			return nil, fmt.Errorf("r2_public_base_url 必须以 https:// 开头，当前 %q", cfg.R2PublicBaseURL)
+		}
+		if strings.HasSuffix(cfg.R2PublicBaseURL, "/") {
+			return nil, fmt.Errorf("r2_public_base_url 末尾不能带 /，当前 %q", cfg.R2PublicBaseURL)
+		}
 	}
 
 	// prod 的 yaml 里 database_url 是空字符串，会覆盖上面的默认值；

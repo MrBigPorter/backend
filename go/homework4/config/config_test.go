@@ -560,6 +560,191 @@ jwt_secret: "`+devJWTSecret+`"
 	}
 }
 
+// 上传配置缺省值：开关开启、R2 留空、TTL/上限按规划默认。
+func TestLoadUploadDefaults(t *testing.T) {
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if !cfg.UploadEnabled {
+		t.Fatal("UploadEnabled = false，期望默认开启")
+	}
+	if cfg.R2Region != "auto" {
+		t.Fatalf("R2Region = %q，期望 auto", cfg.R2Region)
+	}
+	if cfg.R2AccessKeyID != "" || cfg.R2SecretAccessKey != "" {
+		t.Fatal("R2 凭据默认应为空，只从环境变量注入")
+	}
+	if cfg.UploadPresignTTL != 15*time.Minute {
+		t.Fatalf("UploadPresignTTL = %s，期望 15m", cfg.UploadPresignTTL)
+	}
+	if cfg.UploadPendingTTL != 24*time.Hour {
+		t.Fatalf("UploadPendingTTL = %s，期望 24h", cfg.UploadPendingTTL)
+	}
+	if cfg.UploadFileURLTTL != 15*time.Minute {
+		t.Fatalf("UploadFileURLTTL = %s，期望 15m", cfg.UploadFileURLTTL)
+	}
+	if cfg.UploadRequestTimeout != 30*time.Second {
+		t.Fatalf("UploadRequestTimeout = %s，期望 30s", cfg.UploadRequestTimeout)
+	}
+	if cfg.UploadAvatarMaxBytes != 2*1024*1024 {
+		t.Fatalf("UploadAvatarMaxBytes = %d，期望 2 MiB", cfg.UploadAvatarMaxBytes)
+	}
+	if cfg.UploadImageMaxBytes != 10*1024*1024 {
+		t.Fatalf("UploadImageMaxBytes = %d，期望 10 MiB", cfg.UploadImageMaxBytes)
+	}
+	if cfg.UploadVideoMaxBytes != 100*1024*1024 {
+		t.Fatalf("UploadVideoMaxBytes = %d，期望 100 MiB", cfg.UploadVideoMaxBytes)
+	}
+	if cfg.UploadDocumentMaxBytes != 25*1024*1024 {
+		t.Fatalf("UploadDocumentMaxBytes = %d，期望 25 MiB", cfg.UploadDocumentMaxBytes)
+	}
+	if cfg.UploadAvatarMaxDimension != 1024 || cfg.UploadImageMaxDimension != 8192 {
+		t.Fatalf("图片尺寸上限 = %d/%d，期望 1024/8192",
+			cfg.UploadAvatarMaxDimension, cfg.UploadImageMaxDimension)
+	}
+	if cfg.UploadMaxPendingPerUser != 20 {
+		t.Fatalf("UploadMaxPendingPerUser = %d，期望 20", cfg.UploadMaxPendingPerUser)
+	}
+	if cfg.UploadUserQuotaBytes != 1024*1024*1024 {
+		t.Fatalf("UploadUserQuotaBytes = %d，期望 1 GiB", cfg.UploadUserQuotaBytes)
+	}
+	if cfg.UploadRateRPS != 1 || cfg.UploadRateBurst != 10 {
+		t.Fatalf("上传限流 = %g/%d，期望 1/10", cfg.UploadRateRPS, cfg.UploadRateBurst)
+	}
+}
+
+// 上传配置都要能被环境变量覆盖，包括 R2 凭据与布尔开关。
+func TestLoadUploadEnvOverride(t *testing.T) {
+	t.Setenv("UPLOAD_ENABLED", "false")
+	t.Setenv("R2_ACCOUNT_ID", "acc")
+	t.Setenv("R2_ENDPOINT", "https://acc.r2.cloudflarestorage.com")
+	t.Setenv("R2_REGION", "auto")
+	t.Setenv("R2_ACCESS_KEY_ID", "key")
+	t.Setenv("R2_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("R2_PRIVATE_BUCKET", "blog-private")
+	t.Setenv("R2_PUBLIC_BUCKET", "blog-public")
+	t.Setenv("R2_PUBLIC_BASE_URL", "https://cdn.example.com")
+	t.Setenv("UPLOAD_PRESIGN_TTL", "10m")
+	t.Setenv("UPLOAD_PENDING_TTL", "2h")
+	t.Setenv("UPLOAD_FILE_URL_TTL", "5m")
+	t.Setenv("UPLOAD_REQUEST_TIMEOUT", "45s")
+	t.Setenv("UPLOAD_AVATAR_MAX_BYTES", "1048576")
+	t.Setenv("UPLOAD_IMAGE_MAX_BYTES", "5242880")
+	t.Setenv("UPLOAD_VIDEO_MAX_BYTES", "52428800")
+	t.Setenv("UPLOAD_DOCUMENT_MAX_BYTES", "10485760")
+	t.Setenv("UPLOAD_AVATAR_MAX_DIMENSION", "512")
+	t.Setenv("UPLOAD_IMAGE_MAX_DIMENSION", "4096")
+	t.Setenv("UPLOAD_MAX_PENDING_PER_USER", "5")
+	t.Setenv("UPLOAD_USER_QUOTA_BYTES", "536870912")
+	t.Setenv("UPLOAD_RATE_RPS", "2")
+	t.Setenv("UPLOAD_RATE_BURST", "4")
+
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if cfg.UploadEnabled {
+		t.Fatal("UploadEnabled = true，期望被环境变量覆盖为 false")
+	}
+	if cfg.R2AccessKeyID != "key" || cfg.R2SecretAccessKey != "secret" {
+		t.Fatalf("R2 凭据 = %q/%q，期望被环境变量覆盖", cfg.R2AccessKeyID, cfg.R2SecretAccessKey)
+	}
+	if cfg.R2PrivateBucket != "blog-private" || cfg.R2PublicBucket != "blog-public" {
+		t.Fatalf("R2 桶名 = %q/%q", cfg.R2PrivateBucket, cfg.R2PublicBucket)
+	}
+	if cfg.R2PublicBaseURL != "https://cdn.example.com" {
+		t.Fatalf("R2PublicBaseURL = %q", cfg.R2PublicBaseURL)
+	}
+	if cfg.UploadPresignTTL != 10*time.Minute || cfg.UploadPendingTTL != 2*time.Hour {
+		t.Fatalf("TTL = %s/%s，期望 10m/2h", cfg.UploadPresignTTL, cfg.UploadPendingTTL)
+	}
+	if cfg.UploadFileURLTTL != 5*time.Minute || cfg.UploadRequestTimeout != 45*time.Second {
+		t.Fatalf("URL TTL/请求超时 = %s/%s，期望 5m/45s",
+			cfg.UploadFileURLTTL, cfg.UploadRequestTimeout)
+	}
+	if cfg.UploadAvatarMaxBytes != 1024*1024 || cfg.UploadImageMaxBytes != 5*1024*1024 {
+		t.Fatalf("图片上限 = %d/%d", cfg.UploadAvatarMaxBytes, cfg.UploadImageMaxBytes)
+	}
+	if cfg.UploadVideoMaxBytes != 50*1024*1024 || cfg.UploadDocumentMaxBytes != 10*1024*1024 {
+		t.Fatalf("视频/文档上限 = %d/%d", cfg.UploadVideoMaxBytes, cfg.UploadDocumentMaxBytes)
+	}
+	if cfg.UploadAvatarMaxDimension != 512 || cfg.UploadImageMaxDimension != 4096 {
+		t.Fatalf("尺寸上限 = %d/%d", cfg.UploadAvatarMaxDimension, cfg.UploadImageMaxDimension)
+	}
+	if cfg.UploadMaxPendingPerUser != 5 || cfg.UploadUserQuotaBytes != 512*1024*1024 {
+		t.Fatalf("pending/配额 = %d/%d", cfg.UploadMaxPendingPerUser, cfg.UploadUserQuotaBytes)
+	}
+	if cfg.UploadRateRPS != 2 || cfg.UploadRateBurst != 4 {
+		t.Fatalf("上传限流 = %g/%d，期望 2/4", cfg.UploadRateRPS, cfg.UploadRateBurst)
+	}
+}
+
+// 上传配置写错时在启动阶段失败，而不是等到第一次 presign。
+func TestLoadUploadValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{"presign TTL 太短", `upload_presign_ttl: "30s"`, "upload_presign_ttl"},
+		{"presign TTL 太长", `upload_presign_ttl: "2h"`, "upload_presign_ttl"},
+		{"pending TTL 太短", `upload_pending_ttl: "30m"`, "upload_pending_ttl"},
+		{"pending TTL 太长", `upload_pending_ttl: "8d"`, "upload_pending_ttl"},
+		{"文件 URL TTL 太短", `upload_file_url_ttl: "30s"`, "upload_file_url_ttl"},
+		{"上传请求超时太短", `upload_request_timeout: "4s"`, "upload_request_timeout"},
+		{"上传请求超时太长", `upload_request_timeout: "61s"`, "upload_request_timeout"},
+		{"头像上限超过图片", `
+upload_avatar_max_bytes: 2097152
+upload_image_max_bytes: 1048576`, "upload_avatar_max_bytes"},
+		{"图片上限超过视频", `
+upload_image_max_bytes: 10485760
+upload_video_max_bytes: 5242880`, "upload_image_max_bytes"},
+		{"头像尺寸超过图片", `
+upload_avatar_max_dimension: 2048
+upload_image_max_dimension: 1024`, "upload_avatar_max_dimension"},
+		{"未完成上传上限为 0", `upload_max_pending_per_user: 0`, "upload_max_pending_per_user"},
+		{"用户配额为 0", `upload_user_quota_bytes: 0`, "upload_user_quota_bytes"},
+		{"上传限流 RPS 为 0", `upload_rate_rps: 0`, "upload_rate_rps"},
+		{"上传限流桶为 0", `upload_rate_burst: 0`, "upload_rate_burst"},
+		{"公开桶域名非 https", `r2_public_base_url: "http://cdn.example.com"`, "r2_public_base_url"},
+		{"公开桶域名带尾斜杠", `r2_public_base_url: "https://cdn.example.com/"`, "r2_public_base_url"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`+tc.body)
+
+			_, err := loadWith(t, "dev", dir)
+			if err == nil {
+				t.Fatalf("期望报错包含 %q，实际加载成功", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("错误信息 = %q，期望包含 %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
 // 四个限流参数都要能被环境变量覆盖，包括布尔开关。
 func TestLoadRateLimitEnvOverride(t *testing.T) {
 	t.Setenv("RATE_LIMIT_ENABLED", "false")

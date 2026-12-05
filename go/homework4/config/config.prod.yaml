@@ -19,3 +19,32 @@ rate_limit_enabled: true
 rate_limit_rps: 5
 rate_limit_burst: 10
 rate_limit_idle_seconds: 300
+
+# 文件上传：R2 凭据与桶名由平台通过环境变量注入；
+# upload_enabled=true 但 R2 字段缺失时由存储装配阶段拒绝启动。
+upload_enabled: true
+r2_account_id: ""
+r2_endpoint: ""
+r2_region: auto
+r2_access_key_id: ""
+r2_secret_access_key: ""
+r2_private_bucket: ""
+r2_public_bucket: ""
+r2_public_base_url: ""
+
+upload_presign_ttl: 15m
+upload_pending_ttl: 24h
+upload_file_url_ttl: 15m
+upload_request_timeout: 30s
+
+upload_avatar_max_bytes: 2097152
+upload_image_max_bytes: 10485760
+upload_video_max_bytes: 104857600
+upload_document_max_bytes: 26214400
+upload_avatar_max_dimension: 1024
+upload_image_max_dimension: 8192
+upload_max_pending_per_user: 20
+upload_user_quota_bytes: 1073741824
+
+upload_rate_rps: 1
+upload_rate_burst: 10
