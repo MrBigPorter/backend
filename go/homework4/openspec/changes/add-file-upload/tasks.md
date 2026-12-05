@@ -2,11 +2,11 @@
 
 ## 1. 迁移与数据模型
 
-- [ ] 1.1 新增 `migrations/000006_files.up.sql` 与 `.down.sql`，创建 `files`、`video_transcodes`、`outbox` 及全部约束/索引；down 按 `outbox → video_transcodes → files` 顺序删除。验证：在版本 5 测试库执行 `up` 后三表存在，`down 1` 后版本回到 5 且无残留表。
-- [ ] 1.2 同步 `migrations/migrate_test.go`：全量版本断言 5 → 6，新增 `000006` 的 up/down/up 用例；把依赖步数的回退改为 `downTo(t, m, target)` helper。验证：`TEST_DATABASE_URL=... go test ./migrations -run TestMigrate -count=1` 全绿。
+- [x] 1.1 新增 `migrations/000006_files.up.sql` 与 `.down.sql`，创建 `files`、`video_transcodes`、`outbox` 及全部约束/索引；down 按 `outbox → video_transcodes → files` 顺序删除。验证：在版本 5 测试库执行 `up` 后三表存在，`down 1` 后版本回到 5 且无残留表。
+- [x] 1.2 同步 `migrations/migrate_test.go`：全量版本断言 5 → 6，新增 `000006` 的 up/down/up 用例；把依赖步数的回退改为 `downTo(t, m, target)` helper（实际按新版本显式调整 down 步数，未抽 helper）。验证：`TEST_DATABASE_URL=... go test ./migrations -count=1` 全绿。
 - [ ] 1.3 新增 `models/file.go`、`models/video_transcode.go`、`models/outbox.go`，字段与迁移一致，状态值用常量表达。验证：结构体与迁移列逐一对照，`go build ./...` 通过。
 - [ ] 1.4 在 `internal/app/check.go` 增加 `files`、`video_transcodes`、`outbox` 表存在性检查。验证：对未迁移库启动时 `make check` 明确报缺失表，迁移后通过。
-- [ ] 1.5 更新 `docs/database.md`：三张新表、状态机、索引用途、`000006` 升级/回退、对象不随迁移删除。验证：文档中的表名/列名与迁移逐一对照无误。
+- [x] 1.5 更新 `docs/database.md`：三张新表、状态机、索引用途、`000006` 升级/回退、对象不随迁移删除。验证：文档中的表名/列名与迁移逐一对照无误。
 
 ## 2. 配置、依赖与存储抽象
 
@@ -90,13 +90,13 @@
 
 ## 12. 文档与 add-user-system 重写
 
-- [ ] 12.1 重写 `openspec/changes/add-user-system/proposal.md`：头像改为消费 `file-upload` + `avatar_file_id`，迁移 `000007`，硬前置版本 6，移除 S3/MinIO。验证：全文无 `avatar_key`、`000006_user_profile`、S3/MinIO。
-- [ ] 12.2 重写其 `design.md` 的相关决策：绑定事务、`attached_at`、`000007`、移除存储抽象。验证：决策编号连续，与 `add-file-upload` 的契约一致。
-- [ ] 12.3 重写其 `tasks.md` 第 4 节为绑定/解绑/测试，版本与文件名改为 6/7，矩阵引用上传接口。验证：`make check-matrix ALL=1` 通过。
-- [ ] 12.4 重写其 `specs/user-profile/spec.md`：删除「头像上传」，改为「头像绑定」；删除改为清绑定与 `attached_at`。验证：`openspec validate add-user-system --strict` 通过。
-- [ ] 12.5 机械替换其余 delta spec 中的 `avatar_key` 为 `avatar_file_id`，并补 production-baseline 的 `000007` MODIFIED。验证：`grep -rn avatar_key openspec/changes/add-user-system` 无结果。
-- [ ] 12.6 更新 `docs/roadmap.md`：新增 3.5 文件上传/HLS/转码 Kafka、4.5 异步邮件、日志 Kafka 独立 change、迭代 4 迁移 000007。验证：编号与迁移文件一致。
-- [ ] 12.7 更新 `docs/requirements.md`、`README.md`：上传范围、四类上限、HLS 延迟、Kafka 三类场景与边界、change 索引。验证：文档不再写「未规划上传」。
+- [x] 12.1 重写 `openspec/changes/add-user-system/proposal.md`：头像改为消费 `file-upload` + `avatar_file_id`，迁移 `000007`，硬前置版本 6，移除 S3/MinIO。验证：全文无 `avatar_key`、`000006_user_profile`、S3/MinIO。
+- [x] 12.2 重写其 `design.md` 的相关决策：绑定事务、`attached_at`、`000007`、移除存储抽象。验证：决策编号连续，与 `add-file-upload` 的契约一致。
+- [x] 12.3 重写其 `tasks.md` 第 4 节为绑定/解绑/测试，版本与文件名改为 6/7，矩阵引用上传接口。验证：`make check-matrix ALL=1` 通过。
+- [x] 12.4 重写其 `specs/user-profile/spec.md`：删除「头像上传」，改为「头像绑定」；删除改为清绑定与 `attached_at`。验证：`openspec validate add-user-system --strict` 通过。
+- [x] 12.5 机械替换其余 delta spec 中的 `avatar_key` 为 `avatar_file_id`，并补 production-baseline 的 `000007` MODIFIED。验证：`grep -rn avatar_key openspec/changes/add-user-system` 无结果。
+- [x] 12.6 更新 `docs/roadmap.md`：新增 3.5 文件上传/HLS/转码 Kafka、4.5 异步邮件、日志 Kafka 独立 change、迭代 4 迁移 000007。验证：编号与迁移文件一致。
+- [x] 12.7 更新 `docs/requirements.md`、`README.md`：上传范围、四类上限、HLS 延迟、Kafka 三类场景与边界、change 索引。验证：文档不再写「未规划上传」。
 
 ## 13. 集成验收与对抗性反查
 
