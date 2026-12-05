@@ -745,6 +745,29 @@ jwt_secret: "`+devJWTSecret+`"
 	}
 }
 
+// 多个字段同时写错时一次报全，不用改一个重启一次。
+func TestLoadUploadReportsAllErrors(t *testing.T) {
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+upload_presign_ttl: "2h"
+upload_rate_burst: 0
+r2_public_base_url: "http://cdn.example.com"
+`)
+
+	_, err := loadWith(t, "dev", dir)
+	if err == nil {
+		t.Fatal("期望加载失败，实际成功")
+	}
+	for _, want := range []string{"upload_presign_ttl", "upload_rate_burst", "r2_public_base_url"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("错误信息 = %q，期望包含 %q", err.Error(), want)
+		}
+	}
+}
+
 // 四个限流参数都要能被环境变量覆盖，包括布尔开关。
 func TestLoadRateLimitEnvOverride(t *testing.T) {
 	t.Setenv("RATE_LIMIT_ENABLED", "false")
