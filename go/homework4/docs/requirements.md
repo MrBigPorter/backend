@@ -46,7 +46,7 @@
 - 用户资料：昵称、头像
 - 角色：admin / user；admin 可管理任意文章
 - 评论审核：管理员查看 pending 队列，approve/reject，重复审核 409
-- 敏感词过滤：命中内容转 pending 或 rejected（与审核一起落地）
+- 敏感词过滤：迭代 4 非目标，留待后续（命中可转 pending 或 rejected）
 - 修改密码（校验旧密码）
 
 ### 迭代 5 — 标签系统

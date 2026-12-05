@@ -42,7 +42,8 @@
 | token_version | bigint | NOT NULL DEFAULT 0（单端登录版本） |
 | nickname | varchar(50) | 可空 |
 | avatar_url | text | 可空 |
-| role | varchar(20) | NOT NULL DEFAULT 'user' |
+| avatar_key | text | 可空，S3 对象键（JSON 不序列化） |
+| role | varchar(20) | NOT NULL DEFAULT 'user'，CHECK 只允许 user/admin |
 | password_updated_at | timestamptz | 可空 |
 | created_at / updated_at | timestamptz | NOT NULL |
 
@@ -126,7 +127,7 @@ CREATE INDEX idx_post_tags_tag_id ON post_tags (tag_id);
 | 1 | 基线化（golang-migrate 库方式：`cmd/migrate` + Makefile）；新建 comments + 外键 + 索引；posts 补列表排序索引 | `000001_baseline`、`000002_comments`、`000003_posts_created_at_id` |
 | 2 | posts 加 status / view_count / deleted_at；建索引；老数据回填 published | `000004_post_lifecycle` |
 | 3 | pg_trgm 扩展 + 标题 GIN、热门、评论分页三个部分索引 | `000005_query_indexes` |
-| 4 | users 加 nickname / avatar_url / role / password_updated_at；回填；lower(email) 唯一索引 | `000006_user_profile` |
+| 4 | users 加 nickname / avatar_url / avatar_key / role / password_updated_at；回填；role CHECK；lower(email) 唯一索引 | `000006_user_profile` |
 | 5 | 新建 tags、post_tags | `000007_tags` |
 | 6 | 无结构变更（发布演练） | — |
 
@@ -232,10 +233,13 @@ down 只删三个索引，**保留 `pg_trgm` 扩展**：可能有其他查询依
 
 ```sql
 -- up
-ALTER TABLE users ADD COLUMN nickname  varchar(50);
+ALTER TABLE users ADD COLUMN nickname   varchar(50);
 ALTER TABLE users ADD COLUMN avatar_url text;
+ALTER TABLE users ADD COLUMN avatar_key text;
 ALTER TABLE users ADD COLUMN role       varchar(20) NOT NULL DEFAULT 'user';
 ALTER TABLE users ADD COLUMN password_updated_at timestamptz;
+ALTER TABLE users ADD CONSTRAINT users_role_check
+  CHECK (role IN ('user', 'admin'));
 UPDATE users SET nickname = username WHERE nickname IS NULL;   -- 回填
 -- 先查重再建索引
 CREATE UNIQUE INDEX users_email_lower_uidx ON users (lower(email));

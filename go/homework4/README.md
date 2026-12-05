@@ -1,6 +1,6 @@
 # Blog 后端 — 设计文档
 
-Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 3「规模与查询」已完成并归档**（2026-12-05，`openspec/changes/archive/2026-12-05-add-scale-and-query`）：公开/作者/评论列表分页、标题搜索、热门文章、查询索引迁移 000005、Redis 缓存（TTL 抖动 + 负缓存 + singleflight + 布隆过滤）、按 IP 令牌桶限流已落地；第 9 节集成与对抗性验收通过，规格已并入 `posts`、`comments`、`production-baseline`。迭代 2「文章生命周期」已完成并归档（2026-12-04）；迭代 1 评论与生产基线已归档（2026-12-02）；迭代 0（注册、登录、鉴权、文章 CRUD）、用户数据访问收口（`UserPublic` + `repository/`）与一轮审计修复（并发、索引、运行时配置）均已归档。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
+Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 3「规模与查询」已完成并归档**（2026-12-05，`openspec/changes/archive/2026-12-05-add-scale-and-query`）：公开/作者/评论列表分页、标题搜索、热门文章、查询索引迁移 000005、Redis 缓存（TTL 抖动 + 负缓存 + singleflight + 布隆过滤）、按 IP 令牌桶限流已落地；第 9 节集成与对抗性验收通过，规格已并入 `posts`、`comments`、`production-baseline`。迭代 2「文章生命周期」已完成并归档（2026-12-04）；迭代 1 评论与生产基线已归档（2026-12-02）；迭代 0（注册、登录、鉴权、文章 CRUD）、用户数据访问收口（`UserPublic` + `repository/`）与一轮审计修复（并发、索引、运行时配置）均已归档。下一步迭代 4「用户体系」已完成规划（`openspec/changes/add-user-system`，58 个任务），尚未开工。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
 
 ## 文档
 
@@ -18,6 +18,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 | [docs/testing.md](docs/testing.md) | 测试分层与每轮测试用例 |
 | [docs/adversarial-checklist.md](docs/adversarial-checklist.md) | 新功能反面/暴力场景反查清单（并发、数据量、生命周期、权限、坏输入、依赖故障） |
 | [docs/test-report.md](docs/test-report.md) | 迭代 0–3 的测试报告（迭代 3 集成验收已完成） |
+| [docs/request-chain.html](docs/request-chain.html) | 公开请求全链路图（限流 → 布隆 → 缓存 → 数据库，含数据轨迹与边界） |
 | [docs/bugs.md](docs/bugs.md) | 项目踩坑记录与排查模板（现象 / 原因 / 解法） |
 | [docs/roadmap.md](docs/roadmap.md) | 迭代路线与交付节点 |
 

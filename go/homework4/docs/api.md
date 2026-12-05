@@ -4,7 +4,7 @@
 
 ## 一、通用约定
 
-**认证**：需要登录的接口带请求头 `Authorization: Bearer <token>`。JWT 24 小时有效，claims 含 `user_id`、`username`、`ver`（token 版本）；`role` 在迭代 4 加入。每次成功登录会使该用户之前签发的 token 失效。
+**认证**：需要登录的接口带请求头 `Authorization: Bearer <token>`。JWT 24 小时有效，claims 含 `user_id`、`username`、`ver`（token 版本）；`role` 不入 JWT，迭代 4 起鉴权时从数据库读取当前角色。每次成功登录会使该用户之前签发的 token 失效。
 
 **请求体**：上限 1MB，超过返回 400。
 

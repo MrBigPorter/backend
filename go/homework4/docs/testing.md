@@ -8,7 +8,7 @@
 | 组合根 | 标准库 testing + `net.Listen` / `httptest` | `internal/app` 的启动顺序、结构检查、优雅关闭 | 改启动/关闭流程时 |
 | 集成 | httptest + 测试库 | 路由、中间件、状态码 | 每个接口 |
 | 迁移 | golang-migrate + information_schema | up/down/回填/索引 | 每个迁移文件 |
-| 并发 | `go test -race` + 多 goroutine | 文章状态机与 repository 竞态（当前）；counter/logqueue（迭代 2 落地后）；缓存（迭代 3） | 并发代码 |
+| 并发 | `go test -race` + 多 goroutine | 文章状态机与 repository 竞态（当前）；counter/logqueue（迭代 2 落地后）；缓存（迭代 3 已落地） | 并发代码 |
 | 基准 | `go test -bench` + `b.RunParallel` | 当前仅鉴权链路；热点查询基准待补 | 性能相关改动 |
 | 冒烟 | `go test -tags smoke ./smoke`（需先起服务；遇 429 按 `Retry-After` 自动重试） / Postman | 端到端业务流 | 每轮结束 |
 
@@ -87,7 +87,7 @@
 ### 2.7 其它测试约定
 
 - service 覆盖率目标 ≥ 70%；不带 `TEST_DATABASE_URL` 时数据库用例会 skip，覆盖率会虚低。
-- Redis 不可用时必须走「降级直查 DB」分支，并有测试覆盖（迭代 3 引入 Redis 后生效）。
+- Redis 不可用时必须走「降级直查 DB」分支，并有测试覆盖（迭代 3 起已生效）。
 - 每轮实际执行结果（用例、请求、响应、结论）记录在 [test-report.md](test-report.md)。
 
 ## 三、各迭代测试用例
@@ -147,7 +147,7 @@
 - 公开列表/详情、评论列表带无效或过期 token 仍 200
 - 非作者给 draft 发评论 404；对 draft/软删/不存在文章评论均 404
 - 重复删除 404；作者不能更新已删文章
-- 分页：`limit=2` 仍返回全量 —— 当前未实现分页，记录为迭代 3 遗留，不写成已支持
+- 分页：迭代 2 时 `limit=2` 仍返回全量；迭代 3 已落地分页，见下节
 
 **并发**
 
@@ -177,7 +177,7 @@
 **数据量**
 
 - 10 万篇混合状态文章：公开列表命中 `idx_posts_status_created_at_id`、作者列表命中 `idx_posts_user_id_created_at_id`，`EXPLAIN (ANALYZE, BUFFERS)` 无 seq scan，耗时记录进 test-report
-- 公开列表与作者列表当前无分页，响应大小随数据量线性增长；`limit=2` 不生效，标为迭代 3 遗留
+- 迭代 2 时公开列表与作者列表无分页；迭代 3 已落地，响应改为六字段信封
 
 **安全**
 
@@ -187,7 +187,7 @@
 - 日志：`grep -i 'password\|authorization\|token'` 无敏感值，不记录请求体
 - 响应：成功响应无 `password`；500 不泄露 SQL、连接串或堆栈
 
-已知边界：浏览量是近似计数（SIGKILL 丢 ≤5s）；000004 down 有损并连带删除已软删文章的评论；公开列表与作者列表分页未实现（迭代 3 落地）。
+已知边界：浏览量是近似计数（SIGKILL 丢 ≤5s）；000004 down 有损并连带删除已软删文章的评论；公开列表与作者列表在迭代 2 时未分页（迭代 3 已落地）。
 
 ### 迭代 3 — 规模与查询
 
@@ -260,7 +260,7 @@
 
 - 资料：更新昵称/头像；空昵称 400
 - 改密码：旧密码错 400；新密码可登录、旧密码失败
-- RBAC：user 删他人 403；admin 删他人 200；无 role 旧 token 按 user 处理
+- RBAC：user 删他人 403；admin 删他人 200；旧 token 不含 role 仍可鉴权，role 从数据库读取
 - 邮箱唯一：`Test@A.com` 与 `test@a.com` 冲突
 - 迁移：老用户回填 nickname=username、role=user；重复邮箱查重步骤生效
 
