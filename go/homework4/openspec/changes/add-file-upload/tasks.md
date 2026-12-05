@@ -4,25 +4,25 @@
 
 - [x] 1.1 新增 `migrations/000006_files.up.sql` 与 `.down.sql`，创建 `files`、`video_transcodes`、`outbox` 及全部约束/索引；down 按 `outbox → video_transcodes → files` 顺序删除。验证：在版本 5 测试库执行 `up` 后三表存在，`down 1` 后版本回到 5 且无残留表。
 - [x] 1.2 同步 `migrations/migrate_test.go`：全量版本断言 5 → 6，新增 `000006` 的 up/down/up 用例；把依赖步数的回退改为 `downTo(t, m, target)` helper（实际按新版本显式调整 down 步数，未抽 helper）。验证：`TEST_DATABASE_URL=... go test ./migrations -count=1` 全绿。
-- [ ] 1.3 新增 `models/file.go`、`models/video_transcode.go`、`models/outbox.go`，字段与迁移一致，状态值用常量表达。验证：结构体与迁移列逐一对照，`go build ./...` 通过。
-- [ ] 1.4 在 `internal/app/check.go` 增加 `files`、`video_transcodes`、`outbox` 表存在性检查。验证：对未迁移库启动时 `make check` 明确报缺失表，迁移后通过。
+- [x] 1.3 新增 `models/file.go`、`models/video_transcode.go`、`models/outbox.go`，字段与迁移一致，状态值用常量表达。验证：结构体与迁移列逐一对照，`go build ./...` 通过。
+- [x] 1.4 在 `internal/app/check.go` 增加 `files`、`video_transcodes`、`outbox` 表存在性检查。验证：对未迁移库启动时 `make check` 明确报缺失表，迁移后通过。
 - [x] 1.5 更新 `docs/database.md`：三张新表、状态机、索引用途、`000006` 升级/回退、对象不随迁移删除。验证：文档中的表名/列名与迁移逐一对照无误。
 
 ## 2. 配置、依赖与存储抽象
 
-- [ ] 2.1 在 `config/config.go` 增加上传与转码配置项（R2 凭据/桶/域名、TTL、四类大小上限、图片尺寸上限、pending 上限、用户配额、限流、Kafka、worker、ffmpeg、retry backoff）。验证：`config` 包测试覆盖每个默认值与环境变量覆盖。
-- [ ] 2.2 实现配置校验：R2 字段全空时 `dev`/`test` 注入 Disabled 并告警、`prod` 失败；部分缺失所有环境失败；`avatar ≤ image ≤ video`；TTL 范围；上传超时 + 5s ≤ `WriteTimeout` 与关闭等待。验证：表驱动测试覆盖全空/部分/非法组合。
-- [ ] 2.3 引入 `github.com/aws/aws-sdk-go-v2` S3 客户端与 `golang.org/x/image/webp` 空导入，新增 `pkg/storage` 接口（PresignPut、PresignGet、Head、Copy、Delete、GetRange、GetObjectText）。验证：`go mod tidy -diff` 无差异，`go build ./...` 通过。
-- [ ] 2.4 实现 R2 存储适配器与 Disabled 实现：endpoint 按 account_id 拼接、region `auto`、path-style、跨桶复制；Disabled 全部返回可识别的「上传未启用」错误。验证：用 `httptest` 或 fake S3 覆盖签名、HEAD、Range、Copy 参数，不访问真实 R2。
-- [ ] 2.5 更新 `.env.example` 与 `docs/environment.md`：新增配置键、默认值、生产必填项、日志脱敏说明。验证：按文档填写后 `make run` 可启动，缺项时错误信息与文档一致。
+- [ ] 2.1 在 `config/config.go` 增加上传与转码配置项（R2 凭据/桶/域名、TTL、四类大小上限、图片尺寸上限、pending 上限、用户配额、限流、Kafka、worker、ffmpeg、retry backoff）。验证：`config` 包测试覆盖每个默认值与环境变量覆盖。**进度：上传/R2 部分已完成；Kafka、worker、ffmpeg、retry backoff 待 tasks 9–10。**
+- [ ] 2.2 实现配置校验：R2 字段全空时 `dev`/`test` 注入 Disabled 并告警、`prod` 失败；部分缺失所有环境失败；`avatar ≤ image ≤ video`；TTL 范围；上传超时 + 5s ≤ `WriteTimeout` 与关闭等待。验证：表驱动测试覆盖全空/部分/非法组合。**进度：TTL/大小/尺寸/R2 全空与部分缺失已完成；`upload_request_timeout + 5s ≤ WriteTimeout/关闭等待` 待 7.3。**
+- [ ] 2.3 引入 `github.com/aws/aws-sdk-go-v2` S3 客户端与 `golang.org/x/image/webp` 空导入，新增 `pkg/storage` 接口（PresignPut、PresignGet、Head、Copy、Delete、GetRange、GetObjectText）。验证：`go mod tidy -diff` 无差异，`go build ./...` 通过。**进度：接口与 S3 依赖已完成；`x/image/webp` 随 5.2 类型探测引入。**
+- [x] 2.4 实现 R2 存储适配器与 Disabled 实现：endpoint 按 account_id 拼接、region `auto`、path-style、跨桶复制；Disabled 全部返回可识别的「上传未启用」错误。验证：用 `httptest` 或 fake S3 覆盖签名、HEAD、Range、Copy 参数，不访问真实 R2。
+- [x] 2.5 更新 `.env.example` 与 `docs/environment.md`：新增配置键、默认值、生产必填项、日志脱敏说明。验证：按文档填写后 `make run` 可启动，缺项时错误信息与文档一致。
 
 ## 3. 文件仓储与状态机
 
-- [ ] 3.1 新增 `repository/file.go`：创建 pending、按 id+user 查询、条件更新 complete、条件删除、配额求和、pending 计数、过期批量领取。验证：仓储测试覆盖命中/未命中/状态不符。
-- [ ] 3.2 实现并发 complete 抢占：`UPDATE ... WHERE status='pending'`，命中 0 行时重读并区分 ready/冲突。验证：20 goroutine 并发完成同一文件，只产生一次状态变更。
-- [ ] 3.3 实现条件删除：同时检查 `deleted_at IS NULL`、`attached_at IS NULL`、无 queued/processing 转码。验证：已绑定、转码中、已删除三种情况分别命中 0 行并可区分原因。
-- [ ] 3.4 实现配额与 pending 计数：`SUM(size_bytes)` 只统计 pending+ready，按用户过滤。验证：插入混合状态数据后统计值与预期一致。
-- [ ] 3.5 实现 outbox 写入 helper，供 complete 与 worker 复用。验证：单测断言 topic、key、payload、available_at。
+- [x] 3.1 新增 `repository/file.go`：创建 pending、按 id+user 查询、条件更新 complete、条件删除、配额求和、pending 计数、过期批量领取。验证：仓储测试覆盖命中/未命中/状态不符。
+- [x] 3.2 实现并发 complete 抢占：`UPDATE ... WHERE status='pending'`，命中 0 行时重读并区分 ready/冲突。验证：20 goroutine 并发完成同一文件，只产生一次状态变更。
+- [x] 3.3 实现条件删除：同时检查 `deleted_at IS NULL`、`attached_at IS NULL`、无 queued/processing 转码。验证：已绑定、转码中、已删除三种情况分别命中 0 行并可区分原因。**仓储返回 0 行；对外 404/409 的原因映射在 6.3。**
+- [x] 3.4 实现配额与 pending 计数：`SUM(size_bytes)` 只统计 pending+ready，按用户过滤。验证：插入混合状态数据后统计值与预期一致。
+- [x] 3.5 实现 outbox 写入 helper，供 complete 与 worker 复用。验证：单测断言 topic、key、payload、available_at。
 
 ## 4. 预签名上传接口
 

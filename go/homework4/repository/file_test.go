@@ -1,0 +1,553 @@
+package repository_test
+
+// 本文件是 repository/file.go 的验收测试，实现需要提供：
+//
+//	type FileRepository interface {
+//	    CreatePending(ctx context.Context, file *models.File) error
+//	    FindByIDAndUser(ctx context.Context, id, userID uint) (*models.File, error)
+//	    CompleteIfPending(ctx context.Context, id, userID uint, updates map[string]any) (int64, error)
+//	    DeleteIfUnused(ctx context.Context, id, userID uint) (int64, error)
+//	    SumQuotaBytes(ctx context.Context, userID uint) (int64, error)
+//	    CountPending(ctx context.Context, userID uint) (int64, error)
+//	    ClaimExpiredPending(ctx context.Context, now time.Time, limit int) ([]models.File, error)
+//	    WithTx(tx *gorm.DB) FileRepository
+//	    CreateOutbox(ctx context.Context, outbox *models.Outbox) error
+//	}
+//
+//	func NewFileRepository(db *gorm.DB) FileRepository
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"blog/models"
+	"blog/repository"
+
+	"gorm.io/gorm"
+)
+
+var fileKeySeq atomic.Int64
+
+type fileOption func(*models.File)
+
+func withFileStatus(status string) fileOption {
+	return func(f *models.File) { f.Status = status }
+}
+
+func withFileExpiresAt(at time.Time) fileOption {
+	return func(f *models.File) { f.ExpiresAt = &at }
+}
+
+func withFileSize(size int64) fileOption {
+	return func(f *models.File) { f.SizeBytes = size }
+}
+
+// mustCreateFile 直接写 files 表造数据；expires_at 默认 24 小时后。
+func mustCreateFile(t *testing.T, conn *gorm.DB, userID uint, opts ...fileOption) *models.File {
+	t.Helper()
+
+	n := fileKeySeq.Add(1)
+	expiresAt := time.Now().Add(24 * time.Hour)
+	file := &models.File{
+		UserID:       userID,
+		Purpose:      models.FilePurposeAttachment,
+		Status:       models.FileStatusPending,
+		IncomingKey:  fmt.Sprintf("incoming/%d/%d", userID, n),
+		FinalBucket:  "blog-private",
+		FinalKey:     fmt.Sprintf("files/%d/%d", userID, n),
+		OriginalName: "demo.mp4",
+		ContentType:  "video/mp4",
+		SizeBytes:    1024,
+		ExpiresAt:    &expiresAt,
+	}
+	for _, opt := range opts {
+		opt(file)
+	}
+	if err := conn.Create(file).Error; err != nil {
+		t.Fatalf("创建测试文件失败: %v", err)
+	}
+	return file
+}
+
+func mustCreateTranscode(t *testing.T, conn *gorm.DB, fileID uint, status string) *models.VideoTranscode {
+	t.Helper()
+
+	job := &models.VideoTranscode{
+		FileID:      fileID,
+		Status:      status,
+		MaxAttempts: 3,
+		NextRunAt:   time.Now(),
+	}
+	if err := conn.Create(job).Error; err != nil {
+		t.Fatalf("创建转码任务失败: %v", err)
+	}
+	return job
+}
+
+func mustFindFile(t *testing.T, conn *gorm.DB, id uint) *models.File {
+	t.Helper()
+
+	var file models.File
+	if err := conn.Unscoped().First(&file, id).Error; err != nil {
+		t.Fatalf("读取文件 %d 失败: %v", id, err)
+	}
+	return &file
+}
+
+func TestFileRepositoryCreatePendingAndFind(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+
+	owner := createUser(t, conn, "file-owner")
+	other := createUser(t, conn, "file-other")
+	expiresAt := time.Now().Add(12 * time.Hour)
+
+	file := &models.File{
+		UserID:       owner.ID,
+		Purpose:      models.FilePurposeAvatar,
+		IncomingKey:  "incoming/owner/1",
+		FinalBucket:  "blog-public",
+		FinalKey:     "avatars/owner/1",
+		OriginalName: "me.png",
+		ContentType:  "image/png",
+		SizeBytes:    2048,
+		ExpiresAt:    &expiresAt,
+	}
+	if err := repo.CreatePending(context.Background(), file); err != nil {
+		t.Fatalf("CreatePending 失败: %v", err)
+	}
+	if file.ID == 0 {
+		t.Fatal("CreatePending 后没有回填 ID")
+	}
+
+	got, err := repo.FindByIDAndUser(context.Background(), file.ID, owner.ID)
+	if err != nil {
+		t.Fatalf("本人查询失败: %v", err)
+	}
+	if got.Status != models.FileStatusPending {
+		t.Fatalf("status = %q, 期望 pending（应使用数据库默认值）", got.Status)
+	}
+	if got.SizeBytes != 2048 || got.OriginalName != "me.png" {
+		t.Fatalf("读回字段不符: %+v", got)
+	}
+	if got.ExpiresAt == nil || !got.ExpiresAt.Equal(expiresAt) {
+		t.Fatalf("expires_at = %v, 期望 %v", got.ExpiresAt, expiresAt)
+	}
+	if got.CreatedAt.IsZero() {
+		t.Fatal("created_at 没有被数据库填充")
+	}
+
+	if _, err := repo.FindByIDAndUser(context.Background(), file.ID, other.ID); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("他人查询 err = %v, 期望 ErrNotFound", err)
+	}
+	if _, err := repo.FindByIDAndUser(context.Background(), 999999, owner.ID); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("不存在 err = %v, 期望 ErrNotFound", err)
+	}
+}
+
+func TestFileRepositoryCompleteIfPending(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+
+	owner := createUser(t, conn, "complete-owner")
+	other := createUser(t, conn, "complete-other")
+	file := mustCreateFile(t, conn, owner.ID)
+
+	completedAt := time.Now().Truncate(time.Microsecond)
+	updates := map[string]any{
+		"status":       models.FileStatusReady,
+		"size_bytes":   int64(4096),
+		"completed_at": completedAt,
+		"expires_at":   nil,
+		"etag":         "etag-complete",
+	}
+
+	rows, err := repo.CompleteIfPending(context.Background(), file.ID, other.ID, updates)
+	if err != nil {
+		t.Fatalf("他人 complete 失败: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("他人 complete rows = %d, 期望 0", rows)
+	}
+
+	rows, err = repo.CompleteIfPending(context.Background(), file.ID, owner.ID, updates)
+	if err != nil {
+		t.Fatalf("本人 complete 失败: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("本人 complete rows = %d, 期望 1", rows)
+	}
+
+	got, err := repo.FindByIDAndUser(context.Background(), file.ID, owner.ID)
+	if err != nil {
+		t.Fatalf("完成后查询失败: %v", err)
+	}
+	if got.Status != models.FileStatusReady {
+		t.Fatalf("status = %q, 期望 ready", got.Status)
+	}
+	if got.SizeBytes != 4096 {
+		t.Fatalf("size_bytes = %d, 期望 4096", got.SizeBytes)
+	}
+	if got.CompletedAt == nil || !got.CompletedAt.Equal(completedAt) {
+		t.Fatalf("completed_at = %v, 期望 %v", got.CompletedAt, completedAt)
+	}
+	if got.ExpiresAt != nil {
+		t.Fatalf("expires_at = %v, 期望 NULL", got.ExpiresAt)
+	}
+	if got.ETag == nil || *got.ETag != "etag-complete" {
+		t.Fatalf("etag = %v", got.ETag)
+	}
+
+	// 重复 complete 不产生第二次状态变更。
+	rows, err = repo.CompleteIfPending(context.Background(), file.ID, owner.ID, updates)
+	if err != nil {
+		t.Fatalf("重复 complete 失败: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("重复 complete rows = %d, 期望 0", rows)
+	}
+
+	rejected := mustCreateFile(t, conn, owner.ID, withFileStatus(models.FileStatusRejected))
+	rows, err = repo.CompleteIfPending(context.Background(), rejected.ID, owner.ID, updates)
+	if err != nil {
+		t.Fatalf("rejected complete 失败: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("rejected complete rows = %d, 期望 0", rows)
+	}
+}
+
+func TestFileRepositoryCompleteIfPendingConcurrent(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+
+	owner := createUser(t, conn, "concurrent-owner")
+	file := mustCreateFile(t, conn, owner.ID)
+
+	const goroutines = 20
+	results := make(chan int64, goroutines)
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			rows, err := repo.CompleteIfPending(context.Background(), file.ID, owner.ID, map[string]any{
+				"status":       models.FileStatusReady,
+				"completed_at": time.Now(),
+				"expires_at":   nil,
+			})
+			if err != nil {
+				// 用 -1 把错误带出 goroutine，主线程统一失败。
+				t.Errorf("并发 complete 失败: %v", err)
+				results <- -1
+				return
+			}
+			results <- rows
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	var total int64
+	var failures int
+	for rows := range results {
+		if rows < 0 {
+			failures++
+			continue
+		}
+		total += rows
+	}
+	if failures > 0 {
+		t.Fatalf("%d 个 goroutine 返回错误", failures)
+	}
+	if total != 1 {
+		t.Fatalf("并发 complete 共影响 %d 行, 期望恰好 1 行", total)
+	}
+
+	got, err := repo.FindByIDAndUser(context.Background(), file.ID, owner.ID)
+	if err != nil {
+		t.Fatalf("查询最终状态失败: %v", err)
+	}
+	if got.Status != models.FileStatusReady {
+		t.Fatalf("最终 status = %q, 期望 ready", got.Status)
+	}
+}
+
+func TestFileRepositoryDeleteIfUnused(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+
+	owner := createUser(t, conn, "delete-owner")
+	other := createUser(t, conn, "delete-other")
+
+	t.Run("pending 未绑定可删", func(t *testing.T) {
+		file := mustCreateFile(t, conn, owner.ID)
+
+		rows, err := repo.DeleteIfUnused(context.Background(), file.ID, other.ID)
+		if err != nil {
+			t.Fatalf("他人删除失败: %v", err)
+		}
+		if rows != 0 {
+			t.Fatalf("他人删除 rows = %d, 期望 0", rows)
+		}
+
+		rows, err = repo.DeleteIfUnused(context.Background(), file.ID, owner.ID)
+		if err != nil {
+			t.Fatalf("本人删除失败: %v", err)
+		}
+		if rows != 1 {
+			t.Fatalf("本人删除 rows = %d, 期望 1", rows)
+		}
+
+		if _, err := repo.FindByIDAndUser(context.Background(), file.ID, owner.ID); !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("删除后 err = %v, 期望 ErrNotFound", err)
+		}
+		row := mustFindFile(t, conn, file.ID)
+		if row.Status != models.FileStatusDeleted {
+			t.Fatalf("删除后 status = %q, 期望 deleted", row.Status)
+		}
+		if !row.DeletedAt.Valid {
+			t.Fatal("删除后 deleted_at 仍为 NULL")
+		}
+
+		rows, err = repo.DeleteIfUnused(context.Background(), file.ID, owner.ID)
+		if err != nil {
+			t.Fatalf("重复删除失败: %v", err)
+		}
+		if rows != 0 {
+			t.Fatalf("重复删除 rows = %d, 期望 0", rows)
+		}
+	})
+
+	t.Run("已绑定不可删", func(t *testing.T) {
+		file := mustCreateFile(t, conn, owner.ID, withFileStatus(models.FileStatusReady))
+		now := time.Now()
+		if err := conn.Model(&models.File{}).Where("id = ?", file.ID).Update("attached_at", now).Error; err != nil {
+			t.Fatalf("设置 attached_at 失败: %v", err)
+		}
+
+		rows, err := repo.DeleteIfUnused(context.Background(), file.ID, owner.ID)
+		if err != nil {
+			t.Fatalf("删除失败: %v", err)
+		}
+		if rows != 0 {
+			t.Fatalf("已绑定删除 rows = %d, 期望 0", rows)
+		}
+		if got, err := repo.FindByIDAndUser(context.Background(), file.ID, owner.ID); err != nil || got.Status != models.FileStatusReady {
+			t.Fatalf("已绑定文件不应被删除: file=%+v err=%v", got, err)
+		}
+	})
+
+	for _, status := range []string{models.TranscodeStatusQueued, models.TranscodeStatusProcessing} {
+		t.Run("转码中不可删 "+status, func(t *testing.T) {
+			file := mustCreateFile(t, conn, owner.ID, withFileStatus(models.FileStatusReady))
+			mustCreateTranscode(t, conn, file.ID, status)
+
+			rows, err := repo.DeleteIfUnused(context.Background(), file.ID, owner.ID)
+			if err != nil {
+				t.Fatalf("删除失败: %v", err)
+			}
+			if rows != 0 {
+				t.Fatalf("转码中删除 rows = %d, 期望 0", rows)
+			}
+			if _, err := repo.FindByIDAndUser(context.Background(), file.ID, owner.ID); err != nil {
+				t.Fatalf("转码中文件不应被删除: %v", err)
+			}
+		})
+	}
+
+	t.Run("转码已结束可删", func(t *testing.T) {
+		file := mustCreateFile(t, conn, owner.ID, withFileStatus(models.FileStatusReady))
+		mustCreateTranscode(t, conn, file.ID, models.TranscodeStatusReady)
+
+		rows, err := repo.DeleteIfUnused(context.Background(), file.ID, owner.ID)
+		if err != nil {
+			t.Fatalf("删除失败: %v", err)
+		}
+		if rows != 1 {
+			t.Fatalf("转码结束删除 rows = %d, 期望 1", rows)
+		}
+	})
+}
+
+func TestFileRepositoryQuotaAndPendingCount(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+
+	alice := createUser(t, conn, "quota-alice")
+	bob := createUser(t, conn, "quota-bob")
+
+	mustCreateFile(t, conn, alice.ID, withFileSize(100))
+	mustCreateFile(t, conn, alice.ID, withFileSize(200))
+	mustCreateFile(t, conn, alice.ID, withFileSize(300), withFileStatus(models.FileStatusReady))
+	mustCreateFile(t, conn, alice.ID, withFileSize(400), withFileStatus(models.FileStatusRejected))
+	deleted := mustCreateFile(t, conn, alice.ID, withFileSize(500), withFileStatus(models.FileStatusReady))
+	attached := mustCreateFile(t, conn, alice.ID, withFileSize(600), withFileStatus(models.FileStatusReady))
+	if err := conn.Model(&models.File{}).Where("id = ?", deleted.ID).Updates(map[string]any{
+		"status":     models.FileStatusDeleted,
+		"deleted_at": time.Now(),
+	}).Error; err != nil {
+		t.Fatalf("标记删除失败: %v", err)
+	}
+	if err := conn.Model(&models.File{}).Where("id = ?", attached.ID).Update("attached_at", time.Now()).Error; err != nil {
+		t.Fatalf("设置 attached_at 失败: %v", err)
+	}
+	mustCreateFile(t, conn, bob.ID, withFileSize(700))
+
+	got, err := repo.SumQuotaBytes(context.Background(), alice.ID)
+	if err != nil {
+		t.Fatalf("SumQuotaBytes 失败: %v", err)
+	}
+	// pending 100 + pending 200 + ready 300 + ready 600；rejected 与 deleted 不计。
+	if got != 1200 {
+		t.Fatalf("alice 配额 = %d, 期望 1200", got)
+	}
+
+	got, err = repo.SumQuotaBytes(context.Background(), bob.ID)
+	if err != nil {
+		t.Fatalf("SumQuotaBytes 失败: %v", err)
+	}
+	if got != 700 {
+		t.Fatalf("bob 配额 = %d, 期望 700", got)
+	}
+
+	count, err := repo.CountPending(context.Background(), alice.ID)
+	if err != nil {
+		t.Fatalf("CountPending 失败: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("alice pending 数 = %d, 期望 2", count)
+	}
+
+	count, err = repo.CountPending(context.Background(), bob.ID)
+	if err != nil {
+		t.Fatalf("CountPending 失败: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("bob pending 数 = %d, 期望 1", count)
+	}
+}
+
+func TestFileRepositoryClaimExpiredPending(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+
+	alice := createUser(t, conn, "claim-alice")
+	bob := createUser(t, conn, "claim-bob")
+	now := time.Now()
+
+	old := mustCreateFile(t, conn, alice.ID, withFileExpiresAt(now.Add(-2*time.Minute)))
+	recent := mustCreateFile(t, conn, alice.ID, withFileExpiresAt(now.Add(-1*time.Minute)))
+	mustCreateFile(t, conn, alice.ID, withFileExpiresAt(now.Add(time.Hour)))
+	mustCreateFile(t, conn, alice.ID, withFileExpiresAt(now.Add(-time.Minute)), withFileStatus(models.FileStatusReady))
+	mustCreateFile(t, conn, alice.ID, withFileExpiresAt(now.Add(-time.Minute)), withFileStatus(models.FileStatusRejected))
+	bobExpired := mustCreateFile(t, conn, bob.ID, withFileExpiresAt(now.Add(-time.Minute)))
+
+	claimed, err := repo.ClaimExpiredPending(context.Background(), now, 10)
+	if err != nil {
+		t.Fatalf("ClaimExpiredPending 失败: %v", err)
+	}
+	got := map[uint]bool{}
+	for _, file := range claimed {
+		got[file.ID] = true
+		if file.Status != models.FileStatusPending {
+			t.Fatalf("领取到非 pending 文件: %+v", file)
+		}
+	}
+	expected := map[uint]bool{old.ID: true, recent.ID: true, bobExpired.ID: true}
+	if len(claimed) != len(expected) {
+		t.Fatalf("领取 %d 条, 期望 %d 条: %+v", len(claimed), len(expected), claimed)
+	}
+	for id := range expected {
+		if !got[id] {
+			t.Fatalf("没有领取到过期文件 %d", id)
+		}
+	}
+
+	limited, err := repo.ClaimExpiredPending(context.Background(), now, 1)
+	if err != nil {
+		t.Fatalf("限量 ClaimExpiredPending 失败: %v", err)
+	}
+	if len(limited) != 1 {
+		t.Fatalf("limit=1 领取 %d 条, 期望 1 条", len(limited))
+	}
+}
+
+func TestFileRepositoryCreateOutbox(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+
+	availableAt := time.Now().Add(-time.Second)
+	outbox := &models.Outbox{
+		Topic:        "video.transcode.jobs",
+		PartitionKey: "42",
+		Payload:      []byte(`{"job_id":1,"file_id":42,"attempt":1}`),
+		AvailableAt:  availableAt,
+	}
+	if err := repo.CreateOutbox(context.Background(), outbox); err != nil {
+		t.Fatalf("CreateOutbox 失败: %v", err)
+	}
+	if outbox.ID == 0 {
+		t.Fatal("CreateOutbox 后没有回填 ID")
+	}
+
+	var got models.Outbox
+	if err := conn.First(&got, outbox.ID).Error; err != nil {
+		t.Fatalf("读取 outbox 失败: %v", err)
+	}
+	if got.Topic != "video.transcode.jobs" || got.PartitionKey != "42" {
+		t.Fatalf("topic/key = %q/%q", got.Topic, got.PartitionKey)
+	}
+	if got.PublishedAt != nil {
+		t.Fatalf("published_at = %v, 期望 NULL", got.PublishedAt)
+	}
+	if got.Attempts != 0 {
+		t.Fatalf("attempts = %d, 期望 0", got.Attempts)
+	}
+	if diff := got.AvailableAt.Sub(availableAt); diff < -time.Second || diff > time.Second {
+		t.Fatalf("available_at = %v, 期望接近 %v", got.AvailableAt, availableAt)
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal(got.Payload, &payload); err != nil {
+		t.Fatalf("payload 不是合法 JSON: %v (%s)", err, got.Payload)
+	}
+	if payload["file_id"] != float64(42) {
+		t.Fatalf("payload.file_id = %v, 期望 42", payload["file_id"])
+	}
+
+	t.Run("WithTx 回滚后不落库", func(t *testing.T) {
+		tx := conn.Begin()
+		if tx.Error != nil {
+			t.Fatalf("开启事务失败: %v", tx.Error)
+		}
+		txRepo := repo.WithTx(tx)
+		if err := txRepo.CreateOutbox(context.Background(), &models.Outbox{
+			Topic:        "video.transcode.jobs",
+			PartitionKey: "rollback",
+			Payload:      []byte(`{"job_id":2}`),
+			AvailableAt:  time.Now(),
+		}); err != nil {
+			tx.Rollback()
+			t.Fatalf("事务内 CreateOutbox 失败: %v", err)
+		}
+		if err := tx.Rollback().Error; err != nil {
+			t.Fatalf("回滚失败: %v", err)
+		}
+
+		var count int64
+		if err := conn.Model(&models.Outbox{}).Where("partition_key = ?", "rollback").Count(&count).Error; err != nil {
+			t.Fatalf("统计 outbox 失败: %v", err)
+		}
+		if count != 0 {
+			t.Fatalf("回滚后仍有 %d 条 outbox", count)
+		}
+	})
+}

@@ -32,7 +32,7 @@ type File struct {
 	SizeBytes    int64  `gorm:"not null"`
 	Width        *int
 	Height       *int
-	ETag         *string `gorm:"type:text"`
+	ETag         *string `gorm:"column:etag;type:text"`
 	ErrorCode    *string `gorm:"size:40"`
 
 	ExpiresAt   *time.Time
