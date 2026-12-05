@@ -21,6 +21,11 @@
 - **WHEN** 请求 `GET /api/v1/posts` 时带上无效或已失效的 `Authorization` 头
 - **THEN** 仍按公开接口返回 200，不因 token 无效而返回 401
 
+#### Scenario: 公开详情忽略无效或过期 token
+
+- **WHEN** 请求 `GET /api/v1/posts/:id` 时携带无效或已过期的 `Authorization` 头
+- **THEN** 已发布文章仍返回 200；草稿或已删除文章仍返回 404；不得返回 401，公开语义不因 token 改变
+
 #### Scenario: 查看详情
 
 - **WHEN** 未登录用户请求存在的已发布文章 `GET /api/v1/posts/1`
@@ -75,10 +80,20 @@
 - **WHEN** 作者提交 `{"content":"新内容"}`
 - **THEN** 返回 200、`code=0`，内容更新，标题保持不变
 
+#### Scenario: 更新请求体伪造 user_id 或 status 被忽略
+
+- **WHEN** 作者提交 `{"title":"新标题","user_id":999,"status":"published"}` 更新自己的草稿
+- **THEN** 返回 200，标题更新，作者仍为 token 对应的用户，`status` 保持原值，伪造字段不落库
+
 #### Scenario: 并发更新不同字段
 
 - **WHEN** 两个请求同时更新同一篇文章，一个只提交 `title`，另一个只提交 `content`，且两个请求都返回 200
 - **THEN** 最终文章的标题与内容分别是两个请求提交的新值，不得有一个字段被旧值覆盖
+
+#### Scenario: 更新与删除并发
+
+- **WHEN** 作者并发调用更新与删除同一篇文章
+- **THEN** 不出现 500；删除返回 200 后文章最终为 404 且不可见；更新只可能在删除前返回 200，且不得让已删除文章重新可见
 
 #### Scenario: 两个字段都没传
 
@@ -110,6 +125,11 @@
 - **WHEN** 请求不带 `Authorization` 头
 - **THEN** 返回 401、`code=40100`
 
+#### Scenario: 更新文章 id 非法
+
+- **WHEN** `PUT /api/v1/posts/:id` 的 id 为 `0`、负数、非数字或超大数
+- **THEN** 返回 400、`code=40000`，且不查询数据库
+
 #### Scenario: 管理员更新他人文章
 
 - **WHEN** 管理员提交 `{"title":"管理员修改"}` 更新他人已发布文章
@@ -133,6 +153,11 @@
 
 - **WHEN** 作者再次删除同一篇文章
 - **THEN** 返回 404、`code=40400`
+
+#### Scenario: 删除文章 id 非法
+
+- **WHEN** `DELETE /api/v1/posts/:id` 的 id 为 `0`、负数、非数字或超大数
+- **THEN** 返回 400、`code=40000`，且不查询数据库
 
 #### Scenario: 非作者删除
 
@@ -161,7 +186,7 @@
 
 ### Requirement: 文章响应契约
 
-文章详情、创建、更新、发布与作者入口的响应 MUST 只包含 `id`、`title`、`content`、`user_id`、`username`、`nickname`、`avatar_url`、`status`、`view_count`、`created_at`、`updated_at` 十一个字段；列表、搜索与热门的每个 `items` 项 MUST 只包含除 `content` 外的十个字段。所有文章响应 MUST NOT 包含密码、`token_version`、`role`、`avatar_key`、`deleted_at` 等内部字段。创建用 201，列表、详情、更新、删除、发布成功用 200。
+文章详情、创建、更新、发布与作者入口的响应 MUST 只包含 `id`、`title`、`content`、`user_id`、`username`、`nickname`、`avatar_url`、`status`、`view_count`、`created_at`、`updated_at` 十一个字段；列表、搜索与热门的每个 `items` 项 MUST 只包含除 `content` 外的十个字段。所有文章响应 MUST NOT 包含密码、`token_version`、`role`、`avatar_file_id`、`deleted_at` 等内部字段。创建用 201，列表、详情、更新、删除、发布成功用 200。
 
 #### Scenario: 响应字段固定
 
@@ -176,12 +201,12 @@
 #### Scenario: 作者公开字段
 
 - **WHEN** 作者修改昵称或头像后，客户端再次请求文章响应
-- **THEN** 响应中的 `nickname`、`avatar_url` 为新值，不出现 `email`、`role` 或 `avatar_key`
+- **THEN** 响应中的 `nickname`、`avatar_url` 为新值，不出现 `email`、`role` 或 `avatar_file_id`
 
 #### Scenario: 不泄露关联用户内部字段
 
 - **WHEN** 响应包含文章与作者信息
-- **THEN** 不出现 `email`、`password`、`token_version`、`role`、`avatar_key`、`deleted_at`
+- **THEN** 不出现 `email`、`password`、`token_version`、`role`、`avatar_file_id`、`deleted_at`
 
 #### Scenario: 草稿状态可见
 

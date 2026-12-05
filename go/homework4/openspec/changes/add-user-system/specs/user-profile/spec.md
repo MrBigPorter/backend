@@ -2,13 +2,13 @@
 
 ## Purpose
 
-让已登录用户维护自己的昵称、头像和密码，并让系统区分普通用户与管理员：资料修改只影响本人，改密使全部旧 token 失效，角色以数据库为唯一事实源。
+让已登录用户维护自己的昵称、头像和密码，并让系统区分普通用户与管理员：资料修改只影响本人，头像复用文件上传能力的 `files` 记录，改密使全部旧 token 失效，角色以数据库为唯一事实源。
 
 ## ADDED Requirements
 
 ### Requirement: 个人资料读取
 
-已登录用户 SHALL 通过 `GET /api/v1/users/me` 读取自己的资料。响应 MUST 只包含 `id`、`username`、`email`、`nickname`、`avatar_url`、`role`、`created_at`、`updated_at` 八个字段，MUST NOT 包含 `password`、`token_version`、`avatar_key`、`deleted_at`。响应 MUST 带 `Cache-Control: no-store`。未登录 MUST 返回 401 与 `code=40100`；数据库故障 MUST 返回 503 与 `code=50301`。
+已登录用户 SHALL 通过 `GET /api/v1/users/me` 读取自己的资料。响应 MUST 只包含 `id`、`username`、`email`、`nickname`、`avatar_url`、`role`、`created_at`、`updated_at` 八个字段，MUST NOT 包含 `password`、`token_version`、`avatar_file_id`、`deleted_at`。响应 MUST 带 `Cache-Control: no-store`。未登录 MUST 返回 401 与 `code=40100`；数据库故障 MUST 返回 503 与 `code=50301`。
 
 #### Scenario: 读取资料成功
 
@@ -25,9 +25,14 @@
 - **WHEN** 读取资料时鉴权查询因数据库故障失败
 - **THEN** 返回 503、`code=50301`
 
+#### Scenario: 未绑定头像
+
+- **WHEN** 用户从未绑定过头像
+- **THEN** `avatar_url` 为空字符串，响应不出现 `avatar_file_id`
+
 ### Requirement: 个人资料更新
 
-已登录用户 SHALL 通过 `PUT /api/v1/users/me` 更新自己的昵称。请求体 MUST 包含 `nickname`；trim 后 MUST 为 1–50 个字符（按 rune 计），MUST NOT 包含 NUL 或控制字符。昵称 MUST NOT 要求唯一。请求体中的 `username`、`email`、`role`、`avatar_url` MUST 被忽略；成功 MUST 只写入 `nickname`，返回与读取接口相同的八字段资料。校验失败 MUST 返回 400 与 `code=40000`，且不修改数据。
+已登录用户 SHALL 通过 `PUT /api/v1/users/me` 更新自己的昵称，并可选地绑定头像文件。`nickname` 若提供，trim 后 MUST 为 1–50 个字符（按 rune 计），MUST NOT 包含 NUL 或控制字符；昵称 MUST NOT 要求唯一。`avatar_file_id` 若提供，MUST 指向本人、`purpose=avatar`、`status=ready` 且未删除的文件，并 MUST 在同一事务完成绑定。请求体中的 `username`、`email`、`role`、`avatar_url` MUST 被忽略；成功 MUST 返回与读取接口相同的八字段资料。校验失败 MUST 返回 400 与 `code=40000`，且不修改任何数据。
 
 #### Scenario: 更新昵称成功
 
@@ -59,68 +64,63 @@
 - **WHEN** 用户提交 `{"nickname":"波特","role":"admin","email":"other@example.com"}`
 - **THEN** 只更新昵称，role 与 email 保持原值
 
+#### Scenario: 同时绑定头像
+
+- **WHEN** 用户提交 `{"nickname":"波特","avatar_file_id":42}` 且文件 42 是本人的 ready 头像
+- **THEN** 昵称与头像在同一事务更新，响应 `avatar_url` 为新头像地址
+
 #### Scenario: 未登录更新资料
 
 - **WHEN** 请求不带 `Authorization` 头
 - **THEN** 返回 401、`code=40100`，且不修改数据
 
-### Requirement: 头像上传
+### Requirement: 头像绑定
 
-已登录用户 SHALL 通过 `PUT /api/v1/users/me/avatar` 以 multipart 表单字段 `avatar` 上传头像。文件 MUST 不超过 512 KiB；服务端 MUST 根据文件内容识别类型，只接受 `image/jpeg` 与 `image/png`，MUST NOT 信任客户端文件名或 `Content-Type`。图片宽高 MUST 都不超过 4096 像素。对象 key MUST 由服务端随机生成，格式为 `avatars/{userID}/{随机十六进制}.{jpg|png}`，MUST NOT 包含原始文件名。成功后 MUST 写入 `avatar_key` 与 `avatar_url` 并返回八字段资料；旧对象删除失败 MUST 只记录 warn，不影响响应。存储不可用 MUST 返回 503 与 `code=50301`；数据库写入失败 MUST 删除刚上传的新对象，并返回 500 与 `code=50000`。响应与日志 MUST NOT 泄露 S3 endpoint、凭据或对象内容。
+用户 SHALL 通过 `PUT /api/v1/users/me` 的 `avatar_file_id` 把已上传头像绑定为当前头像。文件 MUST 属于本人、`purpose=avatar`、`status=ready`、未删除；否则 MUST 返回 404 或 400/`code=40001`，不暴露他人文件是否存在。绑定 MUST 在同一事务写入 `users.avatar_file_id`、`users.avatar_url` 和 `files.attached_at`，并 MUST 清空旧头像文件的 `attached_at`。旧头像对象 MUST 在事务提交后 best-effort 删除，删除失败只记录 warn。并发绑定 MUST 最多一个请求成为当前头像。
 
-#### Scenario: 上传头像成功
+#### Scenario: 首次绑定头像
 
-- **WHEN** 用户上传合法的 JPEG 或 PNG，大小不超过 512 KiB、尺寸不超过 4096×4096
-- **THEN** 返回 200，`avatar_url` 非空，数据库中的 `avatar_key` 对应新对象
+- **WHEN** 用户把自己的 ready 头像文件 42 绑定为当前头像
+- **THEN** `users.avatar_file_id=42`、`avatar_url` 非空、文件 42 的 `attached_at` 非空
 
-#### Scenario: 文件超过大小上限
+#### Scenario: 替换头像
 
-- **WHEN** 上传 513 KiB 或更大的文件
-- **THEN** 返回 400、`code=40000`，不写入对象或数据库
+- **WHEN** 用户已有头像 42，再绑定新头像 43
+- **THEN** 事务后 `avatar_file_id=43`，文件 42 的 `attached_at` 被清空，文件 43 的 `attached_at` 被写入；旧对象被 best-effort 删除
 
-#### Scenario: 非图片或 SVG
+#### Scenario: 绑定他人文件
 
-- **WHEN** 上传 SVG、文本、可执行文件，或伪装成图片但内容不是 JPEG/PNG 的文件
-- **THEN** 返回 400、`code=40000`，不写入对象或数据库
+- **WHEN** 用户提交他人的 `avatar_file_id`
+- **THEN** 返回 404、`code=40400`，不修改当前头像
 
-#### Scenario: 图片尺寸过大
+#### Scenario: 绑定非头像文件
 
-- **WHEN** 上传宽或高超过 4096 像素的 JPEG/PNG
-- **THEN** 返回 400、`code=40000`，不写入对象或数据库
+- **WHEN** 用户提交 `purpose=attachment` 或 `status` 不是 `ready` 的文件
+- **THEN** 返回 400、`code=40001`，不修改当前头像
 
-#### Scenario: 缺少头像文件
+#### Scenario: 并发绑定
 
-- **WHEN** 请求没有 `avatar` 字段或文件为空
-- **THEN** 返回 400、`code=40000`
+- **WHEN** 两个请求同时绑定不同头像文件
+- **THEN** 最多一个事务成功；最终 `users.avatar_file_id` 指向其中一个，另一个文件不被标记为使用中
 
-#### Scenario: 文件名包含路径穿越
+#### Scenario: 绑定后删除受保护
 
-- **WHEN** 上传文件名为 `../../etc/passwd` 或包含路径分隔符
-- **THEN** 对象 key 仍由服务端随机生成，不使用原始文件名
+- **WHEN** 文件已绑定为头像，用户调用文件删除接口
+- **THEN** 返回 409、`code=40900`，提示先解绑
 
-#### Scenario: 存储不可用
+#### Scenario: 绑定事务失败
 
-- **WHEN** S3/MinIO 未配置、超时或返回 5xx
-- **THEN** 返回 503、`code=50301`，数据库保持不变，响应不含存储凭据
-
-#### Scenario: 数据库写入失败清理对象
-
-- **WHEN** 对象上传成功但更新 `avatar_key`/`avatar_url` 失败
-- **THEN** 返回 500、`code=50000`，并 best-effort 删除刚上传的新对象
-
-#### Scenario: 旧头像删除失败
-
-- **WHEN** 新头像上传与数据库更新成功，但删除旧对象失败
-- **THEN** 仍返回 200 与新 `avatar_url`，只记录 warn
+- **WHEN** 写 `users` 或 `files.attached_at` 时数据库报错
+- **THEN** 整个绑定事务回滚，资料与文件状态都不变
 
 ### Requirement: 头像删除
 
-已登录用户 SHALL 通过 `DELETE /api/v1/users/me/avatar` 删除自己的头像。成功 MUST 清空 `avatar_key` 与 `avatar_url` 并返回 200 与统一成功结构；删除对象 MUST 为 best-effort，对象删除失败 MUST NOT 改变成功响应。用户本来没有头像时 MUST 幂等返回 200。未登录 MUST 返回 401 与 `code=40100`。
+已登录用户 SHALL 通过 `DELETE /api/v1/users/me/avatar` 解除自己的头像绑定。成功 MUST 清空 `users.avatar_file_id` 与 `users.avatar_url`，并 MUST 在事务内清空对应 `files.attached_at`；随后 MUST best-effort 删除该文件记录与对象，失败 MUST 只记录 warn，不改变成功响应。用户本来没有头像时 MUST 幂等返回 200。未登录 MUST 返回 401 与 `code=40100`。
 
 #### Scenario: 删除头像成功
 
 - **WHEN** 有头像的用户调用删除接口
-- **THEN** 返回 200，随后资料中的 `avatar_url` 为空
+- **THEN** 返回 200，随后资料中的 `avatar_url` 为空，原文件的 `attached_at` 为空
 
 #### Scenario: 重复删除头像
 
@@ -129,8 +129,13 @@
 
 #### Scenario: 对象删除失败
 
-- **WHEN** 数据库已清空头像字段，但删除 S3 对象失败
+- **WHEN** 数据库已清空绑定，但删除对象或文件记录失败
 - **THEN** 仍返回 200，`avatar_url` 为空，只记录 warn
+
+#### Scenario: 删除后文件可再删
+
+- **WHEN** 解绑后用户调用原文件的删除接口
+- **THEN** 条件删除命中，文件进入 `deleted`，不再因 `attached_at` 返回 409
 
 #### Scenario: 未登录删除头像
 

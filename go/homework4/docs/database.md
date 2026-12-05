@@ -13,18 +13,30 @@
 │ email     UQ* │        │ status / view_count│
 │ token_version │        │ deleted_at        │
 │ nickname      │        └────────┬─────────┘
+│ avatar_file_id│                 │ 1:N
 │ role          │                 │ 1:N
-└──────┬────────┘                 │ 1:N
-       │ 1:N                      │
-       ▼                          ▼
-     ┌────────────────────────────────┐
-     │           comments              │
-     │ id / content                    │
-     │ user_id FK / post_id FK idx     │
-     │ status / deleted_at / updated_at│
-     └────────────────────────────────┘
+└──────┬────────┘                 │
+       │ 1:N                      ▼
+       │                 ┌────────────────────────────────┐
+       ├────────────────►│           comments              │
+       │                 │ id / content                    │
+       │                 │ user_id FK / post_id FK idx     │
+       │                 │ status / deleted_at / updated_at│
+       │                 └────────────────────────────────┘
+       │ 1:N
+       ▼
+  ┌──────────────────────┐      1:1      ┌──────────────────────┐
+  │        files          │──────────────►│   video_transcodes    │
+  │ id / user_id FK       │               │ file_id FK UNIQUE     │
+  │ purpose / status      │               │ status / attempts     │
+  │ incoming/final key    │               └──────────────────────┘
+  │ size / attached_at    │
+  └──────────────────────┘
 
-     posts N:M tags  ──►  post_tags (post_id, tag_id)
+  users.avatar_file_id ──FK──► files(id) ON DELETE SET NULL
+
+  outbox：通用事务性发件箱（topic / partition_key / payload / published_at）
+  posts N:M tags  ──►  post_tags (post_id, tag_id)
 ```
 
 `UQ*`：最终通过 `lower(email)` 唯一索引保证大小写不敏感唯一。
@@ -40,14 +52,16 @@
 | password | varchar(60) | NOT NULL（bcrypt） |
 | email | varchar(255) | NOT NULL |
 | token_version | bigint | NOT NULL DEFAULT 0（单端登录版本） |
-| nickname | varchar(50) | 可空 |
-| avatar_url | text | 可空 |
-| avatar_key | text | 可空，S3 对象键（JSON 不序列化） |
+| nickname | varchar(50) | NOT NULL（000007 回填后收紧） |
+| avatar_url | text | 可空，公开头像 URL |
+| avatar_file_id | bigint | 可空，FK files(id) ON DELETE SET NULL |
 | role | varchar(20) | NOT NULL DEFAULT 'user'，CHECK 只允许 user/admin |
 | password_updated_at | timestamptz | 可空 |
 | created_at / updated_at | timestamptz | NOT NULL |
 
-索引：`users_email_lower_uidx UNIQUE (lower(email))`。
+索引：`users_email_lower_uidx UNIQUE (lower(email))`、`idx_users_username UNIQUE (username)`。
+
+`avatar_file_id` 是头像绑定的权威字段，`avatar_url` 是公开投影的读优化；绑定/解绑时在同一事务更新 `files.attached_at`。文件被物理删除时外键置空，正常路径只逻辑删除。
 
 `token_version` 是单端登录的版本号：每次**成功**登录原子 +1 并写入 JWT 的 `ver` claim；鉴权时与库中当前值比对，旧 token 立即失效。数据库不存 token 本身。失败登录不改变该值；迭代 4 改密码成功后也必须 +1。
 
@@ -93,6 +107,68 @@
 
 阶段 1 没有审核流程：service 创建时直接写 `approved`，公开列表只返回 `approved AND deleted_at IS NULL`。数据库默认值仍是 `pending`，为后续人工审核保留安全默认。`post_id` 使用 `ON DELETE CASCADE`，因为迭代 2 之前文章仍是硬删除；文章的 `DELETE` 不能因存在评论而失败。
 
+### files（迭代 3.5 / 000006）
+
+| 字段 | 类型 | 约束 |
+|---|---|---|
+| id | bigint identity | PK |
+| user_id | bigint | NOT NULL, FK users(id) ON DELETE CASCADE |
+| purpose | varchar(20) | NOT NULL，CHECK avatar/attachment |
+| status | varchar(20) | NOT NULL DEFAULT 'pending'，CHECK pending/ready/rejected/deleted |
+| incoming_key | text | NOT NULL, UNIQUE，暂存对象 key |
+| final_bucket | varchar(63) | NOT NULL |
+| final_key | text | NOT NULL, UNIQUE |
+| original_name | varchar(255) | NOT NULL，仅展示 |
+| content_type | varchar(127) | NOT NULL |
+| size_bytes | bigint | NOT NULL > 0，complete 后用实际值覆盖 |
+| width / height | integer | 可空，仅图片 |
+| etag / error_code | text / varchar(40) | 可空 |
+| expires_at | timestamptz | 可空，仅 pending 有意义 |
+| attached_at | timestamptz | 可空，「使用中」标记 |
+| completed_at | timestamptz | 可空 |
+| created_at / updated_at | timestamptz | NOT NULL DEFAULT now() |
+| deleted_at | timestamptz | 逻辑删除 |
+
+索引：`idx_files_user_status_created (user_id, status, created_at DESC, id DESC)`、`idx_files_user_purpose_status`、`idx_files_pending_expires WHERE status='pending'`、`idx_files_attached WHERE attached_at IS NOT NULL`。
+
+状态机只有 `pending → ready | rejected`，删除进入 `deleted`，没有 `processing`。`attached_at` 由迭代 4 的头像绑定写入，删除接口据此拒删；`incoming_key <> final_key` 是 CHECK 约束，防止直接把暂存 key 定稿。
+
+### video_transcodes（迭代 3.5 / 000006）
+
+| 字段 | 类型 | 约束 |
+|---|---|---|
+| id | bigint identity | PK |
+| file_id | bigint | NOT NULL, UNIQUE, FK files(id) ON DELETE CASCADE |
+| status | varchar(20) | NOT NULL DEFAULT 'queued'，CHECK queued/processing/ready/failed |
+| attempts / max_attempts | integer | NOT NULL DEFAULT 0 / 3，`0 ≤ attempts ≤ max_attempts` |
+| next_run_at | timestamptz | NOT NULL DEFAULT now()，退避后到期 |
+| locked_at / worker_id | timestamptz / text | 可空，processing 时写入 |
+| hls_prefix / playlist_key | text | 可空 |
+| duration_ms / width / height / output_bytes | bigint/integer | 可空 |
+| error_code | varchar(40) | 可空 |
+
+索引：`idx_video_transcodes_status_updated (status, updated_at)`、`idx_video_transcodes_locked WHERE status='processing'`。
+
+`file_id` 唯一保证同一文件只有一行任务；表是任务状态与结果，不是队列。worker 用条件 UPDATE `WHERE status='queued' AND attempts < max_attempts AND next_run_at <= now()` 领取。
+
+### outbox（迭代 3.5 / 000006）
+
+| 字段 | 类型 | 约束 |
+|---|---|---|
+| id | bigint identity | PK |
+| topic | text | NOT NULL |
+| partition_key | text | NOT NULL，如 file_id / user_id |
+| payload | jsonb | NOT NULL，只放业务键 |
+| available_at | timestamptz | NOT NULL DEFAULT now() |
+| published_at | timestamptz | 可空，relay 发布成功后写入 |
+| attempts | integer | NOT NULL DEFAULT 0 |
+| last_error | text | 可空 |
+| created_at | timestamptz | NOT NULL DEFAULT now() |
+
+索引：`idx_outbox_pending (available_at, id) WHERE published_at IS NULL`。
+
+通用事务性发件箱：业务事务只写 outbox，relay 用 `FOR UPDATE SKIP LOCKED` 批量发布 Kafka；转码、迭代 4.5 邮件、后续领域事件共用，按 `topic` 分流。发布后最多重复、不丢消息，消费端按业务键幂等。
+
 ### 迭代 1 基线说明
 
 `000001_baseline` 镜像的是**当前 AutoMigrate 实际建出的表**，不是上文的最终态：
@@ -127,8 +203,9 @@ CREATE INDEX idx_post_tags_tag_id ON post_tags (tag_id);
 | 1 | 基线化（golang-migrate 库方式：`cmd/migrate` + Makefile）；新建 comments + 外键 + 索引；posts 补列表排序索引 | `000001_baseline`、`000002_comments`、`000003_posts_created_at_id` |
 | 2 | posts 加 status / view_count / deleted_at；建索引；老数据回填 published | `000004_post_lifecycle` |
 | 3 | pg_trgm 扩展 + 标题 GIN、热门、评论分页三个部分索引 | `000005_query_indexes` |
-| 4 | users 加 nickname / avatar_url / avatar_key / role / password_updated_at；回填；role CHECK；lower(email) 唯一索引 | `000006_user_profile` |
-| 5 | 新建 tags、post_tags | `000007_tags` |
+| 3.5 | 新建 files、video_transcodes、outbox 三表与索引；对象存储不随迁移删除 | `000006_files` |
+| 4 | users 加 nickname / avatar_url / avatar_file_id / role / password_updated_at；回填；role CHECK；lower(email) 唯一索引；评论待审索引 | `000007_user_profile` |
+| 5 | 新建 tags、post_tags | `000008_tags` |
 | 6 | 无结构变更（发布演练） | — |
 
 ### 迭代 2：文章生命周期（000004）
@@ -229,22 +306,54 @@ DROP INDEX IF EXISTS idx_comments_post_status_created_id;
 
 down 只删三个索引，**保留 `pg_trgm` 扩展**：可能有其他查询依赖它，且删除扩展需要更高权限。注意 down 用的是普通 `DROP INDEX`（会短暂持 `ACCESS EXCLUSIVE` 锁）；大表上手工清理坏索引时应使用 `DROP INDEX CONCURRENTLY`。
 
-### 迭代 4 示例
+### 迭代 3.5：文件上传（000006）
+
+up 建三张表；完整 DDL 见 `openspec/changes/add-file-upload/design.md` 与 `migrations/000006_files.up.sql`。要点：
+
+```sql
+CREATE TABLE files (...);              -- 统一暂存 + 定稿、状态机、attached_at
+CREATE TABLE video_transcodes (...);  -- file_id UNIQUE，任务状态
+CREATE TABLE outbox (...);            -- 事务性发件箱
+```
+
+down 顺序先 `outbox`、`video_transcodes`，再 `files`。**对象存储不随迁移删除**：R2 中的 `incoming/`、`files/`、`avatars/`、`hls/` 对象由桶生命周期规则与 runbook 清理，down 后应用回滚到版本 5，上传接口消失。
+
+- `files` 不加 `processing`：完成、删除都由单条条件 UPDATE 抢占，避免多状态竞争。
+- `video_transcodes.file_id` 唯一：complete 幂等只建一行。
+- `outbox` 是通用表，后续 `add-notification-pipeline` 复用，不新开表。
+
+### 迭代 4 示例（000007）
 
 ```sql
 -- up
-ALTER TABLE users ADD COLUMN nickname   varchar(50);
-ALTER TABLE users ADD COLUMN avatar_url text;
-ALTER TABLE users ADD COLUMN avatar_key text;
-ALTER TABLE users ADD COLUMN role       varchar(20) NOT NULL DEFAULT 'user';
-ALTER TABLE users ADD COLUMN password_updated_at timestamptz;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS nickname varchar(50);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_file_id bigint
+  REFERENCES files(id) ON DELETE SET NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url text;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS role varchar(20);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_updated_at timestamptz;
+
+UPDATE users SET nickname = username WHERE nickname IS NULL;   -- 回填
+UPDATE users SET role = 'user' WHERE role IS NULL;
+
+ALTER TABLE users ALTER COLUMN nickname SET NOT NULL;
+ALTER TABLE users ALTER COLUMN role SET DEFAULT 'user';
+ALTER TABLE users ALTER COLUMN role SET NOT NULL;
+
 ALTER TABLE users ADD CONSTRAINT users_role_check
   CHECK (role IN ('user', 'admin'));
-UPDATE users SET nickname = username WHERE nickname IS NULL;   -- 回填
--- 先查重再建索引
-CREATE UNIQUE INDEX users_email_lower_uidx ON users (lower(email));
+
+-- 先查 lower(email) 重复再建
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS users_email_lower_uidx
+  ON users (lower(email));
 DROP INDEX IF EXISTS idx_users_email;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_comments_pending_created_at_id
+  ON comments (created_at ASC, id ASC)
+  WHERE status = 'pending' AND deleted_at IS NULL;
 ```
+
+`avatar_file_id` 依赖 `000006` 的 `files` 表，因此 `add-file-upload` 必须先上线。down 依次删待审索引、重建 `idx_users_email`、删 lower(email) 索引、删五列；删列会丢昵称/头像/角色。
 
 ## 四、迁移规范
 

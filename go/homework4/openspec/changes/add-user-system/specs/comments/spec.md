@@ -36,6 +36,11 @@
 - **WHEN** 已登录用户对一篇已软删除文章发表评论，内容合法
 - **THEN** 返回 404、`code=40400`，且不写入数据库
 
+#### Scenario: 评论创建与文章软删除竞态
+
+- **WHEN** 评论创建已通过文章存在性检查，但在插入评论前文章被软删除
+- **THEN** 不得返回 500；允许返回 404，或插入成功后该评论不能通过已删除文章的列表或创建接口访问；后续对该文章创建评论返回 404，评论行不得被公开列表暴露
+
 #### Scenario: 内容非法且文章不存在
 
 - **WHEN** 文章不存在，同时评论内容空白
@@ -53,7 +58,7 @@
 
 ### Requirement: 评论响应契约
 
-评论响应 MUST 只包含 `id`、`post_id`、`user_id`、`username`、`nickname`、`avatar_url`、`content`、`status`、`created_at` 九个字段，MUST NOT 包含 `deleted_at`、`email`、`password`、`token_version`、`role` 或 `avatar_key`。`status` MUST 取 `pending`、`approved` 或 `rejected`；创建响应 MUST 为 `pending`，公开列表中的评论 MUST 恒为 `approved`。创建成功用 201，列表与删除成功用 200。
+评论响应 MUST 只包含 `id`、`post_id`、`user_id`、`username`、`nickname`、`avatar_url`、`content`、`status`、`created_at` 九个字段，MUST NOT 包含 `deleted_at`、`email`、`password`、`token_version`、`role` 或 `avatar_file_id`。`status` MUST 取 `pending`、`approved` 或 `rejected`；创建响应 MUST 为 `pending`，公开列表中的评论 MUST 恒为 `approved`。创建成功用 201，列表与删除成功用 200。
 
 #### Scenario: 响应字段固定
 
@@ -73,7 +78,7 @@
 #### Scenario: 不暴露内部字段
 
 - **WHEN** 任一评论接口返回
-- **THEN** 响应中不出现 `deleted_at`、`email`、`password`、`token_version`、`role` 或 `avatar_key`
+- **THEN** 响应中不出现 `deleted_at`、`email`、`password`、`token_version`、`role` 或 `avatar_file_id`
 
 #### Scenario: 作者公开字段
 

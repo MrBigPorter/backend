@@ -4,7 +4,7 @@
 
 ### Requirement: 用户注册
 
-未登录访客 SHALL 能通过 `POST /api/v1/register` 使用 username、email、password 创建账号。成功后 SHALL 返回 201 与公开用户信息，不下发 token，不创建登录态。新账号的 `nickname` MUST 默认等于归一化后的 `username`，`role` MUST 默认为 `user`，`avatar_url` MUST 为空字符串。注册响应的 data MUST 包含 `id`、`username`、`email`、`nickname`、`avatar_url`、`role`、`created_at`、`updated_at` 八个字段，MUST NOT 包含 `password`、`token_version` 或 `avatar_key`。
+未登录访客 SHALL 能通过 `POST /api/v1/register` 使用 username、email、password 创建账号。成功后 SHALL 返回 201 与公开用户信息，不下发 token，不创建登录态。新账号的 `nickname` MUST 默认等于归一化后的 `username`，`role` MUST 默认为 `user`，`avatar_url` MUST 为空字符串。注册响应的 data MUST 包含 `id`、`username`、`email`、`nickname`、`avatar_url`、`role`、`created_at`、`updated_at` 八个字段，MUST NOT 包含 `password`、`token_version` 或 `avatar_file_id`。
 
 #### Scenario: 注册成功
 
@@ -38,7 +38,7 @@
 #### Scenario: 响应不含敏感字段
 
 - **WHEN** 登录成功
-- **THEN** 响应 body 不出现 password、密码哈希、token_version 或 avatar_key
+- **THEN** 响应 body 不出现 password、密码哈希、token_version 或 avatar_file_id
 
 #### Scenario: JWT 不含角色
 

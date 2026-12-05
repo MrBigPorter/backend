@@ -10,7 +10,9 @@
 | 1 | 评论 + 生产基线 | 评论 | golang-migrate、优雅关闭、Request-ID、healthz、slog 结构化日志、统一错误出口、Makefile、首批测试 | 基线迁移、建表+外键+索引、down | **作业交付点** |
 | 2 | 文章生命周期 | 草稿/发布、软删除、浏览量 | 状态机、GORM 软删除、atomic 计数+Ticker、异步日志、超时中间件 | 加列+默认值+回填、数据迁移、索引 | 可交付 |
 | 3 | 规模与查询 | 公开/作者列表分页、评论分页、标题搜索、热门文章 | 六字段分页信封、`pg_trgm` 搜索、热门 Top N、Redis 缓存（TTL 抖动/负缓存/singleflight/布隆）、IP 令牌桶限流 | 索引、`pg_trgm` 扩展、并发建索引的坑 | 已交付并归档（2026-12-05） |
-| 4 | 用户体系 | 昵称/头像、角色、改密码、评论审核/管理员 | RBAC（DB 权威 role，不入 JWT）、RequireAdmin、评论审核状态机 | 加列回填、大小写不敏感唯一索引 | 可交付 |
+| 3.5 | 文件上传、HLS 与转码 Kafka | 头像/附件预签名直传、校验、文件生命周期；视频异步转码与 HLS | R2 直传、暂存+CopyObject、事务性 outbox、Kafka consumer group、独立 ffmpeg worker、分组超时与按用户限流 | 000006 三张新表、up/down、对象存储不随迁移删除 | 规划完成，待实施 |
+| 4 | 用户体系 | 昵称、头像绑定、角色、改密码、评论审核/管理员 | RBAC（DB 权威 role，不入 JWT）、RequireAdmin、评论审核状态机 | 加列回填、`avatar_file_id` 外键、大小写不敏感唯一索引 | 可交付（迁移 000007） |
+| 4.5 | 异步邮件/通知 | 注册欢迎/验证、登录提醒、改密通知、评论审核结果 | 复用事务性 outbox 与 Kafka，`mail-worker` + SMTP，失败重试与死信 | 通知投递表、唯一事件键 | 规划占位，迭代 4 后另开 change |
 | 5 | 标签系统 | 标签、按标签筛选 | GORM many2many | 关联表、复合主键、唯一约束 | 可交付 |
 | 6 | 生产化收尾 | 无新业务 | Prometheus、Swagger、CORS、CI、lint、全量测试、日志采集（Vector/Alloy → Loki → Grafana）、发布演练 | 版本升级演练、兼容旧代码发布 | 可交付 |
 | 7 | 并发与高负载专项 | 详情聚合、缓存击穿防护、审核/通知队列、计数分片 | errgroup、singleflight、worker pool、atomic 分片、pprof/goleak、连接池调优、Kafka 日志缓冲演练 | 无新增结构（点赞分片依赖点赞功能） | 压测报告 + 并发测试 |
@@ -34,6 +36,16 @@
 - 热门排序是近似的：`view_count` 来自迭代 2 的进程内计数 + 5 秒批量落库，最多滞后一个刷新周期；进程被强杀时未落库的增量会丢。
 - 限流是单实例语义：每个进程各自维护 IP 限流器 `map`，多实例部署时实际阈值是「单实例阈值 × 实例数」；同一 NAT 出口的多个用户共享一个 IP 配额。
 - 布隆过滤器只适合单实例：本实例看不到其他实例的发布事件，多实例须关闭或改为共享/定期重建；删除不从位图移除，残留只会多查一次库。
+
+## 迭代 3.5 — 文件上传、HLS 与转码 Kafka（规划）
+
+`add-file-upload` 排在迭代 4 前，交付两个 capability：`file-upload` 与 `video-hls`。迁移 `000006_files` 建 `files`、`video_transcodes`、`outbox`；所有文件字节由浏览器预签名直传 R2，后端只做校验、元数据与访问授权。视频 complete 在同一事务写 outbox，`outbox-relay` 发布到 Kafka，`transcode-worker` 用 consumer group 消费并生成单码率 HLS。API 不连 Kafka、不跑 ffmpeg，Kafka 故障时上传仍成功。头像上限 2 MiB、图片 10 MiB、视频 100 MiB、文档 25 MiB；HLS 为私有桶，播放接口动态签发 segment 地址。详见 `openspec/changes/add-file-upload/`。
+
+**边界**：单节点 KRaft、PLAINTEXT；不做多码率、DRM、HLS 加密、缩略图、病毒扫描、分片上传。异步邮件与日志 Kafka 缓冲不在本 change 内。
+
+## 迭代 4.5 — 异步邮件/通知（规划占位）
+
+迭代 4 完成后另开 `add-notification-pipeline`：topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费并通过 SMTP 发信；注册欢迎/验证、登录提醒、改密通知、评论审核结果都走事务性 outbox。邮件失败按 1m/5m/15m 重试，耗尽进死信；`notification_deliveries` 用唯一 `event_id` 去重。邮箱+密码登录本身是同步鉴权，不走 Kafka；邮箱验证码登录另开 `add-email-otp`，Kafka 只负责发信。
 
 ## 热门文章（迭代 3）
 
@@ -65,13 +77,13 @@
 | 应用侧 | 1（本变更） | `log/slog` 结构化、`LOG_LEVEL`/`LOG_FORMAT`、访问日志、`request_id` 贯穿响应与日志、GORM 同 logger、统一 404/405/panic | 日志为单行 JSON/text，可按 `request_id` 串起一次请求；无敏感信息 |
 | 异步与上下文 | 2 | service 接收 `context.Context`，SQL 日志带 `request_id`；异步日志队列与满队列策略 | 慢请求可同时看到 HTTP、SQL 日志；队列满可观测 |
 | 采集、存储与告警 | 6 | Docker 日志驱动 → Vector/Alloy/Fluent Bit → Loki（标签索引，chunk 落 S3/MinIO）→ Grafana LogQL；Prometheus 指标与日志告警联动 | 应用无需改代码即可集中查询；5xx 比例、panic、日志断流有告警 |
-| 高吞吐缓冲 | 7（演练） | 应用 → Kafka（`key=request_id` 保序）→ Vector → Loki；观察积压与恢复 | 见下方「迭代 7 演练」 |
+| 高吞吐缓冲 | 7（`add-log-pipeline`） | 应用只写 stdout → Vector → Kafka（`key=request_id` 保序）→ collector/Loki；观察积压与恢复 | 见下方「迭代 7 演练」 |
 
 企业环境里常见的选择：小规模直接 Docker 日志驱动 + Alloy/Vector 推 Loki；规模大或下游易抖动时在中间加 Kafka 做缓冲和削峰，Loki 只负责存储与查询。NATS/JetStream 是更轻的备选，功能近似但生态与运维经验不如 Kafka 普遍。
 
-### 迭代 7 演练：Kafka 日志缓冲
+### 迭代 7 演练：Kafka 日志缓冲（`add-log-pipeline`）
 
-目标是在本机把「高并发下日志不丢、可回放」跑通，不做生产级集群。
+目标是在本机把「高并发下日志不丢、可回放」跑通，不做生产级集群。日志缓冲独立为一个 change：应用不引入 Kafka producer，只写 stdout，由 Vector/Alloy 采集后写入 Kafka。
 
 - **拓扑**：单节点 KRaft（无 ZooKeeper），应用 → topic `app-logs` → Vector consumer → Loki → Grafana。
 - **资源约束**：本机 M3/16GB、磁盘约 31GB 可用。Docker Desktop 当前 4GB 内存，演练前调到 6GB；Kafka 设 `KAFKA_HEAP_OPTS=-Xmx512m -Xms256m`，整套（Kafka + Vector + Loki + Grafana）约 2.5–3GB。
@@ -99,7 +111,7 @@
 
 **实施顺序**：0 压测基线 → 1/3/4 加固 → 2 聚合 → 5 队列 → 6 可选 → 日志链路 Kafka 缓冲演练 → 最终压测报告与并发测试归档（可作为迭代 7 的验收材料，不进 CI 的压测单独存放）。
 
-**非目标**：分布式锁、MQ、多实例任务协调、跨实例计数一致性——这些留到迭代 7 之后的「企业级后续」再评估。
+**非目标**：分布式锁、多实例任务协调、跨实例计数一致性——这些留到迭代 7 之后的「企业级后续」再评估。本项目已在 3.5（转码）、4.5（邮件）、日志缓冲三处使用 Kafka；此外不引入其他 MQ。
 
 ## 每轮固定动作
 
@@ -117,4 +129,4 @@
 
 ## 企业级后续（不在本作业范围）
 
-MQ（RabbitMQ/NATS：评论通知、异步任务）→ OpenTelemetry 链路追踪 → CI/CD 与灰度 → K8s/服务网格 → 分库分表/多机房容灾。每项注明"解决什么问题"，不堆名词。跨实例一致性、分布式锁与 MQ 在迭代 7 完成并明确单实例边界后再评估。
+更多消息场景（延迟队列、领域事件扇出、跨服务订阅）→ OpenTelemetry 链路追踪 → CI/CD 与灰度 → K8s/服务网格 → 分库分表/多机房容灾。每项注明"解决什么问题"，不堆名词。跨实例一致性、分布式锁与多副本 Kafka 在迭代 7 完成并明确单实例边界后再评估。

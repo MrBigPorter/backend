@@ -42,12 +42,27 @@
 - 缓存文章详情（Redis）
 - 公开接口限流
 
+### 迭代 3.5 — 文件上传、HLS 与转码 Kafka
+- 头像 ≤2 MiB、图片 ≤10 MiB、视频 ≤100 MiB、PDF/ZIP ≤25 MiB；全部预签名直传 R2，后端不代理文件字节
+- 所有类型先写私有桶 `incoming/`，服务端校验后 CopyObject 到最终 key；最终 key 永不预签名
+- `files` 状态机 `pending → ready | rejected`，删除为 `deleted`；过期 pending 由 janitor 清理
+- 校验链：类型允许列表、声明大小、HEAD 实际大小、前 256 KiB 魔法字节、图片 `DecodeConfig`、每用户配额与 pending 上限
+- 视频 complete 同事务写 `video_transcodes` 与 `outbox`；outbox-relay 发布 Kafka，transcode-worker 消费并生成 HLS
+- H.264/AAC 优先 remux，否则 720p 转码；HLS 私有桶，manifest 动态签发 segment 地址
+- 上传组 30 秒超时、按用户限流；公开/受保护组仍 3 秒
+- 非目标：多码率、DRM、HLS 加密、缩略图、病毒扫描、EXIF 清理、分片上传、文章附件绑定
+
 ### 迭代 4 — 用户体系
-- 用户资料：昵称、头像
+- 用户资料：昵称、头像绑定（复用 `file-upload` 的 `avatar_file_id`，不重复实现上传）
 - 角色：admin / user；admin 可管理任意文章
 - 评论审核：管理员查看 pending 队列，approve/reject，重复审核 409
 - 敏感词过滤：迭代 4 非目标，留待后续（命中可转 pending 或 rejected）
 - 修改密码（校验旧密码）
+
+### 迭代 4.5 — 异步邮件/通知（规划占位）
+- 注册欢迎/验证、登录提醒、改密通知、评论审核结果通过 outbox → Kafka → `mail-worker` 异步发送
+- 失败按 1m/5m/15m 重试，耗尽进死信；`event_id` 唯一键去重
+- 邮箱+密码登录是同步鉴权，不走 Kafka；验证码登录另开 `add-email-otp`
 
 ### 迭代 5 — 标签系统
 - 文章打标签（支持新建/复用）
@@ -80,4 +95,6 @@
 
 ## 四、非目标
 
-消息队列、K8s、服务网格、分库分表、熔断降级、多机房容灾。这些写入 `docs/roadmap.md` 的后续路线，不进入本作业代码。
+Kafka 只用于三处：迭代 3.5 的视频转码、迭代 4.5 的异步邮件、迭代 7 的日志缓冲；不做 Kafka 事务/exactly-once、多副本、SASL/TLS、跨机房。其他消息队列、K8s、服务网格、分库分表、熔断降级、多机房容灾仍不进入本作业代码，写入 `docs/roadmap.md` 的后续路线。
+
+文件上传的非目标：多码率自适应、DRM、HLS 加密、缩略图、病毒扫描、EXIF 清理、分片上传（>5 GiB）、文章附件绑定、多实例配额一致性。

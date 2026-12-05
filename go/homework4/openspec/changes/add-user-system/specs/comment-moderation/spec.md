@@ -96,7 +96,7 @@
 
 ### Requirement: 审核权限与数据边界
 
-审核队列与审核接口 MUST 只允许 role 为 `admin` 的用户访问；普通用户即使目标评论不存在，MUST 先返回 403、`code=40300`，不得通过 404 探测评论是否存在。角色 MUST 取自鉴权中间件从数据库读取的当前值，MUST NOT 接受请求体或 token 中的 role。审核响应 MUST NOT 包含 `email`、`password`、`token_version`、`avatar_key`、`deleted_at`。日志 MUST NOT 记录密码、token 或请求体。
+审核队列与审核接口 MUST 只允许 role 为 `admin` 的用户访问；普通用户即使目标评论不存在，MUST 先返回 403、`code=40300`，不得通过 404 探测评论是否存在。角色 MUST 取自鉴权中间件从数据库读取的当前值，MUST NOT 接受请求体或 token 中的 role。审核响应 MUST NOT 包含 `email`、`password`、`token_version`、`avatar_file_id`、`deleted_at`。日志 MUST NOT 记录密码、token 或请求体。
 
 #### Scenario: 普通用户审核他人评论
 
@@ -116,7 +116,7 @@
 #### Scenario: 审核响应不含内部字段
 
 - **WHEN** 管理员成功查看队列或审核评论
-- **THEN** 响应中不出现 `email`、`password`、`token_version`、`avatar_key`、`deleted_at`
+- **THEN** 响应中不出现 `email`、`password`、`token_version`、`avatar_file_id`、`deleted_at`
 
 #### Scenario: 审核数据库不可用
 
