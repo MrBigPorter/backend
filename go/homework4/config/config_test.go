@@ -29,6 +29,9 @@ func loadWith(t *testing.T, configEnv, dir string) (*Config, error) {
 
 	t.Setenv("CONFIG_ENV", configEnv)
 	t.Setenv("CONFIG_DIR", dir)
+	// CI 在 job 级设置了 DATABASE_URL，viper 会用它覆盖 yaml 里的空字符串；
+	// 置空后 viper 视为未设置（AllowEmptyEnv 默认 false），空地址用例才测得准。
+	t.Setenv("DATABASE_URL", "")
 	return Load()
 }
 

@@ -107,7 +107,9 @@ func TestFileRepositoryCreatePendingAndFind(t *testing.T) {
 
 	owner := createUser(t, conn, "file-owner")
 	other := createUser(t, conn, "file-other")
-	expiresAt := time.Now().Add(12 * time.Hour)
+	// PostgreSQL timestamptz 只存到微秒；Linux 上 time.Now() 带纳秒，
+	// 不截断会让读回值与写入值不 Equal（macOS 时钟精度恰好掩盖了这个问题）。
+	expiresAt := time.Now().Add(12 * time.Hour).Truncate(time.Microsecond)
 
 	file := &models.File{
 		UserID:       owner.ID,
