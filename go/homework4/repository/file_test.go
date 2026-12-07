@@ -13,6 +13,7 @@ package repository_test
 //	    ClaimExpiredPending(ctx context.Context, now time.Time, limit int) ([]models.File, error)
 //	    WithTx(tx *gorm.DB) FileRepository
 //	    CreateOutbox(ctx context.Context, outbox *models.Outbox) error
+//	    CreatePendingWithinQuota(ctx context.Context, file *models.File, maxPending, maxQuotaBytes int64) error
 //	}
 //
 //	func NewFileRepository(db *gorm.DB) FileRepository

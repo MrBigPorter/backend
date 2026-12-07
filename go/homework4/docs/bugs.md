@@ -23,6 +23,56 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-08 并发 presign 绕过上传配额（check-then-act）
+
+- **现象**：同一个用户并发发起 presign，每个请求都读到相同的旧计数，都判断「没超」，然后全部插入。没有报错，接口全部返回成功并各给一个预签名 URL。
+
+  ```text
+  上限：pending 5 条 / 10240 字节；已有 4 条
+  请求 A：COUNT=4 → 通过 → INSERT → 5 条
+  请求 B：COUNT=4 → 通过 → INSERT → 6 条   ← 超限，但没有任何错误
+  ```
+
+  50 个并发同时抢时，可能多出几十条 pending，数量上限和字节配额都被突破。
+
+- **影响**：每条多余的 pending 记录都是一张可用的上传通行证，用户可以真的把声明的字节数传进 R2，绕过配额；pending 过期后 janitor 会清理，但只要用户调用 complete，就变成正式文件永久超限。多出来的 pending 还会被 `SumQuotaBytes` 计入已用配额，导致该用户之后的正常 presign 更早被拒。全程静默，日志和响应都看不出异常。
+
+- **原因**：[service/file.go](../service/file.go) 的 `Presign` 把检查与写入拆成三条独立语句，各自自动提交，中间没有任何事务或锁：
+
+  ```go
+  pending, _ := s.files.CountPending(ctx, userID)    // 语句 1
+  used, _ := s.files.SumQuotaBytes(ctx, userID)      // 语句 2
+  if pending < max && used+size <= quota {           // 应用层判断
+      s.files.CreatePending(ctx, &file)              // 语句 3
+  }
+  ```
+
+  数据库只保证单条语句原子，不知道这三条是一组的；普通 `SELECT` 走 MVCC 快照、不加锁，所以两个请求都能读到「插入前」的计数。数据库也没有「每用户总量」约束（`CHECK` 无法跨行求和），配额规则完全活在应用代码里，所以超出时不会有任何 DB 错误。即使把三条语句包进同一个事务也不够：`READ COMMITTED` 下两个事务仍会各自读到旧值再插入（写偏斜）。
+
+- **解法**（3.6，已实现）：把「检查 + 插入」收进仓储的同一个事务，并先锁住用户行：
+
+  ```go
+  // repository/file.go
+  // CreatePendingWithinQuota 在事务内先 SELECT id FROM users WHERE id=? FOR UPDATE，
+  // 再统计 pending 数与 pending+ready 字节，未超限才 INSERT；超限返回 ErrQuotaExceeded。
+  func (r *fileRepository) CreatePendingWithinQuota(ctx context.Context, file *models.File, maxPending, maxQuotaBytes int64) error
+  ```
+
+  锁对象选 `users` 行而不是 pending 行：pending 行是已存在的数据，锁不住「即将插入的新行」，PostgreSQL 也没有 MySQL 的间隙锁。后到的请求会阻塞在锁查询上，等前一个事务提交后重新统计，看到新值才会被拒。service 侧把 `CountPending`/`SumQuotaBytes`/`CreatePending` 三次调用换成一次新方法，`ErrQuotaExceeded` 再映射成现有的 429/42900。
+
+  同类的「读后写」问题还有 3.7（complete vs delete 的跨系统残留）和 3.8（janitor 并发领取同一批），处理方式分别是收尾补偿与 `FOR UPDATE SKIP LOCKED`。
+
+- **怎么提前发现**：`TestFileRepositoryCreatePendingWithinQuota` 覆盖数量上限与字节配额边界；`TestFileRepositoryPresignQuotaConcurrent` 用 50 个 goroutine 同时调用，两个子用例分别卡数量（期望恰好 5 次成功）和字节（恰好 3 次成功），并断言最终 `CountPending`/`SumQuotaBytes` 不超限。修复前该测试编译失败（方法不存在），补上后已通过：
+
+  ```bash
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+    go test -race ./repository -run 'TestFileRepository(CreatePendingWithinQuota|PresignQuotaConcurrent)'
+  ```
+
+  原则：只要看到「先 SELECT 再根据结果 INSERT/UPDATE」，就按 `docs/adversarial-checklist.md` 的并发项做多轮压测；`-race` 检测不到这种数据库层竞态。
+
+- **关联**：[repository/file_quota_test.go](../repository/file_quota_test.go)；[service/file.go](../service/file.go) 的 `Presign`；[repository/file.go](../repository/file.go)；`openspec/changes/add-file-upload/tasks.md` 的 3.6–3.8；上文「2026-12-02 UPDATE 影响行数为 0」的 TOCTOU 讨论。
+
 ## 2026-12-05 负缓存挡住重复 ID，挡不住并发首访和随机 ID
 
 - **现象**：同一套负缓存下，两个并发用例给出不同结果：

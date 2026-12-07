@@ -1,6 +1,6 @@
 # Blog 后端 — 设计文档
 
-Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 3.5「文件上传、HLS 与转码 Kafka」已实现**（`openspec/changes/add-file-upload`，迁移 000006）：预签名直传 R2、`files` 状态机与配额、`video_transcodes` + 事务性 `outbox`、Kafka `video.transcode.jobs`、独立 `transcode-worker`（ffmpeg 单码率 HLS）、outbox relay、按用户限流与 HLS manifest 接口；集成验收 13.1–13.6 已通过，13.7 待 3.6–3.8 等产品代码缺口补齐后收口。迭代 3「规模与查询」已归档（2026-12-05）；迭代 2 文章生命周期、迭代 1 评论与生产基线、迭代 0（注册、登录、鉴权、文章 CRUD）、用户数据访问收口与审计修复均已归档。
+Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 3.5「文件上传、HLS 与转码 Kafka」已实现**（`openspec/changes/add-file-upload`，迁移 000006）：预签名直传 R2、`files` 状态机与配额、`video_transcodes` + 事务性 `outbox`、Kafka `video.transcode.jobs`、独立 `transcode-worker`（ffmpeg 单码率 HLS）、outbox relay、按用户限流与 HLS manifest 接口；集成验收 13.1–13.6 已通过，13.7 待 3.7–3.8 等产品代码缺口补齐后收口。迭代 3「规模与查询」已归档（2026-12-05）；迭代 2 文章生命周期、迭代 1 评论与生产基线、迭代 0（注册、登录、鉴权、文章 CRUD）、用户数据访问收口与审计修复均已归档。
 
 下一步是补齐 `add-file-upload` 剩余产品代码任务并归档，然后开始迭代 4「用户体系」（`openspec/changes/add-user-system`，迁移 000007，头像改为绑定 `files`）；迭代 4.5「异步邮件/通知」与迭代 7 的日志 Kafka 缓冲作为后续独立 change。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
 
@@ -96,7 +96,7 @@ openspec list                                # 进行中的变更
 - **迭代 1（已归档，2026-12-02）**：评论 CRUD、版本化迁移（`000001_baseline`–`000003_posts_created_at_id`）、Request-ID、slog 结构化日志、统一 404/405/panic、`/healthz`、优雅关闭与 HTTP 超时已完成，冒烟与测试报告已补齐；规格见 `openspec/specs/comments/` 与 `openspec/specs/production-baseline/`
 - **迭代 2（已归档，2026-12-04）**：草稿/发布状态机、软删除、浏览量内存计数与批量落库、异步访问日志、请求超时、GORM 请求级日志、连接池有界、日志排空超时与关闭顺序；规格见 `openspec/specs/posts/` 与 `openspec/specs/production-baseline/`
 - **迭代 3（已完成，已归档 2026-12-05）**：`add-scale-and-query` 已完成文章/作者/评论分页、标题搜索、热门文章、查询索引迁移 000005、Redis 缓存（TTL 抖动 + 负缓存 + singleflight + 布隆过滤）、按 IP 令牌桶限流；第 9 节集成与对抗性验收通过。已知边界：分页基于 `OFFSET`（深分页会变慢，未引入游标）；热门按内存计数的 `view_count` 近似排序（最多滞后一个落库周期）；限流器是进程内 `map`，仅在单实例语义下准确（多实例各自计数，NAT 共享 IP 会互相影响）
-- **迭代 3.5（已实现，待收口）**：`add-file-upload` 完成预签名直传 R2、`files` 状态机与校验/配额、`video_transcodes` + 事务性 `outbox`、Kafka `video.transcode.jobs`/DLQ、独立 `transcode-worker`（ffmpeg 单码率 HLS、进程组 kill、磁盘检查）、outbox relay（SKIP LOCKED、stale 回收）、HLS manifest 签名改写、上传组 3s/30s 分组超时与按用户限流；迁移 000006。13.1–13.6 集成验收已通过；13.7 待 3.6–3.8、5.8–5.9、5.11、6.6、8.4、9.7、10.11 等产品代码任务补齐。已知边界：outbox 领取仍 `ORDER BY id`（1M 行时 280ms，9.7 待改索引）；预签名 PUT 未限制实际字节数（5.8）
+- **迭代 3.5（已实现，待收口）**：`add-file-upload` 完成预签名直传 R2、`files` 状态机与校验/配额、`video_transcodes` + 事务性 `outbox`、Kafka `video.transcode.jobs`/DLQ、独立 `transcode-worker`（ffmpeg 单码率 HLS、进程组 kill、磁盘检查）、outbox relay（SKIP LOCKED、stale 回收）、HLS manifest 签名改写、上传组 3s/30s 分组超时与按用户限流；迁移 000006。13.1–13.6 集成验收已通过；13.7 待 3.7–3.8、5.8–5.9、5.11、6.6、8.4、9.7、10.11 等产品代码任务补齐。已知边界：outbox 领取仍 `ORDER BY id`（1M 行时 280ms，9.7 待改索引）；预签名 PUT 未限制实际字节数（5.8）
 - **迭代 4（已规划，依赖 3.5）**：`add-user-system` 规划了昵称、头像绑定（`avatar_file_id`）、角色、改密码、评论审核与管理员文章管理；迁移 000007，实施前 `migrate-version` 必须为 6
 - **用户数据访问收口（2026-12-01，已归档）**：`UserPublic` 类型隔离、`repository/` 数据访问层、SQL 列投影与 context 透传；`Preload("User")` 只出现在 `repository/`，规格见 `openspec/specs/user-data-access/`
 - **审计修复（2026-12-02，已归档）**：并发丢更新、`(created_at, id)` 列表索引、gin release 模式、`SetTrustedProxies(nil)`、启动配置校验、`make test` 守卫、`.env` 不再入库；规格并入 `openspec/specs/posts/` 并新建 `openspec/specs/runtime-hardening/`

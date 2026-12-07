@@ -108,6 +108,27 @@ func (r *uploadFakeRepo) CreatePending(_ context.Context, file *models.File) err
 	return nil
 }
 
+// CreatePendingWithinQuota 复刻仓储语义：先看计数/配额，再插入。
+// handler 测试只关心状态码映射，所以用内存值直接判断。
+func (r *uploadFakeRepo) CreatePendingWithinQuota(_ context.Context, file *models.File, maxPending, maxQuotaBytes int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.countErr != nil {
+		return r.countErr
+	}
+	if r.pendingCount >= maxPending || r.quotaBytes+file.SizeBytes > maxQuotaBytes {
+		return repository.ErrQuotaExceeded
+	}
+	if r.createErr != nil {
+		return r.createErr
+	}
+	r.nextID++
+	file.ID = r.nextID
+	file.Status = models.FileStatusPending
+	r.createdFiles = append(r.createdFiles, file)
+	return nil
+}
+
 func (r *uploadFakeRepo) FindByIDAndUser(context.Context, uint, uint) (*models.File, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

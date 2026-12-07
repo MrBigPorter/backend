@@ -129,26 +129,9 @@ func (s *FileService) Presign(ctx context.Context, userID uint, in PresignInput)
 		return nil, err
 	}
 
-	// 3. 配额：pending 也算，防止并发 presign 绕过上限
-	pending, err := s.files.CountPending(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-	if pending >= int64(s.opts.MaxPendingPerUser) {
-		return nil, ErrQuotaExceeded
-	}
-
-	used, err := s.files.SumQuotaBytes(ctx, userID)
-
-	if err != nil {
-		return nil, err
-	}
-
-	if used+in.SizeBytes > s.opts.UserQuotaBytes {
-		return nil, ErrQuotaExceeded
-	}
-
-	// 4. 插入 pending 行；ID 由数据库回填，所以 key 先用临时值占位
+	// 3. 插入 pending 行；ID 由数据库回填，所以 key 先用临时值占位。
+	//    配额检查与插入在 repository 的同一个事务里完成（先锁用户行），
+	//    并发 presign 不会读到同一个旧计数后一起插入。
 	now := time.Now()
 	tmp := fmt.Sprintf("tmp/%d/%d", userID, now.UnixNano())
 	finalBucket := s.opts.PrivateBucket
@@ -157,7 +140,6 @@ func (s *FileService) Presign(ctx context.Context, userID uint, in PresignInput)
 		finalBucket = s.opts.PublicBucket
 		finalPrefix = "avatars"
 	}
-	//2. 写一行 pending，记下 userID 和声明大小
 	expiresAt := now.Add(s.opts.PendingTTL)
 	file := models.File{
 		UserID:       userID,
@@ -170,11 +152,14 @@ func (s *FileService) Presign(ctx context.Context, userID uint, in PresignInput)
 		SizeBytes:    in.SizeBytes,
 		ExpiresAt:    &expiresAt,
 	}
-	if err := s.files.CreatePending(ctx, &file); err != nil {
+	if err := s.files.CreatePendingWithinQuota(ctx, &file, int64(s.opts.MaxPendingPerUser), s.opts.UserQuotaBytes); err != nil {
+		if errors.Is(err, repository.ErrQuotaExceeded) {
+			return nil, ErrQuotaExceeded
+		}
 		return nil, err
 	}
 
-	// 5. 现在才知道 ID，覆盖成正式 key。
+	// 4. 现在才知道 ID，覆盖成正式 key。
 	//    只更新 key，不传 status，所以行仍是 pending。
 	incomingKey := fmt.Sprintf("incoming/%d/%d", userID, file.ID)
 	finalKey := fmt.Sprintf("%s/%d/%d", finalPrefix, userID, file.ID)
@@ -189,7 +174,7 @@ func (s *FileService) Presign(ctx context.Context, userID uint, in PresignInput)
 	if rows != 1 {
 		return nil, fmt.Errorf("upload: pending 行状态已变化")
 	}
-	// 6. 生成签名 PUT URL
+	// 5. 生成签名 PUT URL
 	ttl := s.opts.PresignTTL
 	if in.ContentType == "video/mp4" || in.ContentType == "video/webm" {
 		ttl = s.opts.PresignTTLVideo

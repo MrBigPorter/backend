@@ -267,6 +267,34 @@ func (r *fakeFileRepo) CreatePending(_ context.Context, file *models.File) error
 	return nil
 }
 
+// CreatePendingWithinQuota 按内存里的计数/配额模拟事务版插入：
+// 复用 countErr/sumErr/createErr 注入，超限返回 repository.ErrQuotaExceeded。
+func (r *fakeFileRepo) CreatePendingWithinQuota(_ context.Context, file *models.File, maxPending, maxQuotaBytes int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.countErr != nil {
+		return r.countErr
+	}
+	if r.sumErr != nil {
+		return r.sumErr
+	}
+	if r.pendingCounts[file.UserID] >= maxPending {
+		return repository.ErrQuotaExceeded
+	}
+	if r.quotaBytes[file.UserID]+file.SizeBytes > maxQuotaBytes {
+		return repository.ErrQuotaExceeded
+	}
+	if r.createErr != nil {
+		return r.createErr
+	}
+	r.nextID++
+	file.ID = r.nextID
+	file.Status = models.FileStatusPending
+	r.stored[file.ID] = *file
+	r.creates = append(r.creates, file.ID)
+	return nil
+}
+
 func (r *fakeFileRepo) FindByIDAndUser(_ context.Context, id, userID uint) (*models.File, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -16,6 +16,10 @@ import (
 type FileRepository interface {
 	// CreatePending 插入一条 pending 文件记录，并回填自增 ID。
 	CreatePending(ctx context.Context, file *models.File) error
+	// CreatePendingWithinQuota 在事务内先锁住用户行（SELECT ... FOR UPDATE），
+	// 再统计 pending 数量与 pending+ready 的已用字节；都低于上限时插入
+	// 一条 pending 记录（回填 ID），否则返回 ErrQuotaExceeded 且不写任何行。
+	CreatePendingWithinQuota(ctx context.Context, file *models.File, maxPending, maxQuotaBytes int64) error
 
 	// FindByIDAndUser 按文件 ID + 登录用户 ID 查询，未删除才算命中。
 	// 他人文件、不存在、已软删都返回 ErrNotFound，避免暴露文件是否存在。
@@ -89,6 +93,55 @@ func (r *fileRepository) WithTx(tx *gorm.DB) FileRepository {
 func (r *fileRepository) CreatePending(ctx context.Context, file *models.File) error {
 	file.Status = models.FileStatusPending
 	return r.db.WithContext(ctx).Create(file).Error
+}
+
+// CreatePendingWithinQuota 在同一个事务里完成「锁用户行 → 查配额 → 插入 pending」。
+//
+// 为什么锁 users 行：配额是「先查再写」，并发时两个请求可能都读到旧计数并一起插入
+// （check-then-act）。users.id 是每个用户永远存在、且唯一的一行，拿它当该用户的
+// 互斥点；后到的请求会卡在 SELECT ... FOR UPDATE，等前一个事务提交后再读计数，
+// 于是检查与写入被串行化。锁本身不修改 users。
+//
+// 所有语句必须走同一个 tx，否则锁留在一条连接上，查询跑到另一条连接就白锁了。
+// 超限返回 ErrQuotaExceeded；此时事务回滚，不写任何行。
+func (r *fileRepository) CreatePendingWithinQuota(ctx context.Context, file *models.File, maxPending, maxQuotaBytes int64) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 1. 锁用户行，作为该用户的互斥点。
+		var user models.User
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("id").
+			Where("id = ?", file.UserID).
+			First(&user).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
+			return err
+		}
+
+		// 2. 在锁内统计当前用量；计数和求和都必须走这个 tx。
+		txRepo := r.WithTx(tx)
+
+		pending, err := txRepo.CountPending(ctx, file.UserID)
+		if err != nil {
+			return err
+		}
+		if pending >= maxPending {
+			return ErrQuotaExceeded
+		}
+
+		used, err := txRepo.SumQuotaBytes(ctx, file.UserID)
+		if err != nil {
+			return err
+		}
+		if used+file.SizeBytes > maxQuotaBytes {
+			return ErrQuotaExceeded
+		}
+
+		// 3. 未超限才插入；显式写 pending，ID 由数据库回填。
+		file.Status = models.FileStatusPending
+		return tx.WithContext(ctx).Create(file).Error
+	})
 }
 
 // FindByIDAndUser 的 user_id 条件是归属校验：别人的文件查不到，对外就是 404。

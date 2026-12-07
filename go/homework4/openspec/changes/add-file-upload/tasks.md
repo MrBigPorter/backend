@@ -23,7 +23,7 @@
 - [x] 3.3 实现条件删除：同时检查 `deleted_at IS NULL`、`attached_at IS NULL`、无 queued/processing 转码。验证：已绑定、转码中、已删除三种情况分别命中 0 行并可区分原因。**仓储返回 0 行；对外 404/409 的原因映射在 6.3。**
 - [x] 3.4 实现配额与 pending 计数：`SUM(size_bytes)` 只统计 pending+ready，按用户过滤。验证：插入混合状态数据后统计值与预期一致。
 - [x] 3.5 实现 outbox 写入 helper，供 complete 与 worker 复用。验证：单测断言 topic、key、payload、available_at。
-- [ ] 3.6 配额检查与 pending 写入原子化：`CountPending`/`SumQuotaBytes`/`CreatePending` 放进同一事务，插入前 `SELECT ... FOR UPDATE` 锁用户行或加数据库约束兜底，避免并发 presign 突破 pending 上限与总配额。验证：`TEST_DATABASE_URL=... go test -race ./repository -run TestFileRepositoryPresignQuotaConcurrent`（50 轮并发 presign，最终 pending 数与字节数都不超限）。
+- [x] 3.6 配额检查与 pending 写入原子化：新增 `CreatePendingWithinQuota`，在同一事务内先 `SELECT ... FOR UPDATE` 锁 `users` 行，再用同一 tx 做 `CountPending`/`SumQuotaBytes`，未超限才插入 pending；超限返回 `repository.ErrQuotaExceeded`（service 映射为 429）。验证：`TEST_DATABASE_URL=... go test -race ./repository -run 'TestFileRepository(CreatePendingWithinQuota|PresignQuotaConcurrent)'` 通过（边界 100+50=150 放行、+1 字节拒绝；50 轮并发下 pending 数与字节数恰好停在上限）。
 - [ ] 3.7 complete 与 delete 竞争收尾：`DeleteIfUnused` 增加 `status IN ('pending','ready')` 条件；complete 发现行已被删时删除自己刚复制出的 final 对象，避免无主残留。验证：真库并发用例交替执行 complete/delete，断言 DB 无行时桶里也没有 `files/`/`avatars/` 残留对象。
 - [ ] 3.8 janitor 原子领取：`ClaimExpiredPending` 的 `FOR UPDATE SKIP LOCKED` 必须在事务内执行（仓储提供事务包装或把 claim+处理收进同一 tx），否则多 API 副本会领到同一批。验证：两个 janitor 并发 `RunOnce`，每个过期行只被标记一次、暂存对象删除调用不重复计入。
 
@@ -131,7 +131,7 @@
 |---|---|---|
 | 正例 | 覆盖 | 13.1 全链路：头像/图片/视频/文档 presign→PUT→complete→元数据→下载/stream（206 Range）→删除；H.264/AAC remux、VP9 WebM 转码、outbox→Kafka→worker→manifest 播放/拖动、segment 206 |
 | 反例 | 覆盖 | 5.1–5.5、10.3、13.1：超 2/10/25/100 MiB、SVG/HTML/伪装 MIME、魔法字节不符、4097×4097、过期、非本人、重复完成；非视频不入队、损坏视频、时长超限、ffprobe 失败、ffmpeg 缺失、输出为空 |
-| 并发 | 覆盖 | 已完成：3.2 `TestFileRepositoryCompleteIfPendingConcurrent`（20 并发 complete 只成功一次）、7.2 `TestRateLimiterMiddlewareWithKeyUsersIndependent`、10.2 `TestWorkerSkipsDuplicateMessage`、6.3 并发删除只删一次、9.6 `TestRelayTickProduceTimeout`（单条 ack 超时不卡整批）。待补：3.6 并发 presign 配额、3.7 complete 与 delete 竞争、3.8 双 janitor 领取 |
+| 并发 | 覆盖 | 已完成：3.2 `TestFileRepositoryCompleteIfPendingConcurrent`（20 并发 complete 只成功一次）、3.6 `TestFileRepositoryPresignQuotaConcurrent`（50 并发 presign，pending 数与字节数都不超上限）、7.2 `TestRateLimiterMiddlewareWithKeyUsersIndependent`、10.2 `TestWorkerSkipsDuplicateMessage`、6.3 并发删除只删一次、9.6 `TestRelayTickProduceTimeout`（单条 ack 超时不卡整批）。待补：3.7 complete 与 delete 竞争、3.8 双 janitor 领取 |
 | 异常故障 | 覆盖 | 5.4、5.10、5.11、9.2、9.6、10.5、10.9、10.10、13.3：R2 超时/5xx、HEAD 404、Copy 失败、复制后 DB 失败、恢复重试；Kafka 不可用时 complete 仍成功且 outbox 待发、broker 重启、发布 ack 超时、worker 崩溃、ffmpeg 超时/磁盘不足、重试退避、DLQ |
 | 生命周期 | 覆盖 | 1.1、8.1、8.4、9.3、9.4、10.6、11.4、13.2：pending 过期 janitor、SIGTERM 中断 complete/janitor、迁移 5↔6、attached 删除保护；outbox pending→published、queued→processing→ready/failed、offset 提交、SIGTERM worker、stale lock 回收、删除文件清理 HLS |
 | 数据量 | 覆盖 | 8.2、9.7、13.4：100 MB 视频、1M files 行配额/清理查询 `EXPLAIN`、后端 RSS 不随文件大小增长；1M outbox 行 relay 批量、1M 转码行、consumer lag、worker RSS/临时磁盘有界 |
