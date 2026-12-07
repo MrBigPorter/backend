@@ -176,6 +176,134 @@ docker compose logs -f db
 - **429 判定**：响应带 `Retry-After` 秒数；客户端应按该值等待后重试。日志里同一 `client_ip` 短时间大量 429，先查是否反代未配置可信网段或 NAT 集中。
 - **内存回收**：`rate_limit_idle_seconds` 内未出现的 IP 会被后台 ticker 删除，默认 300s；IP 数量不会无限增长。
 
+### 1.9 上传暂存清理（R2 `incoming/`）
+
+上传统一先写私有桶的 `incoming/{userID}/{fileID}`：complete 成功后由服务端复制到 `files/` 或公开头像桶，失败、超时或进程中断会留下暂存对象。
+
+- **应用内 janitor**：每 60s 领取一批过期 `pending`（`expires_at <= now()`，固定 `batch=100`），删 `incoming_key` 并把行标 `rejected`。正常路径不需要手工清理。
+- **桶生命周期兜底**：在 Cloudflare R2 控制台进入私有桶 → Settings → Object lifecycle rules → 新增规则：prefix `incoming/`，动作 Delete objects，期限 1 day。它负责清理 janitor 删除失败、进程崩溃或迁移回退遗留的对象；两套机制都幂等，重复删除无害。
+
+手工排查过期行：
+
+```sql
+SELECT id, user_id, incoming_key, expires_at
+FROM files
+WHERE status = 'pending' AND expires_at < now()
+ORDER BY expires_at, id
+LIMIT 100;
+```
+
+手工清理超过 1 天的暂存对象（先配置好 rclone 的 S3 兼容 remote；`--min-age 24h` 避免误删正在上传的文件）：
+
+```bash
+# 先 dry-run 确认范围
+rclone delete r2:<私有桶>/incoming --min-age 24h --dry-run
+# 确认后执行
+rclone delete r2:<私有桶>/incoming --min-age 24h
+```
+
+> 不要用 `rclone purge` 或整前缀删除：会把用户正在上传的对象一起删掉。手工删对象不会改数据库；对应 `pending` 行由 janitor 标 `rejected`，或保留在表里人工核对。
+
+### 1.10 outbox relay 与 Kafka（异步投递）
+
+视频 complete 不直接发 Kafka：同一事务先写 `outbox` 表，`cmd/outbox-relay` 把到点未发布的行发出去。API 进程不连 Kafka；relay 挂了只影响消息晚到，不影响上传成功。
+
+**启动**
+
+```bash
+# 首次：按 kafka-lab.md 第 0 节的完整 docker run 命令启动 Kafka 并建 topic
+# 之后：容器已存在，直接启动
+docker start kafka-lab
+
+# topic 应存在（没有就按 kafka-lab.md 建）
+docker exec kafka-lab /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+```
+
+relay 与 API 分两个终端，读同一份 `config.dev.yaml`：
+
+```bash
+go run ./cmd/outbox-relay
+```
+
+启动成功：
+
+```
+time=... level=INFO msg="outbox relay 启动" batch=100 interval=1s stale_after=35m0s recover_every=1m0s outbox_retention=168h0m0s cleanup_every=1h0m0s
+```
+
+Kafka 暂时连不上也能启动；发布失败会记进 `outbox.attempts` / `last_error`，下一轮继续重试。
+
+**积压查看（outbox 表）**
+
+```sql
+-- 到点未发布的总数：持续增长说明 relay 没在跑，或 Kafka 不通
+SELECT count(*) FROM outbox WHERE published_at IS NULL AND available_at <= now();
+
+-- 看前面几条是谁卡住了
+SELECT id, topic, partition_key, attempts, last_error, available_at
+FROM outbox
+WHERE published_at IS NULL
+ORDER BY available_at, id
+LIMIT 20;
+```
+
+`partition_key` 就是 `file_id`；每发布失败一次 `attempts` +1。
+
+**定位一条卡住的 outbox（四步）**
+
+1. 从上面查询挑一行，记下 `partition_key`（file_id）和 `last_error`。
+2. 看 relay 日志：`grep 'outbox relay' /tmp/relay.log`（日志按 1.5 的方式重定向）。`本轮失败` 是事务级错误；逐行发布失败只记在 `last_error`。
+3. 对照任务状态：
+
+```sql
+SELECT id, file_id, status, attempts, max_attempts,
+       next_run_at, locked_at, worker_id, error_code
+FROM video_transcodes
+WHERE file_id = 42;   -- 换成上面的 partition_key
+```
+
+4. 判定：
+
+| 现象 | 含义 | 处理 |
+|---|---|---|
+| `last_error` 非空且 `attempts` 增长 | Kafka 路径问题（broker 没起、topic 不存在） | `docker ps` 看 `kafka-lab`；`kafka-topics.sh --list` 查 topic |
+| `status='processing'` 且 `locked_at` 超过 35 分钟 | worker 崩溃，任务卡死 | 等 relay 下一分钟回收：未耗尽则改回 `queued` 重投，耗尽则 `failed` + `error_code='stale_lock'` + DLQ；不用手工改表 |
+| `status='queued'` 但 outbox 无对应行 | relay 已领走或任务还没入队 | 按 `partition_key` 查 outbox；确认 complete 事务是否提交 |
+| `status='failed'` | 转码本身失败，消息已进 DLQ | 看 `error_code`，按 DLQ 流程处理 |
+
+**死信查看（DLQ）**
+
+`video.transcode.dlq` 只放耗尽重试的转码任务；payload 只有 `job_id/file_id/attempt`，不含文件名、URL 或签名：
+
+```bash
+docker exec kafka-lab /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic video.transcode.dlq \
+  --from-beginning --timeout-ms 5000 \
+  --property print.key=true --property print.partition=true
+```
+
+DLQ 只读不改：修好原因后按 `file_id` 重新投递（把 `video_transcodes` 改回 `queued`，再插一条 outbox），或让用户重新上传。
+
+**重复消息处理**
+
+- 重复是正常预期：relay 发布成功但 COMMIT 失败时会重发同一条（at-least-once）。消费端用 `WHERE status='queued'` 条件更新吞掉，`attempts` 不会多算。
+- 同一 `file_id` 被处理多次，先看 `video_transcodes.attempts`：只有真正转码失败才 +1，重复消息不会。
+- 不要手工重置 consumer offset 来“修”重复；只有确认整批消息丢失时才用 `kafka-consumer-groups.sh --reset-offsets`，且先停 worker。
+
+**7 天清理**
+
+relay 每小时删一批 `published_at < now() - interval '7 days'` 的已发布行（每批 1000，删满继续）。手工核对：
+
+```sql
+SELECT count(*) FROM outbox WHERE published_at < now() - interval '7 days';
+```
+
+未发布的行永远不动；清理是物理删除，不入回收站。
+
+**停机**
+
+Ctrl+C 或 `docker stop` 发 SIGTERM：当前批事务回滚，行保持未发布，`attempts` 不增加（取消不算发布失败），下次启动重发。
+
 ## 二、测试环境
 
 测试用独立库 `blog_test`，不碰开发库。
@@ -429,7 +557,7 @@ make db-drill
 | 容器编排 | compose 增加 `app` 服务，`depends_on: db healthy`，`docker compose logs -f app` | 后续迭代 |
 | 迁移 | golang-migrate 独立步骤：备份 → migrate up → 启 app；不再用 AutoMigrate | 迭代 1 已实现（`make migrate-*` / `cmd/migrate`） |
 | 探针 | `/healthz` 含 2 秒 DB ping（迭代 1，已实现）；`/readyz` 拆分（迭代 6，与指标一起） | 已实现：tasks 5.1；`/readyz` 计划迭代 6 |
-| 关闭 | `signal.NotifyContext` + `http.Server.Shutdown`，在途请求上限 10s | 已实现：tasks 8.1（四个 HTTP 超时 + 10s Shutdown，先关 DB 后退出） |
+| 关闭 | `signal.NotifyContext` + `http.Server.Shutdown`，在途请求上限 35s | 已实现：tasks 8.1 / 7.3（四个 HTTP 超时、`WriteTimeout` 45s、Shutdown 35s，先关 DB 后退出） |
 | 可观测 | Request-ID、结构化日志（迭代 1 已实现）、指标（迭代 6） | 指标计划：迭代 6 |
 | 密钥 | 来自平台 Secret，不进镜像、不进仓库 | 后续迭代 |
 
@@ -468,3 +596,6 @@ make db-drill
 | 测试报 409 用户名已存在 | 上次数据没清 / 没设测试库指向 | 确认 DSN 是 `blog_test`，或手动 TRUNCATE |
 | 改了代码行为没变 | 没重启，或 `go run` 不会热重载 | 用 `air`，或手动重启 |
 | `created_at` 时区看起来不对 | 容器 UTC vs 本机 +08:00 | 对比时统一按 UTC 理解 |
+| outbox 积压持续增长 | relay 没起，或 Kafka 不可达 | 看 relay 日志与 `outbox.last_error`；`docker ps` 确认 `kafka-lab`，检查 topic |
+| 转码任务一直 `processing` | worker 崩溃，没回写状态 | 等 relay 的分钟级 stale 回收（阈值 35m）；查 `locked_at`、`error_code` |
+| relay 启动报 `kafka_brokers 不能为空` | 配置未加载 / 环境变量覆盖 | 在项目根目录运行；`printenv KAFKA_BROKERS` 看是否被清空 |

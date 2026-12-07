@@ -21,13 +21,30 @@ type FileRepository interface {
 	// 他人文件、不存在、已软删都返回 ErrNotFound，避免暴露文件是否存在。
 	FindByIDAndUser(ctx context.Context, id, userID uint) (*models.File, error)
 
+	// FindTranscodeByFileID 按文件 ID 查转码工单，同时用 files.user_id 校验归属。
+	// 非本人、文件不存在、没有工单，三种情况都返回 ErrNotFound。
+	FindTranscodeByFileID(ctx context.Context, id, userID uint) (*models.VideoTranscode, error)
+
 	// CompleteIfPending 只在本人且 status='pending' 时更新，返回影响行数。
 	// 1 表示本次完成成功，0 表示已有人完成或状态不符。
 	CompleteIfPending(ctx context.Context, id, userID uint, updates map[string]any) (int64, error)
 
+	// CompleteVideoIfPending 在一个事务里完成视频定稿：
+	// files 条件更新 + 插入转码工单 + 插入 outbox。
+	// 返回 1 表示成功；0 表示已被别人完成或状态不符，此时不写工单和 outbox。
+	CompleteVideoIfPending(ctx context.Context, id, userID uint, updates map[string]any, job *models.VideoTranscode, outbox *models.Outbox) (int64, error)
+
 	// DeleteIfUnused 软删未绑定、且没有 queued/processing 转码的文件。
 	// 返回 0 表示不存在、非本人、已删除、已绑定或正在转码。
 	DeleteIfUnused(ctx context.Context, id, userID uint) (int64, error)
+
+	// DeleteFile 在一个事务里软删文件并清理转码行；重复删除幂等。
+	DeleteFile(ctx context.Context, id, userID uint) error
+
+	// AttachAvatar 只允许本人、avatar、ready、未删除的文件打上 attached_at。
+	AttachAvatar(ctx context.Context, fileID, userID uint) (int64, error)
+	// DetachAvatar 清掉 attached_at；本来就没绑定返回 0 行。
+	DetachAvatar(ctx context.Context, fileID, userID uint) (int64, error)
 
 	// SumQuotaBytes 返回用户 pending + ready 原始文件的总字节数。
 	SumQuotaBytes(ctx context.Context, userID uint) (int64, error)
@@ -44,6 +61,10 @@ type FileRepository interface {
 
 	// CreateOutbox 写入一条事务性发件箱记录。
 	CreateOutbox(ctx context.Context, outbox *models.Outbox) error
+
+	// RejectIfPending 把仍处于 pending 的文件改为 rejected，并清空 expires_at。
+	// janitor 用；返回 0 行表示已被 complete 或别的 janitor 处理过。
+	RejectIfPending(ctx context.Context, id uint) (int64, error)
 }
 
 // fileRepository 是 FileRepository 的 GORM 实现；db 可能是普通连接，也可能是事务。
@@ -86,6 +107,36 @@ func (r *fileRepository) FindByIDAndUser(ctx context.Context, id, userID uint) (
 	return &file, nil
 }
 
+// FindTranscodeByFileID 查「某个文件」的转码工单，并且只允许查自己的文件。
+//
+// video_transcodes 表里没有 user_id，文件归谁只看 files.user_id，
+// 所以要借 files 来验归属。SQL 按顺序做两件事：
+//
+//	JOIN files ON files.id = video_transcodes.file_id
+//	  只把「编号相等」的工单行和文件行配成一对，配不上的直接丢掉；
+//	WHERE video_transcodes.file_id = ? AND files.user_id = ?
+//	  在配好的结果里再筛：要的是请求的这个文件，并且它属于当前用户。
+//
+// 最终 First(&video) 只把工单那一行扫进 video；files 只借来验归属，不返回。
+// 非本人、文件不存在、没有工单，三种情况都是 0 行，统一返回 ErrNotFound（对外 404，不暴露存在性）。
+func (r *fileRepository) FindTranscodeByFileID(ctx context.Context, id, userID uint) (*models.VideoTranscode, error) {
+	video := models.VideoTranscode{}
+
+	err := r.db.WithContext(ctx).
+		Model(&video).                                                           // 主表是 video_transcodes，结果也扫进 video
+		Joins("JOIN files ON files.id = video_transcodes.file_id").              // 按编号配对工单和文件
+		Where("video_transcodes.file_id = ? AND files.user_id = ?", id, userID). // 筛：这个文件 + 是我的
+		First(&video).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// 0 行：不是我的、文件不存在，或者还没建工单
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &video, nil
+}
+
 // CompleteIfPending 用 status='pending' 做并发抢占：
 // 并发的多个 complete 里，只有第一条 UPDATE 能命中，其余返回 0 行。
 func (r *fileRepository) CompleteIfPending(ctx context.Context, id, userID uint, updates map[string]any) (int64, error) {
@@ -94,6 +145,34 @@ func (r *fileRepository) CompleteIfPending(ctx context.Context, id, userID uint,
 		Where("id = ? AND user_id = ? AND status = ?", id, userID, models.FileStatusPending).
 		Updates(updates)
 	return res.RowsAffected, res.Error
+}
+
+// CompleteVideoIfPending 在一个事务里完成视频定稿：
+// files 条件更新 + 插入转码工单 + 插入 outbox。
+// 返回 1 表示成功；0 表示已被别人完成或状态不符，此时不写工单和 outbox。
+func (r *fileRepository) CompleteVideoIfPending(ctx context.Context, id, userID uint, updates map[string]any, job *models.VideoTranscode, outbox *models.Outbox) (int64, error) {
+	var rows int64
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		txRepo := r.WithTx(tx)
+		n, err := txRepo.CompleteIfPending(ctx, id, userID, updates)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			rows = 0
+			return nil // 抢输了，不写后两张表
+		}
+		job.FileID = id
+		if err := tx.Create(job).Error; err != nil {
+			return err
+		}
+		if err := txRepo.CreateOutbox(ctx, outbox); err != nil {
+			return err
+		}
+		rows = n
+		return nil
+	})
+	return rows, err
 }
 
 // DeleteIfUnused 用一条 UPDATE 同时完成归属、绑定、转码状态检查。
@@ -110,6 +189,34 @@ func (r *fileRepository) DeleteIfUnused(ctx context.Context, id, userID uint) (i
 			"deleted_at": time.Now(),
 		})
 	return res.RowsAffected, res.Error
+}
+
+// DeleteFile 在一个事务里软删 files 并硬删其转码行。
+// 重复删除返回 nil；不存在/非本人返回 ErrNotFound；已绑定或转码中返回 ErrFileInUse。
+func (r *fileRepository) DeleteFile(ctx context.Context, id, userID uint) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		row, err := r.WithTx(tx).DeleteIfUnused(ctx, id, userID)
+		if err != nil {
+			return err
+		}
+		if row == 1 {
+			return tx.WithContext(ctx).Where("file_id = ?", id).Delete(&models.VideoTranscode{}).Error
+		}
+		// 0 行：判明原因。已删除 → 幂等成功；其余不可删原因统一 ErrFileInUse。
+		var file models.File
+		err = tx.WithContext(ctx).Unscoped().Where("id = ? AND user_id = ?", id, userID).First(&file).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if file.DeletedAt.Valid {
+			return nil
+		}
+		return ErrFileInUse
+
+	})
 }
 
 // SumQuotaBytes 只统计 pending + ready：pending 也占配额，防止并发 presign 绕过上限。
@@ -152,4 +259,37 @@ func (r *fileRepository) ClaimExpiredPending(ctx context.Context, now time.Time,
 // 在 WithTx 返回的仓库上调用即可与业务更新共享同一个事务。
 func (r *fileRepository) CreateOutbox(ctx context.Context, outbox *models.Outbox) error {
 	return r.db.WithContext(ctx).Create(outbox).Error
+}
+
+// AttachAvatar 只允许本人、avatar、ready、未删除的文件打上 attached_at。
+func (r *fileRepository) AttachAvatar(ctx context.Context, fileID, userID uint) (int64, error) {
+	res := r.db.WithContext(ctx).
+		Model(&models.File{}).
+		Where("id = ? AND user_id = ? AND purpose = 'avatar' AND status = 'ready' AND deleted_at IS NULL", fileID, userID).
+		Updates(map[string]any{
+			"attached_at": time.Now(),
+		})
+	return res.RowsAffected, res.Error
+}
+
+// DetachAvatar 清掉 attached_at；本来就没绑定返回 0 行。
+func (r *fileRepository) DetachAvatar(ctx context.Context, fileID, userID uint) (int64, error) {
+	res := r.db.WithContext(ctx).
+		Model(&models.File{}).
+		Where("id = ? AND user_id = ? AND purpose = 'avatar' AND attached_at IS NOT NULL AND deleted_at IS NULL", fileID, userID).
+		Updates(map[string]any{
+			"attached_at": nil,
+		})
+	return res.RowsAffected, res.Error
+}
+
+func (r *fileRepository) RejectIfPending(ctx context.Context, id uint) (int64, error) {
+	res := r.db.WithContext(ctx).
+		Model(&models.File{}).
+		Where("id = ? AND status = ?", id, models.FileStatusPending).
+		Updates(map[string]any{
+			"status":     models.FileStatusRejected,
+			"expires_at": nil,
+		})
+	return res.RowsAffected, res.Error
 }

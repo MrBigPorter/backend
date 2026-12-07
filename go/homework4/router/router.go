@@ -3,6 +3,7 @@
 package router
 
 import (
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -30,6 +31,11 @@ type CommentRouter interface {
 	CommentRoutes(public, protected *gin.RouterGroup)
 }
 
+// 上传路由（presign/complete/files），全部需要登录。
+type UploadRouter interface {
+	UploadRoutes(*gin.RouterGroup)
+}
+
 // 健康监测路由
 type HealthRouter interface {
 	HealthRoutes(*gin.Engine)
@@ -41,6 +47,7 @@ type Handlers struct {
 	Auth    AuthRouter
 	Post    PostRouter
 	Comment CommentRouter
+	Upload  UploadRouter
 	Health  HealthRouter
 }
 
@@ -48,11 +55,13 @@ type Handlers struct {
 type Option func(*options)
 
 type options struct {
-	logger      *slog.Logger
-	env         string
-	timeout     time.Duration
-	logQueue    *logqueue.Queue
-	rateLimiter *middleware.RateLimiter
+	logger            *slog.Logger
+	env               string
+	timeout           time.Duration
+	uploadTimeout     time.Duration
+	logQueue          *logqueue.Queue
+	rateLimiter       *middleware.RateLimiter
+	uploadRateLimiter *middleware.RateLimiter
 }
 
 // WithLogger 指定访问日志和 panic 日志使用的 logger。
@@ -84,6 +93,13 @@ func WithRequestTimeout(d time.Duration) Option {
 	}
 }
 
+// WithUploadTimeout 指定上传组（presign/complete/files）的处理时限，默认 30s。
+func WithUploadTimeout(d time.Duration) Option {
+	return func(o *options) {
+		o.uploadTimeout = d
+	}
+}
+
 // WithRateLimiter 只给公开读接口与登录/注册挂限流；不传则不限流。
 func WithRateLimiter(rl *middleware.RateLimiter) Option {
 	return func(o *options) {
@@ -91,9 +107,16 @@ func WithRateLimiter(rl *middleware.RateLimiter) Option {
 	}
 }
 
+// WithUploadRateLimiter 给上传组挂按用户限流；不传则不限流。
+func WithUploadRateLimiter(rl *middleware.RateLimiter) Option {
+	return func(o *options) {
+		o.uploadRateLimiter = rl
+	}
+}
+
 // New 创建并配置 gin.Engine，供 internal/app 启动，测试时也可以直接拿来起 httptest。
 func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine {
-	o := options{logger: slog.Default(), timeout: 3 * time.Second}
+	o := options{logger: slog.Default(), timeout: 3 * time.Second, uploadTimeout: 30 * time.Second}
 	for _, opt := range opts {
 		opt(&o)
 	}
@@ -125,28 +148,45 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 	r.Use(middleware.Recovery())
 	// 全局限制请求体为 1MB（1 << 20 字节），登录/注册共用。
 	r.Use(middleware.BodyLimit(1 << 20))
-	// 单请求处理时限：handler、鉴权查询、DB 操作共享同一个 deadline。
-	// 放在 BodyLimit 之后（读请求体也受约束）、鉴权之前（鉴权查询也受保护）。
-	r.Use(middleware.Timeout(o.timeout))
 
 	// 所有业务接口统一挂在 /api/v1 下，handler 内只写相对路径。
 	v1 := r.Group("/api/v1")
-	// 公开组：公开读接口与登录/注册，按 IP 限流。
-	public := v1
+	// 公开组：公开读接口与登录/注册，3s + IP 限流。
+	public := v1.Group("", middleware.Timeout(o.timeout))
 	if o.rateLimiter != nil {
-		public = v1.Group("", o.rateLimiter.Middleware())
+		public = v1.Group("", middleware.Timeout(o.timeout), o.rateLimiter.Middleware())
 	}
 
-	// 受保护组：前缀还是 /api/v1，但额外挂上鉴权中间件。
-	// 受保护写接口不挂限流，避免已登录用户被误伤。
-	protected := v1.Group("", middleware.RequireAuth(db, jwtSecret))
+	// 受保护组：3s + 鉴权；受保护写接口不挂限流，避免已登录用户被误伤。
+	protected := v1.Group("",
+		middleware.Timeout(o.timeout),
+		middleware.RequireAuth(db, jwtSecret),
+	)
 
+	// 上传组：鉴权 → 30s → 按用户限流。超时必须由本组自己挂，
+	// 全局 3s 无法通过子组延长。
+	uploadMW := []gin.HandlerFunc{
+		middleware.RequireAuth(db, jwtSecret),
+		middleware.Timeout(o.uploadTimeout),
+	}
+	if o.uploadRateLimiter != nil {
+		uploadMW = append(uploadMW, o.uploadRateLimiter.MiddlewareWithKey(func(c *gin.Context) string {
+			id, _ := c.Get("user_id")
+			return fmt.Sprintf("user:%v", id)
+
+		}))
+	}
+	upload := v1.Group("", uploadMW...)
 	// 路由由各 handler 自己声明，router 只负责分组和中间件。
 	// 健康检查在根路径，免鉴权、不限流。
 	h.Health.HealthRoutes(r)
 	h.Auth.AuthRoutes(public)
 	h.Post.PostRoutes(public, protected)
 	h.Comment.CommentRoutes(public, protected)
+	// 上传全部走受保护组：presign/complete/files 都要求登录。
+	if h.Upload != nil {
+		h.Upload.UploadRoutes(upload)
+	}
 
 	return r
 }

@@ -51,6 +51,24 @@ func Run(ctx context.Context) error {
 		runViewFlush(viewStop, d.postSvc, cfg.ViewFlushInterval, cfg.ViewFlushTimeout, cfg.ViewFlushBatchSize, appLog)
 	}()
 
+	// janitor：每分钟清理一批过期 pending。上传关闭时 d.janitor 为 nil，
+	// 此时不启动 goroutine——避免把 nil 指针装进 interface 后调用 RunOnce。
+	janitorStop := make(chan struct{})
+	var janitorWG sync.WaitGroup
+	if d.janitor != nil {
+		janitorWG.Add(1)
+		go func() {
+			defer janitorWG.Done()
+			runFileJanitor(janitorStop, d.janitor, time.Minute, appLog)
+		}()
+
+		defer func() {
+			// 先发停止信号再 Wait：确认它不再碰 DB，后面的 d.close 才能关连接池。
+			close(janitorStop)
+			janitorWG.Wait()
+		}()
+	}
+
 	// 关停：先停 ticker 并等它退出，再 FlushAll，最后才轮到 d.close 关库。
 	// 写成 defer 有两个原因：
 	//   1. serve 无论正常返回还是出错返回，这段收尾都会执行；
@@ -85,7 +103,7 @@ func Run(ctx context.Context) error {
 		return fmt.Errorf("监听 %s 失败: %w", srv.Addr, err)
 	}
 
-	if err := serve(ctx, srv, ln, appLog, defaultShutdownTimeout); err != nil {
+	if err := serve(ctx, srv, ln, appLog, config.HTTPShutdownTimeout); err != nil {
 		return err
 	}
 
@@ -149,4 +167,39 @@ func runViewFlush(
 		}
 	}
 
+}
+
+// fileJanitorRunner 是后台循环需要的最小接口：
+// 生产传 *service.FileJanitor，测试可以注入假实现观察启停。
+type fileJanitorRunner interface {
+	RunOnce(ctx context.Context, now time.Time) (int, error)
+}
+
+// runFileJanitor 每分钟清理一批过期 pending 上传。
+func runFileJanitor(stop <-chan struct{}, j fileJanitorRunner, interval time.Duration, log *slog.Logger) {
+	if j == nil {
+		return
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			// 一轮单独设超时：对象存储慢时只放弃本轮，不拖死退出。
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			n, err := j.RunOnce(ctx, time.Now())
+			cancel()
+			if err != nil {
+				log.Warn("清理过期上传失败", "err", err)
+				continue
+			}
+			if n > 0 {
+				log.Info("已清理过期上传", "rows", n)
+			}
+		}
+	}
 }

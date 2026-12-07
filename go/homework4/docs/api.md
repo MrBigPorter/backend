@@ -47,13 +47,13 @@
 | 2 | GET | /api/v1/users/me/posts/:id | 是 | 作者文章详情，含草稿 |
 | 3 | GET | /api/v1/posts?page=&size=&q= | 否 | 分页/搜索 |
 | 3 | GET | /api/v1/posts/hot?limit= | 否 | 热门文章，按浏览量近似排序 |
-| 3.5 | POST | /api/v1/uploads/presign | 是 | 创建预签名上传（规划） |
-| 3.5 | POST | /api/v1/uploads/:id/complete | 是 | 完成确认（规划） |
-| 3.5 | GET | /api/v1/files/:id | 是 | 文件元数据（规划） |
-| 3.5 | GET | /api/v1/files/:id/download | 是 | 302 到签名下载（规划） |
-| 3.5 | GET | /api/v1/files/:id/stream | 是 | 302 到 inline 播放（规划） |
+| 3.5 | POST | /api/v1/uploads/presign | 是 | 创建预签名上传（已实现） |
+| 3.5 | POST | /api/v1/uploads/:id/complete | 是 | 完成确认（已实现） |
+| 3.5 | GET | /api/v1/files/:id | 是 | 文件元数据（已实现） |
+| 3.5 | GET | /api/v1/files/:id/download | 是 | 302 到签名下载（已实现） |
+| 3.5 | GET | /api/v1/files/:id/stream | 是 | 302 到 inline 播放（已实现） |
 | 3.5 | GET | /api/v1/files/:id/hls/index.m3u8 | 是 | HLS manifest，ready 后（规划） |
-| 3.5 | DELETE | /api/v1/files/:id | 是 | 删除文件（规划） |
+| 3.5 | DELETE | /api/v1/files/:id | 是 | 删除文件（已实现） |
 | 4 | GET | /api/v1/users/me | 是 | 当前用户资料 |
 | 4 | PUT | /api/v1/users/me | 是 | 更新昵称/头像 |
 | 4 | PUT | /api/v1/users/me/password | 是 | 修改密码 |
@@ -405,13 +405,63 @@ Authorization: Bearer <token>
 - 404 评论不存在或已删除（`code=40400`）
 - 500 数据库错误（`code=50000`）
 
-### 文件上传（迭代 3.5，规划）
+### 文件上传（迭代 3.5）
 
 上传走 R2 预签名直传，文件字节不经过 Go：
 
 1. `POST /api/v1/uploads/presign` 拿到 `file_id`、`upload_url`、`expires_at`
 2. 客户端直接 `PUT upload_url`，请求头 `Content-Type` 必须与申请时一致
 3. `POST /api/v1/uploads/{id}/complete`，服务端 HEAD + CopyObject 校验后置为 `ready`
+
+#### 创建预签名（已实现）
+
+```http
+POST /api/v1/uploads/presign
+Authorization: Bearer <token>
+
+{"purpose":"avatar","filename":"me.png","content_type":"image/png","size_bytes":524288}
+```
+
+| 字段 | 规则 |
+|---|---|
+| purpose | 必填；`avatar` 或 `attachment` |
+| filename | 必填；只用于展示名清洗：去路径（`/`、`\`）、控制字符，trim 后 1–255 字节，超长按 UTF-8 rune 边界截断；**不进入对象 key** |
+| content_type | 必填；小写、无参数，必须精确命中下表允许列表 |
+| size_bytes | 必填；`> 0` 且不超过对应类型上限；实际大小在 complete 再核 |
+
+允许的类型与上限：
+
+| purpose | content_type | 上限 |
+|---|---|---|
+| avatar | `image/jpeg`、`image/png`、`image/webp` | 2 MiB |
+| attachment | `image/jpeg`、`image/png`、`image/webp` | 10 MiB |
+| attachment | `video/mp4`、`video/webm` | 100 MiB |
+| attachment | `application/pdf`、`application/zip` | 25 MiB |
+
+成功返回 201，响应头 `Cache-Control: no-store`：
+
+```json
+{"code":0,"message":"ok","data":{
+  "file_id":42,
+  "upload_url":"https://<account>.r2.cloudflarestorage.com/...X-Amz-Signature=...",
+  "method":"PUT",
+  "headers":{"Content-Type":"image/png"},
+  "expires_at":"2026-12-05T15:10:00Z"
+}}
+```
+
+- 服务端只签自己生成的 `incoming/{userID}/{fileID}`，客户端无法指定 key
+- 同一用户可同时存在 `pending` 上限 20 个；配额按 `pending + ready` 的原始文件大小合计
+- 失败返回：
+  - 400/`40000`：JSON 绑定失败、purpose 非法、`size_bytes ≤ 0`、文件名不合法
+  - 401/`40100`：未登录（`user_id` 缺失）
+  - 413/`41300`：声明大小超过该类型上限
+  - 415/`41500`：类型不在允许列表
+  - 429/`42900`：pending 数或总配额超限，带 `Retry-After: 60`
+  - 503/`50301`：上传功能未配置或 R2 不可用
+  - 500/`50000`：数据库等其他错误
+
+> `upload_url` 与 `Authorization`、R2 access key/secret 一律不写日志；排障只记 `request_id`、`user_id`、`file_id`、`size`、`status`。
 
 预签名有效期：
 
@@ -430,7 +480,168 @@ Authorization: Bearer <token>
 
 后端只对 presign/complete 施加 30s 超时；直传 PUT 不经过后端，服务端超时不会中断文件字节。
 
-> 实现状态：接口与配置键已规划，上传代码待迭代 3.5 实现。
+#### 完成确认（已实现）
+
+```http
+POST /api/v1/uploads/42/complete
+Authorization: Bearer <token>
+
+{}
+```
+
+服务端依次执行：查行与归属 → pending/未过期 → HEAD（404 时 200ms 退避，最多 3 次）→ 实际大小 ≤ 声明且 ≤ 类型上限 → 读前 256 KiB 探测真实类型 → 图片只解头部取宽高 → CopyObject 到最终 key → 条件更新 `pending → ready`。
+
+- 图片/文档：一条 `WHERE status='pending'` 的条件更新，抢到才删暂存对象。
+- 视频：同一事务写 `files`、`video_transcodes(queued)`、`outbox`；任一失败全部回滚，`files` 保持 pending。
+- 最终对象只由服务端 CopyObject 写入；客户端预签名 URL 只能写 `incoming/`。
+
+成功返回 200，响应头 `Cache-Control: no-store`：
+
+```json
+{"code":0,"message":"ok","data":{
+  "file_id":42,
+  "purpose":"attachment",
+  "status":"ready",
+  "filename":"demo.mp4",
+  "content_type":"video/mp4",
+  "size_bytes":10485760,
+  "width":null,
+  "height":null,
+  "hls_status":"queued",
+  "created_at":"2026-12-05T15:00:00Z"
+}}
+```
+
+| 字段 | 说明 |
+|---|---|
+| size_bytes | R2 实际大小；必须 ≤ 申请时声明值 |
+| width / height | 仅图片有值；视频、文档为 `null` |
+| hls_status | 视频入队为 `queued`；非视频、`transcode_enabled=false` 为 `null` |
+
+幂等语义：
+
+- 已 `ready` 再调用返回 200 和相同元数据，不重复复制，也不重复写工单/outbox。
+- 并发 complete 同一文件只有一个条件更新能命中；失败方重读后返回 ready，不删对方已定稿的对象。
+- 重复调用不消耗配额，不改变 `created_at`。
+
+失败返回：
+
+| 状态 | code | 场景 |
+|---|---|---|
+| 400 | 40000 | 路径 `id` 非正整数、请求体绑定失败 |
+| 401 | 40100 | 未登录 |
+| 404 | 40400 | 文件不存在、非本人、暂存对象不存在 |
+| 409 | 40900 | 已过期（需重新 presign）、已 rejected/deleted、并发状态冲突 |
+| 413 | 41300 | 实际大小为 0、超过声明值或类型上限 |
+| 415 | 41500 | HEAD Content-Type 与声明不符、魔法字节不符、图片解码失败或尺寸超限 |
+| 503 | 50301 | 上传功能未配置或 R2 不可用 |
+| 504 | 50400 | 超过上传组 30s 超时 |
+| 500 | 50000 | 数据库、CopyObject 等其他错误 |
+
+> complete 只返回元数据；附件下载地址由 `GET /api/v1/files/{id}`（第 6 组）提供短时签名 URL。失败响应同样不返回桶名、endpoint 或密钥。
+
+> 实现状态：presign、complete、元数据、下载/流与删除已实现（第 4、5、6 组）；HLS 播放待后续组。
+
+#### 文件元数据（已实现）
+
+```http
+GET /api/v1/files/42
+Authorization: Bearer <token>
+```
+
+仅本人可读，返回文件信息与一个前端可直接使用的地址。成功 200，响应头 `Cache-Control: no-store`：
+
+```json
+{"code":0,"message":"ok","data":{
+  "file_id":42,
+  "purpose":"attachment",
+  "status":"ready",
+  "filename":"demo.mp4",
+  "content_type":"video/mp4",
+  "size_bytes":10485760,
+  "width":null,
+  "height":null,
+  "url":"https://...X-Amz-Signature=...",
+  "url_expires_at":"2026-12-05T15:15:00Z",
+  "hls_status":"queued",
+  "hls_url":null,
+  "created_at":"2026-12-05T15:00:00Z"
+}}
+```
+
+| 字段 | 说明 |
+|---|---|
+| status | 原样返回 `files.status`；`pending` 时没有可访问对象 |
+| url | `ready` 才有值。头像为公开桶永久 URL（`url_expires_at=null`）；附件为短时签名 GET；未 ready 为 `null` |
+| url_expires_at | 附件签名过期时间；头像、未 ready 为 `null` |
+| hls_status | 仅视频有值，取自 `video_transcodes.status`（`queued`/`processing`/`ready`/`failed`）；非视频、无工单为 `null` |
+| hls_url | 仅视频转码完成时给出 `/api/v1/files/{id}/hls/index.m3u8`，其余为 `null` |
+
+失败返回：
+
+| 状态 | code | 场景 |
+|---|---|---|
+| 400 | 40000 | 路径 `id` 非正整数 |
+| 401 | 40100 | 未登录 |
+| 404 | 40400 | 文件不存在、非本人、已删除 |
+| 503 | 50301 | 附件签名时上传功能未配置或 R2 不可用 |
+| 500 | 50000 | 数据库等其他错误 |
+
+> 非视频文件不会查询 `video_transcodes`；头像不会调用 `PresignGet`。响应不返回桶名、endpoint 或密钥。
+
+#### 下载与流（已实现）
+
+两个接口都只接受**本人、已 ready 的附件**，成功时返回 `302`，`Location` 是短时预签名 GET；后端不读取、不转发文件字节。
+
+```http
+GET /api/v1/files/42/download
+GET /api/v1/files/42/stream
+Authorization: Bearer <token>
+```
+
+| 接口 | 签名参数 | 浏览器行为 |
+|---|---|---|
+| `/download` | `response-content-disposition=attachment` | 弹出保存框，PDF/ZIP 强制下载 |
+| `/stream` | `response-content-disposition=inline` | `<video>` 直接播放，拖动进度条由 R2 返回 `206` |
+
+响应头带 `Cache-Control: no-store`，签名 URL 不进日志。失败返回：
+
+| 状态 | code | 场景 |
+|---|---|---|
+| 400 | 40000 | 路径 `id` 非正整数 |
+| 401 | 40100 | 未登录 |
+| 404 | 40400 | 文件不存在、非本人、已删除 |
+| 409 | 40900 | 文件仍为 `pending`/`rejected`；或头像（只有公开桶地址，不走签名下载） |
+| 503 | 50301 | 上传功能未配置或 R2 不可用 |
+| 500 | 50000 | 数据库、签名等其他错误 |
+
+#### 删除文件（已实现）
+
+```http
+DELETE /api/v1/files/42
+Authorization: Bearer <token>
+```
+
+仅本人可删。成功 200，`data` 为 `null`；重复删除同一文件仍返回 200（幂等）。
+
+服务端在一个事务里软删 `files`（`status=deleted`、写 `deleted_at`）并硬删对应 `video_transcodes` 行；随后尽力删 R2 对象，失败只记日志、不影响响应：
+
+| 文件状态 | 删除的对象 |
+|---|---|
+| `pending` | `incoming/{userID}/{fileID}` |
+| `ready` 附件 | 私有桶 `files/{userID}/{fileID}` |
+| `ready` 头像 | 公开桶 `avatars/{userID}/{fileID}` |
+| `ready` 视频 | 再删前缀 `hls/{userID}/{fileID}/` |
+
+失败返回：
+
+| 状态 | code | 场景 |
+|---|---|---|
+| 400 | 40000 | 路径 `id` 非正整数 |
+| 401 | 40100 | 未登录 |
+| 404 | 40400 | 文件不存在、非本人、已删除但删除未成功（已删除按幂等 200 处理） |
+| 409 | 40900 | 头像已绑定（`attached_at` 非空），或转码状态为 `queued`/`processing` |
+| 500 | 50000 | 数据库错误 |
 
 ### 分页（迭代 3）
 

@@ -639,7 +639,7 @@ func TestLoadUploadEnvOverride(t *testing.T) {
 	t.Setenv("UPLOAD_PRESIGN_TTL_VIDEO", "45m")
 	t.Setenv("UPLOAD_PENDING_TTL", "2h")
 	t.Setenv("UPLOAD_FILE_URL_TTL", "5m")
-	t.Setenv("UPLOAD_REQUEST_TIMEOUT", "45s")
+	t.Setenv("UPLOAD_REQUEST_TIMEOUT", "20s")
 	t.Setenv("UPLOAD_AVATAR_MAX_BYTES", "1048576")
 	t.Setenv("UPLOAD_IMAGE_MAX_BYTES", "5242880")
 	t.Setenv("UPLOAD_VIDEO_MAX_BYTES", "52428800")
@@ -680,8 +680,8 @@ jwt_secret: "`+devJWTSecret+`"
 	if cfg.UploadPresignTTLVideo != 45*time.Minute {
 		t.Fatalf("UploadPresignTTLVideo = %s，期望 45m", cfg.UploadPresignTTLVideo)
 	}
-	if cfg.UploadFileURLTTL != 5*time.Minute || cfg.UploadRequestTimeout != 45*time.Second {
-		t.Fatalf("URL TTL/请求超时 = %s/%s，期望 5m/45s",
+	if cfg.UploadFileURLTTL != 5*time.Minute || cfg.UploadRequestTimeout != 20*time.Second {
+		t.Fatalf("URL TTL/请求超时 = %s/%s，期望 5m/20s",
 			cfg.UploadFileURLTTL, cfg.UploadRequestTimeout)
 	}
 	if cfg.UploadAvatarMaxBytes != 1024*1024 || cfg.UploadImageMaxBytes != 5*1024*1024 {
@@ -717,6 +717,8 @@ func TestLoadUploadValidation(t *testing.T) {
 		{"文件 URL TTL 太短", `upload_file_url_ttl: "30s"`, "upload_file_url_ttl"},
 		{"上传请求超时太短", `upload_request_timeout: "4s"`, "upload_request_timeout"},
 		{"上传请求超时太长", `upload_request_timeout: "61s"`, "upload_request_timeout"},
+		{"上传请求超时加余量后超过关闭等待", `upload_request_timeout: "31s"`, "upload_request_timeout"},
+		{"上传请求超时加余量后超过 WriteTimeout", `upload_request_timeout: "45s"`, "upload_request_timeout"},
 		{"头像上限超过图片", `
 upload_avatar_max_bytes: 2097152
 upload_image_max_bytes: 1048576`, "upload_avatar_max_bytes"},

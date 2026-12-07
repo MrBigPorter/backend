@@ -11,4 +11,12 @@ var (
 	ErrCommentNotFound    = errors.New("comment not found")
 	ErrForbidden          = errors.New("forbidden")
 	ErrInvalidStatus      = errors.New("invalid status")
+	ErrUnsupportedType    = errors.New("unsupported content type")
+	ErrFileTooLarge       = errors.New("file too large")
+	ErrQuotaExceeded      = errors.New("upload quota exceeded")
+	ErrObjectMissing      = errors.New("uploaded object missing")
+
+	ErrTranscodeNotReady = errors.New("transcode not ready")
+	ErrTranscodeFailed   = errors.New("transcode failed")
+	ErrManifestInvalid   = errors.New("invalid hls manifest")
 )

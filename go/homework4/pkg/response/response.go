@@ -87,6 +87,16 @@ func BusinessBadRequest(c *gin.Context, msg string) {
 	write(c, http.StatusBadRequest, 40001, msg, nil)
 }
 
+// PayloadTooLarge 返回 413，用于目标文件超过业务上限（不是请求体超限）。
+func PayloadTooLarge(c *gin.Context, msg string) {
+	write(c, http.StatusRequestEntityTooLarge, 41300, msg, nil)
+}
+
+// UnsupportedMediaType 返回 415，用于类型不在白名单或与实际内容不符。
+func UnsupportedMediaType(c *gin.Context, msg string) {
+	write(c, http.StatusUnsupportedMediaType, 41500, msg, nil)
+}
+
 // Timeout 返回 504，用于请求超过 deadline 且响应尚未写出。
 func Timeout(c *gin.Context, msg string) {
 	write(c, http.StatusGatewayTimeout, 50400, msg, nil)

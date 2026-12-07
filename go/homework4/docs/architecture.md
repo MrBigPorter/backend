@@ -60,6 +60,7 @@ homework4/
 - 迭代 1（本次）：`migrations/`（`//go:embed` SQL）、`cmd/migrate/`、`Makefile`、`middleware/{requestid,accesslog,recovery}.go`、`pkg/logger/`、`pkg/requestid/`、`handlers/comment*.go`、`handlers/health.go`、`service/comment.go`、`models.Comment`、`internal/app/`；`/healthz`（含 2 秒 DB ping）与优雅关闭（`http.Server` 四个超时 + SIGTERM 处理）均已在 `internal/app` 实现（tasks 8.1）
 - 迭代 2：`pkg/apperr`、`pkg/logqueue`、`pkg/counter`
 - 迭代 3：`pkg/cache`（Redis）
+- 迭代 3.5：`pkg/storage`（R2/Disabled）、`pkg/kafka`（franz-go 封装 + fake）、`cmd/outbox-relay`、`cmd/transcode-worker`、`handlers/upload.go`、`repository/{file,outbox,transcode}.go`、`service/{file,janitor}.go`、`migrations/000006_files`
 
 ## 三、部署架构
 
@@ -80,6 +81,12 @@ homework4/
 | app | 本地多阶段构建 | 8080:8080 | 无（无状态） | `GET /healthz` | db、redis healthy |
 | db | postgres:18-alpine | 开发期 5433:5432 | pg_data → /var/lib/postgresql（18+ 布局） | `pg_isready -U blog -d blog` | — |
 | redis | redis:7-alpine | 开发期 6379:6379 | redis_data → /data | `redis-cli ping` | — |
+| kafka | 单节点 KRaft | 开发期宿主 19092 → 容器 29092（避开本机 kafka-lab 的 9092） | kafka_data → /var/lib/kafka/data | broker API 探测 | — |
+| kafka-init | 同 kafka 镜像 | 无 | 无 | 一次性建 topic 后退出 | kafka healthy |
+| outbox-relay | 本地多阶段构建 | 无 | 无 | 进程存活 | db、kafka healthy |
+| transcode-worker | 本地多阶段构建 | 无 | 无（临时目录在容器内） | 进程存活 | db、kafka healthy |
+
+kafka/kafka-init/outbox-relay/transcode-worker 已由 11 组接入 compose；镜像、健康检查与资源限额见本节表格。
 
 关键约定：
 
@@ -105,6 +112,19 @@ homework4/
 开发期额外映射：宿主 5433 → db 5432，宿主 6379 → redis 6379
 ```
 
+迭代 3.5 增加异步转码链路（容器形态在 11 组接入）：
+
+```text
+app ──写 outbox（与 files/video_transcodes 同事务）──► db
+outbox-relay ──读未发布行 / 标记 published_at──► db
+outbox-relay ──Produce（key=file_id）──► kafka:9092
+transcode-worker ──PollFetches / 手动 Commit──► kafka:9092
+transcode-worker ──下载原文件 / 上传 HLS──► R2（HTTPS，外部）
+app ──读 manifest / 生成签名 GET──► R2（HTTPS，外部）
+```
+
+Kafka 只在后台进程之间流转任务，API 进程不连 Kafka；R2 是外部 HTTPS 服务，不加入 `blog-net`。
+
 容器内用服务名互相访问；宿主只通过映射端口访问，二者互不影响。
 
 ### 3.4 端口规划
@@ -114,6 +134,7 @@ homework4/
 | 8080 | app HTTP | 开发、生产都暴露（生产经反向代理） |
 | 5433 → 5432 | PostgreSQL | 仅开发期；生产不映射 |
 | 6379 | Redis | 仅开发期；生产只走内网或不映射 |
+| 19092 | Kafka | 仅开发期；容器内仍走 `kafka:9092`，生产走内网，不映射宿主 |
 
 ### 3.5 持久化与备份
 
@@ -132,6 +153,8 @@ compose up
   → redis 启动，healthcheck 通过
   → 执行迁移（独立 job，或 app 启动时检查版本）
   → app 启动，/healthz 返回 200（/readyz 拆分留到迭代 6）
+  → kafka 启动，kafka-init 建 `video.transcode.jobs` / `video.transcode.dlq` 后退出
+  → outbox-relay、transcode-worker 启动（连 db + kafka）
   → 接入流量
 ```
 
@@ -139,7 +162,7 @@ compose up
 
 ```
 signal.NotifyContext 收到信号
-  → srv.Shutdown：停止接收新请求，等在途请求（上限 10s）
+  → srv.Shutdown：停止接收新请求，等在途请求（上限 35s，`config.HTTPShutdownTimeout`）
   → close(viewStop)，等待落库 goroutine 退出
   → FlushAllViews：把内存剩余浏览量循环写库（上限 2s）
   → close(dropStop)：停止访问日志丢弃数上报
@@ -150,9 +173,16 @@ signal.NotifyContext 收到信号
 
 顺序由 `internal/app.Run` 里的 defer LIFO 保证：`d.close` 最先注册、最后执行；浏览量收尾最后注册、最先执行，所以 `FlushAllViews` 执行时连接池还活着。日志排空带 5 秒超时——stdout 卡住时进程最多多等 5 秒，不会被永久挂住。
 
+worker / relay 是独立进程，不随 app 退出：
+
+- `outbox-relay` 收到 SIGTERM 后停止轮询，等待当前批发布与标记完成再关 producer/连接池；未标记的行下一轮照常重发（至少一次）。
+- `transcode-worker` 收到 SIGTERM 先停止 poll，给当前任务最多 `transcode_shutdown_timeout`（30s）收尾；超时则取消任务 ctx，`ffmpeg` 以进程组（`Setpgid` + 负 pid）被 SIGKILL。未完成的任务留在 `processing`，由 stale 回收（`locked_at` 超过 `transcode_stale_lock`）重新入队，不丢任务。
+
 要点：迁移先于 app；未就绪不接流量；关闭必须有超时兜底，不能无限等待。
 
 启动侧分工：`main` 只创建信号 ctx 并决定退出码；`internal/app.Run` 负责配置、日志、连库、结构检查、装配、监听和关闭；`internal/app.serve` 只管 HTTP 生命周期（四个超时 + `Shutdown`），`ErrServerClosed` 视为正常。`/healthz` 含 2 秒 DB ping（503/`50301`）；`/readyz` 拆分与指标留到迭代 6。
+
+装配顺序：config → logger → db → storage（R2 或 Disabled）→ repository → service → handler → router。`deps.close` 按依赖反序关闭独立限流器、缓存和连接池；janitor 在第 8 组接入后位于 service 与 handler 之间，随 `deps` 统一关闭。
 
 ### 3.7 配置与密钥
 
@@ -224,8 +254,13 @@ signal.NotifyContext 收到信号
 ## 四、请求处理链路
 
 ```
-RequestID → AccessLog → Recovery → BodyLimit → Timeout → [Auth] → Handler
-          → Service → Repository → GORM → PostgreSQL
+全局（所有请求）：RequestID → AccessLog → Recovery → BodyLimit
+  ├─ public    ：Timeout(3s) → RateLimit(ClientIP) → Handler
+  ├─ protected ：Timeout(3s) → Auth → Handler
+  ├─ upload    ：Auth → Timeout(30s) → RateLimit(user:<id>) → Handler
+  └─ /healthz  ：直接挂根路由，只经过全局中间件（无 Timeout、无限流）
+       ↓
+  Handler → Service → Repository → GORM → PostgreSQL
 ```
 
 | 中间件 | 迭代 | 作用 |
@@ -233,11 +268,13 @@ RequestID → AccessLog → Recovery → BodyLimit → Timeout → [Auth] → Ha
 | RequestID | 1 | 生成或沿用 `X-Request-ID`，写入上下文、响应头、响应体与日志；必须最先执行 |
 | AccessLog | 1（2 起异步） | 记录方法、路径、状态、耗时、client_ip、size 与 `request_id`；2xx/3xx info、4xx warn、5xx error。位于 Recovery 外层，才能记录 panic 后的 500；迭代 2 起 2xx/3xx/4xx 投递到异步队列，5xx 仍同步写 |
 | Recovery | 1 | 自定义 Recovery：记录 panic 与堆栈，未写响应时转 500 统一 JSON，已写响应不重复写，并 `Abort` |
-| BodyLimit | 0 | 全局请求体上限 1MB，超限按 400 处理 |
-| Timeout | 2 | 每请求默认 3s（`REQUEST_TIMEOUT`），超时且未写出时返回 504/`50400`；ctx 传给鉴权与 GORM。位于 BodyLimit 之后、Auth 之前 |
-| Auth | 0 | 解析 Bearer JWT，校验 `ver`，注入 user_id/username；失效 401，数据库故障 503。挂在受保护路由组（文章/评论写接口） |
+| BodyLimit | 0 | 全局请求体上限 1MB，超限按 400 处理；上传控制请求是 JSON 或空体，不豁免 |
+| Timeout | 2（3.5 调整） | 不再全局挂载：`public`/`protected` 各 3s（`REQUEST_TIMEOUT`），`upload` 组 30s（`UPLOAD_REQUEST_TIMEOUT`）。超时且未写出时返回 504/`50400`。`context.WithTimeout` 不能把父组 3s 延长，所以上传组必须自己挂、不能继承公开组 |
+| Auth | 0 | 解析 Bearer JWT，校验 `ver`，注入 user_id/username；失效 401，数据库故障 503。挂在 `protected`（文章/评论写接口）与 `upload` 组；上传组先鉴权、再进超时中间件 |
 | CORS | 6（未挂载） | 跨域，规划中 |
-| RateLimit | 3 | 按 `ClientIP()` 的令牌桶，只挂公开读与登录/注册；超限 429/`42900` + `Retry-After`；`OPTIONS` 与 healthz 不消耗令牌，受保护写不挂 |
+| RateLimit | 3（3.5 扩展） | 公开组按 `ClientIP()` 令牌桶，只覆盖公开读与登录/注册；上传组用独立 `RateLimiter` 实例、按 `user:<id>` 限流（`UPLOAD_RATE_*`）。超限 429/`42900` + `Retry-After`；`OPTIONS` 与 healthz 不消耗令牌，受保护写与上传组互不占用对方的桶 |
+
+HTTP 服务器硬超时（`internal/app/server.go`）：`ReadHeaderTimeout=5s`、`ReadTimeout=10s`、`WriteTimeout=45s`、`IdleTimeout=60s`，优雅关闭等待 35s；后两者从 `config.HTTPWriteTimeout` / `HTTPShutdownTimeout` 读取。配置校验保证 `upload_request_timeout + 5s` 不超过这两个上限（当前实际上限 30s），避免 handler 已超时但响应写不出去或被 Shutdown 截断。
 
 ### 4.1 公开详情缓存与拦截（迭代 3）
 
@@ -270,6 +307,71 @@ RequestID → AccessLog → Recovery → BodyLimit → Timeout → [Auth] → Ha
 
 **并发与存在性**：`singleflight` 只包住「查库 + 回填」，缓存命中不合并；等待者拿到共享指针后先拷贝再改 `view_count`。布隆过滤器在启动时全量载入已发布 ID，发布/发布态创建后补 `Add`，删除不删位；多实例部署若无法跨实例同步事件，应关闭过滤器。
 
+### 4.2 上传与转码链路（迭代 3.5）
+
+文件字节不经过 Go 进程：浏览器拿预签名 PUT 直传 R2 私有桶 `incoming/`；`complete` 时 API 只做 HEAD、读前 256 KiB、CopyObject，并在**一个事务**里写 `files`、`video_transcodes`、`outbox`。完整逐步讲解见 [upload-flow.md](upload-flow.md)，这里只记架构边界。
+
+```mermaid
+flowchart LR
+    B[浏览器] -->|presign| A[Go API]
+    A -->|pending 行 + 签名 PUT| DB[(PostgreSQL)]
+    B -->|PUT 字节| R2[(R2 私有桶)]
+    B -->|complete| A
+    A -->|HEAD/Range/Copy| R2
+    A -->|一个事务: files ready<br/>+ transcode queued + outbox| DB
+    RELAY[outbox-relay] -->|读 outbox / 标记已发| DB
+    RELAY -->|Produce key=file_id| K[(Kafka)]
+    W[transcode-worker] -->|PollFetches / Commit| K
+    W -->|下载原文件 / 上传 HLS| R2
+    W -->|ClaimJob / MarkReady / FailJob| DB
+    B -->|GET manifest| A
+    A -->|读 index.m3u8 + 逐行签名| R2
+    B -->|segment 签名 GET| R2
+```
+
+**三张表的职责**
+
+| 表 | 职责 | 关键约束 |
+|---|---|---|
+| `files` | 文件生命周期：`pending → ready / rejected → deleted` | `status='ready'` 只代表上传完成，不代表 HLS 可播 |
+| `video_transcodes` | 转码任务：`queued → processing → ready / failed` | `file_id` 唯一；`attempts`、`next_run_at`、`worker_id`、`locked_at` 支撑幂等与重试 |
+| `outbox` | 待发消息：`published_at IS NULL → 已发布` | 与业务同事务写入；relay 至少一次发布，重复由 worker 条件更新消化 |
+
+**worker 一次任务的固定顺序**（`cmd/transcode-worker`）：
+
+1. 解析消息 `{job_id,file_id,attempt}`；`ClaimJob` 用一条 `UPDATE ... WHERE status='queued' AND attempts<max_attempts AND next_run_at<=now() RETURNING ...` 抢占，0 行直接提交 offset（重复消息、退避未到或次数耗尽）。
+2. `validateFile`：必须是本人的 `attachment`、`status=ready`、`mp4/webm`。
+3. 建临时目录并检查剩余磁盘 > 3× 文件大小；下载原文件。
+4. `ffprobe` 读时长/编码/宽高；无视频流、时长超限直接判定永久失败。
+5. H.264 + AAC（或无音轨）走 `-c copy` remux；其他编码统一转 H.264/AAC，高度不超过 `transcode_max_height`（默认 720）。
+6. 只接受 `index.m3u8` 与 `seg_NNNNN.ts`：先上传全部切片，最后上传 manifest，避免播放器拿到指向不存在切片的清单。
+7. `MarkReady` 条件更新（`status='processing' AND worker_id=?`）写结果；失败则 `FailJob` 在同一事务里改状态并写重试/死信 outbox。
+
+**HLS 目录**（R2 私有桶，不公开）：
+
+```text
+hls/{userID}/{fileID}/
+├── index.m3u8        # worker 生成；播放接口读取并改写
+├── seg_00000.ts
+├── seg_00001.ts
+└── ...
+```
+
+`GET /api/v1/files/:id/hls/index.m3u8` 只允许本人、只允许 `ready`：读取私有 manifest，把每行 `seg_NNNNN.ts` 换成 `transcode_segment_url_ttl`（默认 6h）的签名 GET；`#EXT-*` 原样保留；绝对 URL、`../`、非白名单文件名、带 `URI=` 的标签一律 500，不返回半成品。响应 `Cache-Control: no-store`。原文件 `GET /files/:id/stream` 保留为 HLS 未就绪/失败时的兜底。
+
+**资源边界**
+
+| 边界 | 取值 | 目的 |
+|---|---|---|
+| worker 并发 | `transcode_workers`（1–8，默认 2），每个 consumer 同时只跑一个任务 | CPU/内存有上限 |
+| ffmpeg 线程 | `transcode_ffmpeg_threads`（默认 2） | 多任务不互相抢满 CPU |
+| 单任务时长 | `transcode_job_timeout`（30m）+ `transcode_max_duration`（2h） | 防卡死与超长视频 |
+| 临时磁盘 | 下载前检查剩余 > 3× 文件大小；`MkdirTemp` + `defer RemoveAll` | 不写满盘、不残留 |
+| 容器限额 | compose 中 worker `cpus: 2`、`mem_limit: 1g`（11 组接入） | OOM 前先由并发与时长限制拦住 |
+| 停机 | 停 poll → 最多等 30s → 杀 ffmpeg 进程组 | 不丢任务，交给 stale 回收 |
+
+**失败分类**：`invalid_file`、`no_video_stream`、`duration_exceeded`、`empty_output` 为永久失败，直接 `failed` + DLQ；`download_failed`、`ffprobe_failed`、`ffmpeg_failed`、`timeout`、`disk_full`、`upload_failed` 可重试，按 `transcode_retry_backoff`（1m/5m/15m）重新入队；`attempts` 耗尽后进 `video.transcode.dlq`。
+
 ## 五、目录结构（最终态）
 
 ```
@@ -283,13 +385,19 @@ homework4/
 │   ├── requestid.go  accesslog.go  recovery.go
 │   ├── cors.go  ratelimit.go  auth.go  timeout.go
 │   └── metrics.go
-├── handlers/{auth,post,comment,tag}.go
-├── repository/{errors,user,post,comment}.go
-├── service/{auth,post,comment,tag}.go
+├── cmd/
+│   ├── migrate/                 # 版本化迁移入口
+│   ├── outbox-relay/            # outbox → Kafka + stale 回收
+│   └── transcode-worker/        # Kafka consumer + ffprobe/ffmpeg + HLS 上传
+├── handlers/{auth,post,comment,tag,upload}.go
+├── repository/{errors,user,post,comment,file,outbox,transcode}.go
+├── service/{auth,post,comment,tag,file,janitor}.go
 ├── pkg/
 │   ├── apperr/errors.go  response/response.go
 │   ├── logger/logger.go  requestid/requestid.go
 │   ├── logqueue/logqueue.go  counter/counter.go  cache/redis.go
+│   ├── kafka/                  # franz-go producer/consumer 封装 + kafkatest
+│   ├── storage/                # Store 接口、R2、Disabled
 │   └── lru/lru.go
 ├── migrations/000001..000007_*.sql
 ├── docs/{requirements,architecture,database,api,testing,roadmap}.md
@@ -332,6 +440,10 @@ homework4/
 | LRU（可选） | map + container/list + RWMutex | 算法 #18 |
 | 缓存击穿（迭代 3） | singleflight 按 post_id 合并 + TTL 抖动 + 写后双删 | 去重、缓存一致性 |
 | 随机 ID 穿透（迭代 3） | 进程内布隆过滤器，启动全量载入、发布补位 | 位数组、误判与降级 |
+| 上传 janitor（迭代 3.5） | 每分钟固定 batch（100）领取过期 pending，逐条删对象并标 rejected | 批量处理、幂等清理 |
+| outbox relay（迭代 3.5） | `FOR UPDATE SKIP LOCKED` 批量领取 + ProduceSync + 标记 published_at；多副本安全 | 行锁、至少一次发布 |
+| 转码 worker（迭代 3.5） | consumer group 分区分摊；条件 UPDATE 抢占；手动提交 offset；SIGTERM 宽限 + 进程组 kill | 幂等消费、背压、优雅退出 |
+| stale 回收（迭代 3.5） | `processing` 且 `locked_at` 超阈值时改回 queued 并补 outbox，attempts 耗尽则 failed | 崩溃恢复、超时判定 |
 | 详情页聚合（迭代 7） | errgroup.WithContext + 超时 + 可选依赖降级 | context 取消、并发收集 |
 | 审核/通知队列（迭代 7） | 有界 channel + worker pool + WaitGroup + 重试 + 幂等 + drain | 背压、重试、优雅退出 |
 | 计数分片（迭代 7） | 分片 atomic.Uint64 + Ticker 批量落库 + 关闭 flush | 分片、批量写 |
@@ -354,6 +466,10 @@ homework4/
 | 密码策略仅长度 | 弱密码、泄露库密码可通过 | 后续评估；迭代 4 只做改密长度校验 |
 | 每请求查一次 `token_version` | 增加数据库读压力 | 主键单列查询，开销低；Redis 缓存未排期 |
 | 密钥轮换使全部 token 失效 | 所有用户需重新登录 | 当前无 kid/多密钥，作业阶段接受 |
+| HLS segment 签名 URL 是 bearer token | 泄露后 TTL 内可被任意人拉流 | TTL 默认 6h；manifest 响应 `no-store`；不写日志；私有桶只允许签名 GET |
+| manifest 行注入 / 路径穿越 | 可让播放器请求任意 URL | 只改写精确匹配 `seg_NNNNN.ts` 的行；绝对 URL、`../`、`URI=` 标签直接 500 |
+| ffmpeg 命令注入 | 恶意参数执行命令 | 参数数组调用、不经 shell；输入路径由服务端临时目录生成，文件名不来自用户 |
+| Kafka 消息泄露文件内容 | 日志/消息中出现隐私数据 | 消息只含 `job_id/file_id/attempt`；日志不记消息体、签名 URL、R2 密钥 |
 
 ## 十、迭代 4 关联项（勿遗漏）
 

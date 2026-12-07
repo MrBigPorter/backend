@@ -1,4 +1,4 @@
-.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix verify
+.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix verify kafka-up kafka-topics worker outbox-relay
 
 N ?= 1
 V ?= 0
@@ -46,3 +46,20 @@ check-matrix:
 
 # 提交前自检：矩阵 + 完整 Go 测试
 verify: check-matrix test
+
+# 起单节点 Kafka，并同步建好两个业务 topic 再返回。
+kafka-up:
+	docker compose up -d --wait kafka
+	docker compose run --rm kafka-init
+
+# 只列业务 topic，隐藏 __consumer_offsets 等内部 topic。
+kafka-topics:
+	docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh \
+		--bootstrap-server localhost:9092 --list | grep -v '^__'
+
+# 构建并后台启动；这两个进程会一直跑，日志用 docker compose logs 看。
+worker:
+	docker compose up -d --build transcode-worker
+
+outbox-relay:
+	docker compose up -d --build outbox-relay

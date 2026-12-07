@@ -9,6 +9,7 @@
 | 集成 | httptest + 测试库 | 路由、中间件、状态码 | 每个接口 |
 | 迁移 | golang-migrate + information_schema | up/down/回填/索引 | 每个迁移文件 |
 | 并发 | `go test -race` + 多 goroutine | 文章状态机与 repository 竞态（当前）；counter/logqueue（迭代 2 落地后）；缓存（迭代 3 已落地） | 并发代码 |
+| 外部依赖 | fake + compose 集成 | R2、Kafka、ffmpeg：单元测试一律用 fake；真实服务只在 11/13 的容器联调验证 | 迭代 3.5 起 |
 | 基准 | `go test -bench` + `b.RunParallel` | 当前仅鉴权链路；热点查询基准待补 | 性能相关改动 |
 | 冒烟 | `go test -tags smoke ./smoke`（需先起服务；遇 429 按 `Retry-After` 自动重试） / Postman | 端到端业务流 | 每轮结束 |
 
@@ -255,6 +256,90 @@
 - 搜索注入：`q=' OR 1=1 --`、`%`、`_`、`\` 不改变查询语义、不 500
 - 随机 ID 穿透：`TestGetFilterRejectsMissingID` 在布隆层直接 404，不读缓存、不查库
 - 限流只按 `ClientIP()` 计数；伪造 `X-Forwarded-For` 不影响（`TestRouterClientIPIgnoresForwardedHeaders`）
+
+### 迭代 3.5 — 文件上传、HLS 与转码 Kafka
+
+执行前提：
+
+- **外部依赖全部 fake**：service/handler 用内存版 `fakeFileRepo`/`uploadFakeStore`；worker 用 `fakeRepo`/`fakeStore`/`fakeMedia`；repository 用真实 `blog_test` schema。跑 `go test` 不需要 R2、Kafka 或 ffmpeg。
+- **真实链路**在 11/13 组的 compose 集成验证：Kafka 收到任务、worker 真跑 ffmpeg、manifest 可在 HLS.js/Safari 播放。单元测试只证明分支与状态机，不证明 ffmpeg 兼容性。
+- 数据库用例集中在 `repository/`（`repository_test` schema）与 `service/`（`public`）；`cmd/transcode-worker`、`cmd/outbox-relay` 的测试不连库。
+
+**测试样例准备**（手工生成，放 `/tmp`，不进仓库；需要本机安装 ffmpeg）：
+
+```bash
+# H.264 + AAC：走 remux，秒级完成
+ffmpeg -y -f lavfi -i testsrc2=size=640x360:rate=30 \
+  -f lavfi -i sine=frequency=440 -t 5 \
+  -c:v libx264 -pix_fmt yuv420p -c:a aac /tmp/sample-h264.mp4
+
+# VP9：走重编码，验证 720p 缩放
+ffmpeg -y -f lavfi -i testsrc2=size=1280x720:rate=30 \
+  -f lavfi -i sine=frequency=440 -t 5 \
+  -c:v libvpx-vp9 -b:v 500k -c:a libopus /tmp/sample-vp9.webm
+
+# 纯音频：预期 no_video_stream 永久失败
+ffmpeg -y -f lavfi -i sine=frequency=440 -t 3 -c:a aac /tmp/audio-only.mp4
+
+# 损坏文件：截断头部，预期 ffprobe 失败（可重试）
+head -c 1024 /tmp/sample-h264.mp4 > /tmp/truncated.mp4
+```
+
+| 样例 | 预期 |
+|---|---|
+| `sample-h264.mp4` | `-c copy` remux，HLS ready，尺寸与原片一致 |
+| `sample-vp9.webm` | 重编码 H.264/AAC，高度 ≤720 |
+| `audio-only.mp4` | `no_video_stream`，直接 `failed` + DLQ |
+| `truncated.mp4` | `ffprobe_failed`，按退避重试，耗尽后 `failed` |
+| 时长超过 `transcode_max_duration` | `duration_exceeded`，不调用 ffmpeg |
+
+**正例**
+
+- 上传：`TestFileServicePresign*`、`TestFileServiceComplete*`、`TestUploadHandlerPresign*`、`TestUploadHandlerComplete*`、`TestUploadHandlerMeta*`、`TestUploadHandlerDownload*`、`TestUploadHandlerDelete*`
+- 转码状态机：`TestTranscodeRepositoryClaimJob`、`TestTranscodeRepositoryMarkReady`、`TestTranscodeRepositoryFailJob`
+- worker：`TestWorkerTranscodesAndMarksReady`（上传 3 个对象、manifest 最后、`hls/7/42`、`output_bytes` 求和）、`TestWorkerRemuxesH264AAC`、`TestFFmpegArgs`、`TestOutputDimensions`
+- manifest：`TestFileServiceHLSManifest`、`TestUploadHandlerHLSManifest`（200、`application/vnd.apple.mpegurl`、`no-store`）
+
+**反例**
+
+- 上传校验：`TestFileServicePresignRejectsInvalidInput`、`TestFileServiceCompleteSize`、`TestFileServiceCompleteContentTypeMismatch`、`TestFileServiceCompleteMagicMismatch`、`TestFileServiceCompleteImageDimension`
+- 转码：`TestWorkerRejectsNonVideoFile`、`TestWorkerRejectsTooLongVideo`、`TestWorkerMarksNoVideoStreamPermanent`、`TestWorkerSkipsPoisonMessage`
+- manifest：`TestFileServiceHLSManifestStatus`（queued/processing/failed/无工单）、`TestFileServiceHLSManifestRejectsIllegalLines`（绝对 URL、`../`、非 `seg_NNNNN.ts`、`URI=` 标签）、`TestUploadHandlerHLSManifestErrors`、`TestUploadHandlerHLSManifestIllegalLine`
+
+**并发**
+
+- 重复投递：`TestWorkerSkipsDuplicateMessage`；`ClaimJob` 0 行只提交 offset
+- 同时 complete：`TestFileServiceCompleteRaceLost`、`TestFileServiceCompleteVideoRaceLost`；0 行不删最终对象
+- 多 consumer：11 组 compose 起 2 个 worker，观察两个分区并行、同一 `file_id` 不被同时处理（`ClaimJob` 条件更新兜底）
+- 删除与转码竞争：转码中 `DELETE` 返回 409；ready 后删除清理原文件、`hls/` 前缀与转码行
+
+**异常/故障**
+
+- 上传：`TestFileServiceCompleteObjectMissing`、`TestFileServiceCompleteCopyFailure`、`TestFileServiceCompleteDBFailureRollback`、`TestFileServiceCompleteVideoDBFailure`
+- worker：`TestWorkerRetriesFFmpegFailure`（可重试 + 退避 outbox）、`TestWorkerCleansHLSWhenUploadFails`（清理 `hls/7/42/`）
+- relay：`cmd/outbox-relay` 测试覆盖发布失败保留行、`SKIP LOCKED` 不重复领取、stale 回收
+- 停机：`TestWorkerDoesNotFailJobDuringShutdown`（宽限到期不写 failed/MarkReady，留给 stale 回收）
+- 真实故障注入放 13 组：Kafka 停机时 complete 仍成功、broker 重启后 outbox 追平、ffmpeg 超时/磁盘不足
+
+**生命周期**
+
+- 迁移：`migrations` 包断言 5 → 6 up/down/up，新增 `files`/`video_transcodes`/`outbox` 与索引
+- 文件：`pending → ready/rejected → deleted`，janitor 清理过期 pending；`attached_at` 阻止删除
+- 转码：`queued → processing → ready/failed`，重试写未来 `available_at`，耗尽进 DLQ，stale lock 回收
+- 进程：worker SIGTERM 退出码 0（11 组 compose 验证）；relay 停止后未发布行下轮继续
+
+**数据量**
+
+- 100 MB 视频：13 组手工上传，确认 API RSS 不随文件大小增长（字节不经过 API）
+- 1M `files`/`outbox`/`video_transcodes` 行：脚本单独准备，`EXPLAIN (ANALYZE, BUFFERS)` 检查配额统计、outbox 领取、stale 回收的索引；不放进 `go test`
+- worker：转码后检查临时目录已删除、`hls/` 对象总数与 `output_bytes` 一致
+
+**安全**
+
+- IDOR：manifest 只有本人可读，他人 404（`TestUploadHandlerHLSManifestErrors`）
+- 路径穿越/注入：`TestFileServiceHLSManifestRejectsIllegalLines`；ffmpeg 用参数数组、不经 shell
+- 凭据：日志中不出现预签名 URL、Authorization、R2 密钥、Kafka 消息体；用 `grep -i 'X-Amz-Signature\|Authorization'` 抽查测试日志
+- 签名 URL：过期后 R2 返回 403；manifest 响应 `no-store`
 
 ### 迭代 4 — 用户体系
 

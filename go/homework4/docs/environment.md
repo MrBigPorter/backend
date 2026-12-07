@@ -67,7 +67,7 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 
 - 连接池：`db.New` 通过 `db.WithPool` 调用 `SetMaxOpenConns` / `SetMaxIdleConns` / `SetConnMaxLifetime` / `SetConnMaxIdleTime`，不设置时 `database/sql` 默认 `MaxOpenConns=0`（无上限），1000 并发就会打满 PostgreSQL 的 `max_connections`。超出上限的请求排队等待，等待超过请求超时则返回 504，而不是 `connection refused`
 - 启动校验：`db_max_open_conns >= 1`、`0 <= db_max_idle_conns <= db_max_open_conns`、`db_conn_max_lifetime > 0`、`db_conn_max_idle_time > 0`，非法值在连库前退出
-- 请求与后台任务校验：`request_timeout` 必须在 `(0, 10s)` 之间（10s 是优雅关闭的上限）；`view_flush_interval > 0`、`view_flush_timeout > 0`、`view_flush_batch_size > 0`、`log_queue_size > 0`
+- 请求与后台任务校验：`request_timeout` 必须在 `(0, 10s)` 之间（10s 是迭代 2 定下的保守上限，远小于 35s 的优雅关闭等待）；`view_flush_interval > 0`、`view_flush_timeout > 0`、`view_flush_batch_size > 0`、`log_queue_size > 0`
 - 缓存：`redis_addr` 为空表示禁用，启动时注入 `cache.Noop{}`；非空但 500ms 内 Ping 失败只 warn，服务照常启动。缓存只覆盖公开详情，key、TTL、失效与降级规则见 [architecture.md](architecture.md) §4.1
 - 缓存校验：`cache_ttl_seconds > 0`、`redis_db >= 0`；详情 TTL = `cache_ttl_seconds` + 0–15s 抖动，由 `PostService.detailTTL()` 计算，启动时经 `WithCacheTTL` 注入
 - 限流：只挂公开读接口与 `POST /login`、`POST /register`；同一 IP 共享令牌桶，`rate_limit_rps` 管平均速率、`rate_limit_burst` 管瞬时突发，`OPTIONS` 与 `/healthz` 不消耗令牌。超限返回 429/`42900` 并带 `Retry-After`，见 [errors.md](errors.md) §2.1
@@ -103,11 +103,12 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 | `UPLOAD_USER_QUOTA_BYTES` | `1073741824` | 每用户原始文件配额 1 GiB |
 | `UPLOAD_RATE_RPS` / `UPLOAD_RATE_BURST` | `1` / `10` | 上传接口按用户令牌桶 |
 
-- 启动校验：TTL 范围 `presign`/`file_url` 1m–1h、`pending` 1h–7d、`request_timeout` 5–60s；大小与数量必须为正；`avatar ≤ image ≤ video`；头像尺寸上限不大于通用图片；公开域名必须 https 且无尾斜杠。所有非法项用 `errors.Join` 一次报全
+- 启动校验：TTL 范围 `presign`/`file_url` 1m–1h、`pending` 1h–7d、`request_timeout` 5–60s；大小与数量必须为正；`avatar ≤ image ≤ video`；头像尺寸上限不大于通用图片；公开域名必须 https 且无尾斜杠。`upload_request_timeout` 还要满足「加 5s 余量 ≤ `WriteTimeout` 45s」且「≤ 优雅关闭等待 35s」，因此实际上限是 30s（`31s`/`45s` 启动失败）。所有非法项用 `errors.Join` 一次报全
 - R2 降级：`upload_enabled=false` → Disabled；`upload_enabled=true` 且 R2 字段**全空**时，`dev`/`test` 降级 Disabled 并 warn，`prod` 启动失败（`storage: upload_enabled=true 但 R2 配置为空`）；字段**部分缺失**时所有环境启动失败，错误列出缺少项（`storage: R2 配置不完整，缺少 ...`）
 - 生产必填：`UPLOAD_ENABLED=true` 时必须提供 `R2_ACCOUNT_ID`（或 `R2_ENDPOINT`）、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`、`R2_PRIVATE_BUCKET`、`R2_PUBLIC_BUCKET`、`R2_PUBLIC_BASE_URL`
 - 日志脱敏：只记 `request_id/file_id/user_id/purpose/size/status`；预签名 URL、`Authorization`、R2 access key/secret 绝不进日志
-- 上传组超时与 `WriteTimeout`/关闭等待的联动在 tasks 7.3 实现；当前 `server.go` 的 `WriteTimeout` 仍为 15s
+- 上传组中间件顺序：`RequireAuth` → `Timeout(UPLOAD_REQUEST_TIMEOUT=30s)` → 按 `user:<id>` 限流。超时必须由上传组自己挂：`context.WithTimeout` 只能收紧、不能延长父组 deadline，公开组的 3s 无法继承成 30s。上传组与公开组各用独立的 `RateLimiter` 实例，桶互不消耗，关闭时随 `deps.close` 一起 `Close`
+- HTTP 硬超时：`ReadHeaderTimeout=5s`、`ReadTimeout=10s`、`WriteTimeout=45s`、`IdleTimeout=60s`；SIGTERM 后优雅关闭最多等 35s。`WriteTimeout`/关闭等待与 `UPLOAD_REQUEST_TIMEOUT` 的预算校验见 §3.1 启动校验
 
 - 优先级：环境变量 > 配置文件（Viper `AutomaticEnv` + `SetEnvKeyReplacer(".", "_")`）
 - 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT` 覆盖 yaml，不把密钥写进文件；连接池用 `DB_MAX_OPEN_CONNS`、`DB_MAX_IDLE_CONNS`、`DB_CONN_MAX_LIFETIME`、`DB_CONN_MAX_IDLE_TIME`（如 `30m`）覆盖；请求与后台任务用 `REQUEST_TIMEOUT`、`VIEW_FLUSH_INTERVAL`、`VIEW_FLUSH_TIMEOUT`、`VIEW_FLUSH_BATCH_SIZE`、`LOG_QUEUE_SIZE` 覆盖；缓存用 `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB`、`CACHE_TTL_SECONDS` 覆盖；限流用 `RATE_LIMIT_ENABLED`、`RATE_LIMIT_RPS`、`RATE_LIMIT_BURST`、`RATE_LIMIT_IDLE_SECONDS` 覆盖

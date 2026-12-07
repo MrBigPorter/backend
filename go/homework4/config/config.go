@@ -10,6 +10,14 @@ import (
 	"github.com/spf13/viper"
 )
 
+// HTTP 服务器硬超时常量：配置校验与 internal/app 共用，避免两边数字漂移。
+// 上传组最长 30s，Write/Shutdown 都留 5s 给写响应与进程收尾。
+const (
+	HTTPWriteTimeout    = 45 * time.Second
+	HTTPShutdownTimeout = 35 * time.Second
+	UploadTimeoutMargin = 5 * time.Second
+)
+
 type Config struct {
 	// Env 决定加载哪个 yaml，也决定 gin 用 debug 还是 release。
 	// 唯一来源是 CONFIG_ENV，不从 yaml 读，避免两个来源打架。
@@ -78,6 +86,33 @@ type Config struct {
 	// 上传接口按用户限流，独立于公开接口的 IP 限流
 	UploadRateRPS   float64 `mapstructure:"upload_rate_rps"`
 	UploadRateBurst int     `mapstructure:"upload_rate_burst"`
+
+	// Kafka：outbox relay 与 worker 使用；API 进程不连 Kafka
+	KafkaBrokers            string        `mapstructure:"kafka_brokers"`              // 逗号分隔，如 "kafka:9092,kafka2:9092"
+	KafkaOutboxPollInterval time.Duration `mapstructure:"kafka_outbox_poll_interval"` // 多久看一次 outbox
+	KafkaOutboxBatch        int           `mapstructure:"kafka_outbox_batch"`         // 每批最多领多少行
+
+	// 转码任务：relay 回收与 worker 共用；API 不读
+	KafkaTranscodeTopic    string        `mapstructure:"kafka_transcode_topic"`
+	KafkaTranscodeDLQTopic string        `mapstructure:"kafka_transcode_dlq_topic"`
+	TranscodeStaleLock     time.Duration `mapstructure:"transcode_stale_lock"`      // processing 超过这么久视为 worker 已死
+	TranscodeSegmentURLTTL time.Duration `mapstructure:"transcode_segment_url_ttl"` // manifest 里 segment 签名 GET 的有效期（API 读取）
+
+	// 转码 worker：只有 cmd/transcode-worker 读取，API/relay 不用
+	TranscodeEnabled         bool          `mapstructure:"transcode_enabled"`
+	KafkaConsumerGroup       string        `mapstructure:"kafka_consumer_group"`
+	KafkaMaxPollInterval     time.Duration `mapstructure:"kafka_max_poll_interval"` // 必须 > transcode_job_timeout
+	TranscodeWorkers         int           `mapstructure:"transcode_workers"`       // consumer 数量，1-8
+	TranscodeMaxAttempts     int           `mapstructure:"transcode_max_attempts"`
+	TranscodeJobTimeout      time.Duration `mapstructure:"transcode_job_timeout"`
+	TranscodeShutdownTimeout time.Duration `mapstructure:"transcode_shutdown_timeout"`
+	TranscodeFFmpegPath      string        `mapstructure:"transcode_ffmpeg_path"`
+	TranscodeFFprobePath     string        `mapstructure:"transcode_ffprobe_path"`
+	TranscodeMaxDuration     time.Duration `mapstructure:"transcode_max_duration"`
+	TranscodeSegmentSeconds  int           `mapstructure:"transcode_segment_seconds"`
+	TranscodeMaxHeight       int           `mapstructure:"transcode_max_height"`
+	TranscodeFFmpegThreads   int           `mapstructure:"transcode_ffmpeg_threads"`
+	TranscodeRetryBackoff    string        `mapstructure:"transcode_retry_backoff"` // 逗号分隔，如 "1m,5m,15m"
 }
 
 func Load() (*Config, error) {
@@ -172,6 +207,31 @@ func Load() (*Config, error) {
 	v.SetDefault("upload_rate_rps", 1.0)
 	v.SetDefault("upload_rate_burst", 10)
 
+	// Kafka：本机 compose 的 kafka:9092；relay 才用，API 不连
+	v.SetDefault("kafka_brokers", "localhost:9092")
+	v.SetDefault("kafka_outbox_poll_interval", "1s")
+	v.SetDefault("kafka_outbox_batch", 100)
+	v.SetDefault("kafka_transcode_topic", "video.transcode.jobs")
+	v.SetDefault("kafka_transcode_dlq_topic", "video.transcode.dlq")
+	v.SetDefault("transcode_stale_lock", "35m")
+	v.SetDefault("transcode_segment_url_ttl", "6h")
+
+	// 转码 worker 默认值；与 design.md「Kafka / HLS 配置」表一致。
+	v.SetDefault("transcode_enabled", true)
+	v.SetDefault("kafka_consumer_group", "transcode-workers")
+	v.SetDefault("kafka_max_poll_interval", "40m")
+	v.SetDefault("transcode_workers", 2)
+	v.SetDefault("transcode_max_attempts", 3)
+	v.SetDefault("transcode_job_timeout", "30m")
+	v.SetDefault("transcode_shutdown_timeout", "30s")
+	v.SetDefault("transcode_ffmpeg_path", "ffmpeg")
+	v.SetDefault("transcode_ffprobe_path", "ffprobe")
+	v.SetDefault("transcode_max_duration", "2h")
+	v.SetDefault("transcode_segment_seconds", 6)
+	v.SetDefault("transcode_max_height", 720)
+	v.SetDefault("transcode_ffmpeg_threads", 2)
+	v.SetDefault("transcode_retry_backoff", "1m,5m,15m")
+
 	// 3. 环境变量覆盖：DATABASE_URL 对应 database_url
 	v.AutomaticEnv()
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
@@ -211,7 +271,7 @@ func Load() (*Config, error) {
 
 	// 请求超时与后台任务参数
 	if cfg.RequestTimeout <= 0 || cfg.RequestTimeout >= 10*time.Second {
-		// 10s 是优雅关闭等待时间；15s 的 HTTP WriteTimeout 更宽松，10s 校验已覆盖。
+		// 35s 优雅关闭等待、45s HTTP WriteTimeout 都远大于 10s，10s 校验已覆盖。
 		return nil, fmt.Errorf("request_timeout 必须在 (0, 10s) 之间，当前 %s", cfg.RequestTimeout)
 	}
 	if cfg.ViewFlushInterval <= 0 {
@@ -252,6 +312,36 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	// Kafka：空地址等于永远连不上，启动期直接拒绝。
+	if len(cfg.KafkaBrokerList()) == 0 {
+		return nil, errors.New("kafka_brokers 不能为空")
+	}
+	if cfg.KafkaOutboxPollInterval <= 0 {
+		return nil, fmt.Errorf("kafka_outbox_poll_interval 必须大于 0，当前 %s", cfg.KafkaOutboxPollInterval)
+	}
+	if cfg.KafkaOutboxBatch < 1 || cfg.KafkaOutboxBatch > 1000 {
+		return nil, fmt.Errorf("kafka_outbox_batch 必须在 1-1000 之间，当前 %d", cfg.KafkaOutboxBatch)
+	}
+	if strings.TrimSpace(cfg.KafkaTranscodeTopic) == "" {
+		return nil, errors.New("kafka_transcode_topic 不能为空")
+	}
+	if strings.TrimSpace(cfg.KafkaTranscodeDLQTopic) == "" {
+		return nil, errors.New("kafka_transcode_dlq_topic 不能为空")
+	}
+	// 必须明显大于单任务超时（默认 30m），否则正常转码会被误回收。
+	if cfg.TranscodeStaleLock < time.Minute {
+		return nil, fmt.Errorf("transcode_stale_lock 至少 1m，当前 %s", cfg.TranscodeStaleLock)
+	}
+	if cfg.TranscodeStaleLock <= cfg.TranscodeJobTimeout {
+		return nil, fmt.Errorf("transcode_stale_lock 必须大于 transcode_job_timeout，当前 %s <= %s",
+			cfg.TranscodeStaleLock, cfg.TranscodeJobTimeout)
+	}
+
+	// 转码 worker 的数值与交叉校验；一次报全，和 validateUpload 同一套路。
+	if err := cfg.validateTranscode(); err != nil {
+		return nil, err
+	}
+
 	// prod 的 yaml 里 database_url 是空字符串，会覆盖上面的默认值；
 	// 不注入 DATABASE_URL 时以前要到 db.New 才失败。TrimSpace 兼顾纯空白。
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
@@ -271,4 +361,42 @@ func Load() (*Config, error) {
 
 	return &cfg, nil
 
+}
+
+// KafkaBrokerList 把逗号分隔的地址拆成列表。
+// 不用 []string 字段是因为环境变量只能传字符串，viper 不会自动按逗号拆。
+func (c *Config) KafkaBrokerList() []string {
+	parts := strings.Split(c.KafkaBrokers, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// TranscodeRetrySchedule 把 "1m,5m,15m" 解析成重试间隔。
+// 第 N 次失败用第 N 个间隔；不够长时沿用最后一个，避免越界。
+func (c *Config) TranscodeRetrySchedule() ([]time.Duration, error) {
+	parts := strings.Split(c.TranscodeRetryBackoff, ",")
+	out := make([]time.Duration, 0, len(parts))
+	for _, p := range parts {
+		s := strings.TrimSpace(p)
+		if s == "" {
+			continue
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return nil, fmt.Errorf("transcode_retry_backoff 中的 %q 不是合法时长: %w", s, err)
+		}
+		if d <= 0 {
+			return nil, fmt.Errorf("transcode_retry_backoff 必须大于 0，当前 %q", s)
+		}
+		out = append(out, d)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("transcode_retry_backoff 不能为空")
+	}
+	return out, nil
 }

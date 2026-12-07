@@ -5,6 +5,7 @@ package repository_test
 //	type FileRepository interface {
 //	    CreatePending(ctx context.Context, file *models.File) error
 //	    FindByIDAndUser(ctx context.Context, id, userID uint) (*models.File, error)
+//	    FindTranscodeByFileID(ctx context.Context, id, userID uint) (*models.VideoTranscode, error)
 //	    CompleteIfPending(ctx context.Context, id, userID uint, updates map[string]any) (int64, error)
 //	    DeleteIfUnused(ctx context.Context, id, userID uint) (int64, error)
 //	    SumQuotaBytes(ctx context.Context, userID uint) (int64, error)
@@ -480,6 +481,96 @@ func TestFileRepositoryClaimExpiredPending(t *testing.T) {
 	}
 }
 
+// 1 万条过期行下只取固定 batch：内存占用是 O(limit)，不是 O(表大小)。
+func TestFileRepositoryClaimExpiredPendingTenThousand(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+
+	alice := createUser(t, conn, "claim-10k-alice")
+	expired := time.Now().Add(-time.Minute)
+
+	const total = 10000
+	files := make([]models.File, 0, total)
+	for i := 0; i < total; i++ {
+		n := fileKeySeq.Add(1)
+		files = append(files, models.File{
+			UserID:       alice.ID,
+			Purpose:      models.FilePurposeAttachment,
+			Status:       models.FileStatusPending,
+			IncomingKey:  fmt.Sprintf("incoming/%d/%d", alice.ID, n),
+			FinalBucket:  "blog-private",
+			FinalKey:     fmt.Sprintf("files/%d/%d", alice.ID, n),
+			OriginalName: "demo.mp4",
+			ContentType:  "video/mp4",
+			SizeBytes:    1024,
+			ExpiresAt:    &expired,
+		})
+	}
+	if err := conn.CreateInBatches(files, 500).Error; err != nil {
+		t.Fatalf("批量造 1 万条失败: %v", err)
+	}
+
+	claimed, err := repo.ClaimExpiredPending(context.Background(), time.Now(), 100)
+	if err != nil {
+		t.Fatalf("ClaimExpiredPending 失败: %v", err)
+	}
+	if len(claimed) != 100 {
+		t.Fatalf("领取 %d 条, 期望固定 batch 100 条", len(claimed))
+	}
+	// 同一 expires_at 下按 id 递增推进，避免每轮重复取同一批。
+	for i := 1; i < len(claimed); i++ {
+		if claimed[i].ID <= claimed[i-1].ID {
+			t.Fatalf("第 %d 条 id=%d 未递增（前一条 %d）", i, claimed[i].ID, claimed[i-1].ID)
+		}
+	}
+}
+
+func TestFileRepositoryRejectIfPending(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+
+	alice := createUser(t, conn, "reject-alice")
+	expired := time.Now().Add(-time.Minute)
+	pending := mustCreateFile(t, conn, alice.ID, withFileExpiresAt(expired))
+	ready := mustCreateFile(t, conn, alice.ID, withFileExpiresAt(expired), withFileStatus(models.FileStatusReady))
+
+	// pending 行：条件更新命中 1 行，status 变 rejected、expires_at 清空。
+	rows, err := repo.RejectIfPending(context.Background(), pending.ID)
+	if err != nil {
+		t.Fatalf("RejectIfPending 失败: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("RejectIfPending 命中 %d 行, 期望 1 行", rows)
+	}
+
+	var got models.File
+	if err := conn.First(&got, pending.ID).Error; err != nil {
+		t.Fatalf("读取文件失败: %v", err)
+	}
+	if got.Status != models.FileStatusRejected {
+		t.Fatalf("status = %q, 期望 rejected", got.Status)
+	}
+	if got.ExpiresAt != nil {
+		t.Fatalf("expires_at = %v, 期望 NULL", got.ExpiresAt)
+	}
+
+	// 已 ready 的行不会被误改，返回 0 行。
+	rows, err = repo.RejectIfPending(context.Background(), ready.ID)
+	if err != nil {
+		t.Fatalf("RejectIfPending(ready) 失败: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("RejectIfPending(ready) 命中 %d 行, 期望 0 行", rows)
+	}
+	got = models.File{}
+	if err := conn.First(&got, ready.ID).Error; err != nil {
+		t.Fatalf("读取文件失败: %v", err)
+	}
+	if got.Status != models.FileStatusReady {
+		t.Fatalf("ready 行被改成 %q", got.Status)
+	}
+}
+
 func TestFileRepositoryCreateOutbox(t *testing.T) {
 	_, conn := newTestEnv(t)
 	repo := repository.NewFileRepository(conn)
@@ -550,4 +641,174 @@ func TestFileRepositoryCreateOutbox(t *testing.T) {
 			t.Fatalf("回滚后仍有 %d 条 outbox", count)
 		}
 	})
+}
+
+func videoUpdates() map[string]any {
+	return map[string]any{
+		"status":     models.FileStatusReady,
+		"size_bytes": int64(2048),
+		"expires_at": nil,
+	}
+}
+
+func videoJob() *models.VideoTranscode {
+	return &models.VideoTranscode{
+		Status:      models.TranscodeStatusQueued,
+		MaxAttempts: 3,
+		NextRunAt:   time.Now(),
+	}
+}
+
+func videoOutbox(fileID uint, payload []byte) *models.Outbox {
+	return &models.Outbox{
+		Topic:        "video.transcode.jobs",
+		PartitionKey: fmt.Sprintf("%d", fileID),
+		Payload:      payload,
+		AvailableAt:  time.Now(),
+	}
+}
+
+// TestFileRepositoryCompleteVideoIfPending 验证三张表在同一个事务里落库。
+func TestFileRepositoryCompleteVideoIfPending(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+	owner := createUser(t, conn, "video-owner")
+	file := mustCreateFile(t, conn, owner.ID)
+
+	job := videoJob()
+	outbox := videoOutbox(file.ID, []byte(`{"file_id":1,"attempt":1}`))
+	rows, err := repo.CompleteVideoIfPending(context.Background(), file.ID, owner.ID,
+		videoUpdates(), job, outbox)
+	if err != nil {
+		t.Fatalf("CompleteVideoIfPending 失败: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("rows = %d，期望 1", rows)
+	}
+	if job.ID == 0 {
+		t.Fatal("job.ID 未回填")
+	}
+
+	got := mustFindFile(t, conn, file.ID)
+	if got.Status != models.FileStatusReady {
+		t.Fatalf("files.status = %q，期望 ready", got.Status)
+	}
+
+	var jobRow models.VideoTranscode
+	if err := conn.Where("file_id = ?", file.ID).First(&jobRow).Error; err != nil {
+		t.Fatalf("读取转码工单失败: %v", err)
+	}
+	if jobRow.Status != models.TranscodeStatusQueued {
+		t.Fatalf("工单 status = %q，期望 queued", jobRow.Status)
+	}
+	if jobRow.Attempts != 0 || jobRow.MaxAttempts != 3 {
+		t.Fatalf("attempts/max = %d/%d，期望 0/3", jobRow.Attempts, jobRow.MaxAttempts)
+	}
+
+	var ob models.Outbox
+	if err := conn.First(&ob, outbox.ID).Error; err != nil {
+		t.Fatalf("读取 outbox 失败: %v", err)
+	}
+	if ob.PublishedAt != nil {
+		t.Fatalf("published_at = %v，期望 NULL", ob.PublishedAt)
+	}
+	if ob.PartitionKey != fmt.Sprintf("%d", file.ID) {
+		t.Fatalf("partition_key = %q", ob.PartitionKey)
+	}
+}
+
+// TestFileRepositoryCompleteVideoRollback outbox 插入失败时 files 和工单都要回滚。
+func TestFileRepositoryCompleteVideoRollback(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+	owner := createUser(t, conn, "video-rollback")
+	file := mustCreateFile(t, conn, owner.ID)
+
+	// jsonb 列收到非法 JSON 会报错，用来注入事务失败。
+	outbox := videoOutbox(file.ID, []byte(`not-json`))
+	rows, err := repo.CompleteVideoIfPending(context.Background(), file.ID, owner.ID,
+		videoUpdates(), videoJob(), outbox)
+	if err == nil {
+		t.Fatal("期望 outbox 插入失败")
+	}
+	if rows != 0 {
+		t.Fatalf("rows = %d，期望 0", rows)
+	}
+
+	got := mustFindFile(t, conn, file.ID)
+	if got.Status != models.FileStatusPending {
+		t.Fatalf("files.status = %q，期望回滚为 pending", got.Status)
+	}
+
+	var jobCount int64
+	if err := conn.Model(&models.VideoTranscode{}).Where("file_id = ?", file.ID).Count(&jobCount).Error; err != nil {
+		t.Fatalf("统计工单失败: %v", err)
+	}
+	if jobCount != 0 {
+		t.Fatalf("回滚后仍有 %d 条工单", jobCount)
+	}
+
+	var outboxCount int64
+	if err := conn.Model(&models.Outbox{}).Where("partition_key = ?", fmt.Sprintf("%d", file.ID)).Count(&outboxCount).Error; err != nil {
+		t.Fatalf("统计 outbox 失败: %v", err)
+	}
+	if outboxCount != 0 {
+		t.Fatalf("回滚后仍有 %d 条 outbox", outboxCount)
+	}
+}
+
+// TestFileRepositoryCompleteVideoRaceLost 状态已变时 0 行，不写工单和 outbox。
+func TestFileRepositoryCompleteVideoRaceLost(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+	owner := createUser(t, conn, "video-race")
+	file := mustCreateFile(t, conn, owner.ID, withFileStatus(models.FileStatusReady))
+
+	rows, err := repo.CompleteVideoIfPending(context.Background(), file.ID, owner.ID,
+		videoUpdates(), videoJob(), videoOutbox(file.ID, []byte(`{"file_id":1}`)))
+	if err != nil {
+		t.Fatalf("CompleteVideoIfPending 失败: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("rows = %d，期望 0", rows)
+	}
+
+	var jobCount, outboxCount int64
+	if err := conn.Model(&models.VideoTranscode{}).Where("file_id = ?", file.ID).Count(&jobCount).Error; err != nil {
+		t.Fatalf("统计工单失败: %v", err)
+	}
+	if err := conn.Model(&models.Outbox{}).Where("partition_key = ?", fmt.Sprintf("%d", file.ID)).Count(&outboxCount).Error; err != nil {
+		t.Fatalf("统计 outbox 失败: %v", err)
+	}
+	if jobCount != 0 || outboxCount != 0 {
+		t.Fatalf("0 行时不应写工单/outbox，实际 %d/%d", jobCount, outboxCount)
+	}
+}
+
+// TestFileRepositoryFindTranscodeByFileID 验证按 file_id + user_id 单行查询与哨兵。
+func TestFileRepositoryFindTranscodeByFileID(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+	owner := createUser(t, conn, "transcode-reader")
+	other := createUser(t, conn, "transcode-other")
+	file := mustCreateFile(t, conn, owner.ID)
+	mustCreateTranscode(t, conn, file.ID, models.TranscodeStatusProcessing)
+
+	job, err := repo.FindTranscodeByFileID(context.Background(), file.ID, owner.ID)
+	if err != nil {
+		t.Fatalf("查询工单失败: %v", err)
+	}
+	if job.FileID != file.ID || job.Status != models.TranscodeStatusProcessing {
+		t.Fatalf("工单 = file_id %d status %q", job.FileID, job.Status)
+	}
+
+	// 工单存在，但调用者不是文件主人 → 同样 ErrNotFound，不泄露存在性。
+	if _, err := repo.FindTranscodeByFileID(context.Background(), file.ID, other.ID); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("他人查询错误 = %v，期望 ErrNotFound", err)
+	}
+
+	// 主人查询一个没有工单的文件 → ErrNotFound。
+	if _, err := repo.FindTranscodeByFileID(context.Background(), file.ID+1000, owner.ID); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("无工单错误 = %v，期望 ErrNotFound", err)
+	}
 }

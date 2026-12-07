@@ -74,14 +74,23 @@ func (m *RateLimiter) allow(ip string) (bool, time.Duration) {
 
 // Middleware 按客户端 IP 限流；超限时返回 429，并告诉客户端多久后重试。
 func (m *RateLimiter) Middleware() gin.HandlerFunc {
+	return m.limit(func(ctx *gin.Context) string { return ctx.ClientIP() })
+}
+
+// MiddlewareWithKey 按 keyOf 返回的字符串限流；超限同样返回 429 + Retry-After。
+func (m *RateLimiter) MiddlewareWithKey(keyOf func(*gin.Context) string) gin.HandlerFunc {
+	return m.limit(keyOf) // key 由调用方给
+}
+
+// limit 是两种入口共用的实现：按 keyOf 找桶，再取令牌。
+func (m *RateLimiter) limit(keyOf func(*gin.Context) string) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		// 预检请求不消耗令牌，避免浏览器跨域预检被 429。
 		if ctx.Request.Method == http.MethodOptions {
 			ctx.Next()
 			return
 		}
-
-		ok, wait := m.allow(ctx.ClientIP())
+		ok, wait := m.allow(keyOf(ctx))
 		if ok {
 			ctx.Next()
 			return

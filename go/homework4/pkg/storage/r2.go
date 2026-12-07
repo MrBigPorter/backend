@@ -2,13 +2,16 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -100,7 +103,7 @@ func (r *R2) Head(ctx context.Context, bucket, key string) (ObjectInfo, error) {
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return ObjectInfo{}, fmt.Errorf("storage: head %s/%s: %w", bucket, key, err)
+		return ObjectInfo{}, mapS3Error(err, "head", bucket, key)
 	}
 	return ObjectInfo{
 		Size:        aws.ToInt64(out.ContentLength),
@@ -179,7 +182,7 @@ func (r *R2) GetRange(ctx context.Context, bucket, key string, offset, length in
 		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", offset, end)),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("storage: range %s/%s: %w", bucket, key, err)
+		return nil, mapS3Error(err, "range", bucket, key)
 	}
 	defer out.Body.Close()
 
@@ -198,6 +201,22 @@ func (r *R2) GetObject(ctx context.Context, bucket, key string) (io.ReadCloser, 
 	return out.Body, nil
 }
 
+// PutObject 把 body 写成一个对象。body 必须正好是 size 字节：
+// S3 的 ContentLength 是签名/传输的一部分，对不上会直接报错。
+func (r *R2) PutObject(ctx context.Context, bucket, key string, body io.Reader, size int64, contentType string) error {
+	_, err := r.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:        aws.String(bucket),
+		Key:           aws.String(key),
+		Body:          body,
+		ContentLength: aws.Int64(size),
+		ContentType:   aws.String(contentType),
+	})
+	if err != nil {
+		return fmt.Errorf("storage: put %s/%s: %w", bucket, key, err)
+	}
+	return nil
+}
+
 func (r *R2) GetObjectText(ctx context.Context, bucket, key string) (string, error) {
 	body, err := r.GetObject(ctx, bucket, key)
 	if err != nil {
@@ -210,4 +229,13 @@ func (r *R2) GetObjectText(ctx context.Context, bucket, key string) (string, err
 		return "", fmt.Errorf("storage: read %s/%s: %w", bucket, key, err)
 	}
 	return string(data), nil
+}
+
+// mapS3Error 把 SDK 错误转成 storage 哨兵；目前只区分 404，其余保留原始错误链。
+func mapS3Error(err error, op, bucket, key string) error {
+	var respErr *awshttp.ResponseError
+	if errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusNotFound {
+		return fmt.Errorf("%w: %s %s/%s", ErrNotFound, op, bucket, key)
+	}
+	return fmt.Errorf("storage: %s %s/%s: %w", op, bucket, key, err)
 }

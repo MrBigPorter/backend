@@ -44,6 +44,10 @@ func (Disabled) GetObject(context.Context, string, string) (io.ReadCloser, error
 	return nil, ErrDisabled
 }
 
+func (Disabled) PutObject(context.Context, string, string, io.Reader, int64, string) error {
+	return ErrDisabled
+}
+
 func (Disabled) GetObjectText(context.Context, string, string) (string, error) {
 	return "", ErrDisabled
 }

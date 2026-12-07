@@ -7,14 +7,14 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"blog/config"
 )
 
 const (
-	readHeaderTimeout      = 5 * time.Second  // 防 Slowloris：头没读完就挂着
-	readTimeout            = 10 * time.Second // 整个请求（含 body）读完的上限
-	writeTimeout           = 15 * time.Second // 从读完请求到写完响应的上限
-	idleTimeout            = 60 * time.Second // keep-alive 空闲连接
-	defaultShutdownTimeout = 10 * time.Second // 等在途请求的上限
+	readHeaderTimeout = 5 * time.Second  // 防 Slowloris：头没读完就挂着
+	readTimeout       = 10 * time.Second // 整个请求（含 body）读完的上限
+	idleTimeout       = 60 * time.Second // keep-alive 空闲连接
 )
 
 func newServer(addr string, handler http.Handler) *http.Server {
@@ -23,7 +23,7 @@ func newServer(addr string, handler http.Handler) *http.Server {
 		Handler:           handler,
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,
-		WriteTimeout:      writeTimeout,
+		WriteTimeout:      config.HTTPWriteTimeout,
 		IdleTimeout:       idleTimeout,
 	}
 }

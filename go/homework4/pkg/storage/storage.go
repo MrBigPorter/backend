@@ -12,6 +12,9 @@ import (
 // ErrDisabled 表示上传功能未启用。上层据此返回 503，而不是把内部错误透传。
 var ErrDisabled = errors.New("storage: upload disabled")
 
+// ErrNotFound 表示对象不存在。上层据此区分“还没上传”和真正的存储故障。
+var ErrNotFound = errors.New("storage: object not found")
+
 // Store 是上传链路需要的对象存储能力。
 //
 // 对象存储没有目录：key 是扁平字符串，incoming/、files/、hls/ 只是前缀，
@@ -43,6 +46,10 @@ type Store interface {
 	// GetObject 以流式方式读取整个对象，供转码 worker 下载原视频。
 	// 调用方负责 Close。
 	GetObject(ctx context.Context, bucket, key string) (io.ReadCloser, error)
+
+	// PutObject 由服务端直接写入对象，供转码 worker 上传 HLS 切片与 manifest。
+	// 客户端上传仍走 PresignPut；这个方法只给可信的内部进程用。
+	PutObject(ctx context.Context, bucket, key string, body io.Reader, size int64, contentType string) error
 
 	// GetObjectText 读取小文本对象，用于 HLS manifest。
 	GetObjectText(ctx context.Context, bucket, key string) (string, error)

@@ -6,3 +6,6 @@ import "errors"
 // repository 只翻译 gorm.ErrRecordNotFound；唯一键/外键错误保持原样，
 // 让 service 继续用 constraint name 区分具体冲突。
 var ErrNotFound = errors.New("repository: not found")
+
+// ErrFileInUse 表示文件正被使用（已绑定头像）或正在转码，不能删除。
+var ErrFileInUse = errors.New("repository: file in use")

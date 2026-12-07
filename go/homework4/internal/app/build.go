@@ -17,6 +17,7 @@ import (
 	"blog/pkg/cache"
 	"blog/pkg/counter"
 	"blog/pkg/logqueue"
+	"blog/pkg/storage"
 	"blog/repository"
 	"blog/router"
 	"blog/service"
@@ -26,14 +27,16 @@ import (
 
 // deps 是启动后要一直持有的东西：Run 用它起服务、关库。
 type deps struct {
-	db          *gorm.DB
-	sqlDB       *sql.DB
-	handler     http.Handler
-	logQueue    *logqueue.Queue // 访问日志异步队列；nil 表示同步写
-	postSvc     *service.PostService
-	cacheStore  cache.Store
-	rateLimiter *middleware.RateLimiter // nil 表示限流关闭
-	drainOnce   sync.Once               // 访问日志只排空一次
+	db                *gorm.DB
+	sqlDB             *sql.DB
+	handler           http.Handler
+	logQueue          *logqueue.Queue // 访问日志异步队列；nil 表示同步写
+	postSvc           *service.PostService
+	cacheStore        cache.Store
+	rateLimiter       *middleware.RateLimiter // 公开 IP 限流；nil 表示限流关闭
+	uploadRateLimiter *middleware.RateLimiter // 上传按用户限流；nil 表示未启用
+	janitor           *service.FileJanitor    // 过期 pending 清理；nil 表示上传未启用
+	drainOnce         sync.Once               // 访问日志只排空一次
 }
 
 // build 从配置开始完成连库、结构检查和全部装配。
@@ -104,6 +107,14 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 			time.Duration(cfg.RateLimitIdleSeconds)*time.Second,
 		)
 	}
+	// 上传按用户限流使用独立实例，与公开 IP 限流的桶互不影响。
+	if cfg.UploadEnabled {
+		d.uploadRateLimiter = middleware.NewRateLimiter(
+			cfg.UploadRateRPS,
+			cfg.UploadRateBurst,
+			time.Duration(cfg.RateLimitIdleSeconds)*time.Second,
+		)
+	}
 
 	healthHandler := handlers.NewHealthHandler(sqlDB)
 
@@ -135,10 +146,55 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 	commentSvc := service.NewCommentService(commentRepo, postRepo)
 	commentHandler := handlers.NewCommentHandler(commentSvc)
 
+	// 对象存储：upload_enabled=false 或 dev/test 未配置 R2 时注入 Disabled，
+	// 上传接口据此返回 503；prod 配置缺失会在 storage.New 直接失败。
+	store, err := storage.New(storage.Options{
+		Env:             cfg.Env,
+		Enabled:         cfg.UploadEnabled,
+		AccountID:       cfg.R2AccountID,
+		Endpoint:        cfg.R2Endpoint,
+		Region:          cfg.R2Region,
+		AccessKeyID:     cfg.R2AccessKeyID,
+		SecretAccessKey: cfg.R2SecretAccessKey,
+		PrivateBucket:   cfg.R2PrivateBucket,
+		PublicBucket:    cfg.R2PublicBucket,
+		PublicBaseURL:   cfg.R2PublicBaseURL,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("初始化对象存储失败: %w", err)
+	}
+
+	fileRepo := repository.NewFileRepository(dbConn)
+	fileSvc := service.NewFileService(fileRepo, store, service.FileServiceOptions{
+		PrivateBucket:      cfg.R2PrivateBucket,
+		PublicBucket:       cfg.R2PublicBucket,
+		PublicBaseURL:      cfg.R2PublicBaseURL,
+		PresignTTL:         cfg.UploadPresignTTL,
+		PresignTTLVideo:    cfg.UploadPresignTTLVideo,
+		PendingTTL:         cfg.UploadPendingTTL,
+		FileURLTTL:         cfg.UploadFileURLTTL,
+		SegmentURLTTL:      cfg.TranscodeSegmentURLTTL,
+		MaxPendingPerUser:  cfg.UploadMaxPendingPerUser,
+		UserQuotaBytes:     cfg.UploadUserQuotaBytes,
+		AvatarMaxBytes:     cfg.UploadAvatarMaxBytes,
+		ImageMaxBytes:      cfg.UploadImageMaxBytes,
+		VideoMaxBytes:      cfg.UploadVideoMaxBytes,
+		DocumentMaxBytes:   cfg.UploadDocumentMaxBytes,
+		AvatarMaxDimension: cfg.UploadAvatarMaxDimension,
+		ImageMaxDimension:  cfg.UploadImageMaxDimension,
+	})
+	uploadHandler := handlers.NewUploadHandler(fileSvc)
+
+	// 上传关闭时没有 pending 行，也没有桶可删，不启动 janitor。
+	if cfg.UploadEnabled {
+		d.janitor = service.NewFileJanitor(fileRepo, store, cfg.R2PrivateBucket, log, 100)
+	}
+
 	routerOpts := []router.Option{
 		router.WithLogger(log),
 		router.WithEnv(cfg.Env),
 		router.WithRequestTimeout(cfg.RequestTimeout),
+		router.WithUploadTimeout(cfg.UploadRequestTimeout),
 		// 队列经 router 传给 AccessLog：2xx/4xx 入队异步写，
 		// 5xx（含 panic 转 500）仍由请求线程同步写，不经过队列。
 		router.WithLogQueue(logQueue),
@@ -147,12 +203,17 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 	if d.rateLimiter != nil {
 		routerOpts = append(routerOpts, router.WithRateLimiter(d.rateLimiter))
 	}
+	// 上传组按 user:<id> 限流，使用独立实例。
+	if d.uploadRateLimiter != nil {
+		routerOpts = append(routerOpts, router.WithUploadRateLimiter(d.uploadRateLimiter))
+	}
 
 	d.handler = router.New(
 		router.Handlers{
 			Auth:    authHandler,
 			Post:    postHandler,
 			Comment: commentHandler,
+			Upload:  uploadHandler,
 			Health:  healthHandler,
 		},
 		dbConn,
@@ -191,6 +252,9 @@ func (d *deps) close(log *slog.Logger) {
 	d.drainLogs(log)
 	if d.rateLimiter != nil {
 		d.rateLimiter.Close()
+	}
+	if d.uploadRateLimiter != nil {
+		d.uploadRateLimiter.Close()
 	}
 	if d.cacheStore != nil {
 		if err := d.cacheStore.Close(); err != nil {

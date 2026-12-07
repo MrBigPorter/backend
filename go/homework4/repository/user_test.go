@@ -67,6 +67,11 @@ func newTestEnv(t *testing.T) (repository.UserRepository, *gorm.DB) {
 	}
 	t.Cleanup(func() {
 		conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE")
+		// 每个用例都会新建连接池；不关的话，整包几十个用例会把
+		// Postgres 的 max_connections（默认 100）耗尽，并行跑其他包时连不上。
+		if sqlDB, err := conn.DB(); err == nil {
+			sqlDB.Close()
+		}
 	})
 
 	return repository.NewUserRepository(conn), conn

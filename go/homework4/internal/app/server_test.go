@@ -28,7 +28,7 @@ func TestNewServerPreservesTimeouts(t *testing.T) {
 	}{
 		{"ReadHeaderTimeout", srv.ReadHeaderTimeout, 5 * time.Second},
 		{"ReadTimeout", srv.ReadTimeout, 10 * time.Second},
-		{"WriteTimeout", srv.WriteTimeout, 15 * time.Second},
+		{"WriteTimeout", srv.WriteTimeout, 45 * time.Second},
 		{"IdleTimeout", srv.IdleTimeout, 60 * time.Second},
 	}
 	for _, c := range cases {
