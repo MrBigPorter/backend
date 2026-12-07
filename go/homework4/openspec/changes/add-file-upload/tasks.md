@@ -23,6 +23,9 @@
 - [x] 3.3 实现条件删除：同时检查 `deleted_at IS NULL`、`attached_at IS NULL`、无 queued/processing 转码。验证：已绑定、转码中、已删除三种情况分别命中 0 行并可区分原因。**仓储返回 0 行；对外 404/409 的原因映射在 6.3。**
 - [x] 3.4 实现配额与 pending 计数：`SUM(size_bytes)` 只统计 pending+ready，按用户过滤。验证：插入混合状态数据后统计值与预期一致。
 - [x] 3.5 实现 outbox 写入 helper，供 complete 与 worker 复用。验证：单测断言 topic、key、payload、available_at。
+- [ ] 3.6 配额检查与 pending 写入原子化：`CountPending`/`SumQuotaBytes`/`CreatePending` 放进同一事务，插入前 `SELECT ... FOR UPDATE` 锁用户行或加数据库约束兜底，避免并发 presign 突破 pending 上限与总配额。验证：`TEST_DATABASE_URL=... go test -race ./repository -run TestFileRepositoryPresignQuotaConcurrent`（50 轮并发 presign，最终 pending 数与字节数都不超限）。
+- [ ] 3.7 complete 与 delete 竞争收尾：`DeleteIfUnused` 增加 `status IN ('pending','ready')` 条件；complete 发现行已被删时删除自己刚复制出的 final 对象，避免无主残留。验证：真库并发用例交替执行 complete/delete，断言 DB 无行时桶里也没有 `files/`/`avatars/` 残留对象。
+- [ ] 3.8 janitor 原子领取：`ClaimExpiredPending` 的 `FOR UPDATE SKIP LOCKED` 必须在事务内执行（仓储提供事务包装或把 claim+处理收进同一 tx），否则多 API 副本会领到同一批。验证：两个 janitor 并发 `RunOnce`，每个过期行只被标记一次、暂存对象删除调用不重复计入。
 
 ## 4. 预签名上传接口
 
@@ -40,6 +43,10 @@
 - [x] 5.5 实现 rejected 路径：过期先标 rejected 并删暂存；校验失败标 rejected。验证：`TestFileServiceCompleteExpired` 断言标 rejected + 删暂存 + `ErrInvalidStatus`；`TestFileServiceCompleteMagicMismatch` / `ContentTypeMismatch` / `ImageDimension` / `Size` 断言各自错误与 rejected。
 - [x] 5.6 视频 complete 在同一事务写 `files`、`video_transcodes`、`outbox`。验证：`TestFileRepositoryCompleteVideoRollback` 用非法 JSON 触发 outbox 失败，断言 files 仍 pending 且两张表 0 行；`TestFileRepositoryCompleteVideoIfPending` 断言三行落库；`TestFileServiceCompleteVideoEnqueues` 断言 topic/key/payload 与 `hls_status=queued`。
 - [x] 5.7 更新 `docs/api.md` 的 complete 响应、错误映射与幂等语义。验证：文档已补「完成确认（已实现）」；`go test ./handlers -run TestUploadHandlerComplete` 覆盖 200 元数据、重复 complete 幂等（不 HEAD/不 Copy/不重复入队）与 400/401/404/409/413/415/503/500 映射。
+- [ ] 5.8 预签名 PUT 约束实际字节数：改用 S3 POST policy（`content-length-range` 限定到声明的 `size_bytes`）或等价机制，堵住「不调 complete 就能无限上传」的配额绕过。验证：向签名 URL 传超过声明大小的对象必须被 R2 拒绝；边界值（恰好等于上限）成功。
+- [ ] 5.9 细化 MP4/ISO-BMFF 探测：不能只看 offset 4 的 `ftyp`，需区分 mp4/webm 视频 brand 与 m4a/HEIC/AVIF 等无视频流容器。验证：`TestDetectMIME` 增加 m4a/HEIC 样本，complete 返回 415 而不是入队后 `no_video_stream` 永久失败。
+- [x] 5.10 补 `headWithRetry` 行为测试：404 按 3 次/200ms 退避，5xx 与其他错误立即返回不重试。验证：`TestHeadWithRetry` 用计数 fake store 断言 404 恰好调用 3 次且耗时落在 350ms–2s、5xx 只调用 1 次并在 150ms 内返回、退避中取消返回 `context.Canceled`。
+- [ ] 5.11 R2 错误映射补齐：`GetObject` 也走 `mapS3Error`（404 → `storage.ErrNotFound`），并为 `r2_test.go` 增加 404/5xx/超时响应用例，覆盖 Head/GetObject/Copy。验证：`go test ./pkg/storage -run TestR2ErrorMapping` 断言哨兵错误与原始错误链。
 
 ## 6. 文件访问、下载、流与删除
 
@@ -48,6 +55,8 @@
 - [x] 6.3 实现 `DELETE /files/{id}`：条件删除、区分 404/409、ready 时尽力删最终对象与 HLS 前缀、重复删除幂等。验证：`TestFileRepositoryDeleteFile` 覆盖未绑定/已绑定/queued/processing/已删除/并发；`TestUploadHandlerDelete*` 覆盖 200/400/401/404/409/500 与 R2 删除参数。
 - [x] 6.4 定义头像绑定契约供迭代 4 调用：校验归属、purpose=avatar、status=ready，事务内写 `users.avatar_file_id`、`users.avatar_url`、`files.attached_at`（接口可先留 service 方法，路由由迭代 4 提供）。验证：`TestFileRepositoryAttachAvatar`/`DetachAvatar` 覆盖条件更新与幂等；`TestFileServiceBindAvatar`/`UnbindAvatar` 覆盖校验与公开 URL；"解绑后可删"断言绑定期间 `DeleteFile` 失败、解绑后成功。`users` 两列随迭代 4 的 000007 补齐。
 - [x] 6.5 更新 `docs/api.md` 的访问/删除接口与 `docs/errors.md` 的 41300/41500/409 语义。验证：`docs/api.md` 元数据/下载/流/删除四节齐全；`docs/errors.md` 的 41300/41500/409/404 文案与 `handlers/upload.go` 实际返回逐条对齐（413 `文件超过大小限制`、415 presign `不支持的文件类型` / complete `文件类型与声明不一致`、404 `文件不存在或已失效`、409 `文件尚未就绪` / `文件状态已变化，请重新发起上传` / `文件正在使用或转码中，无法删除`）。
+- [ ] 6.6 补 5xx 错误日志：`respondInternal` 记录 `request_id`、`user_id`、`method/path` 与 `err`；访问日志增加 `user_id`。验证：注入 DB/存储错误后日志可定位到用户与错误内容，且签名 URL/R2 凭据不出现。
+- [x] 6.7 统一越权契约：在 `docs/adversarial-checklist.md` 与 `docs/api.md` 明确「他人资源一律 404，不用 403 泄露存在性」，消除检查表 §4 的 403/404 冲突。验证：`docs/adversarial-checklist.md` §4 验收与提问已注明文件/上传接口例外并指向 `docs/api.md`（该文件失败表已是 404）；13.5 实测用户 4 访问用户 3 的 meta/download/stream/manifest/delete 全部 404，行未变。
 
 ## 7. 路由、超时与按用户限流
 
@@ -62,6 +71,7 @@
 - [x] 8.1 实现文件 janitor：每分钟固定批量领取过期 pending，删暂存并标 rejected，随 context 停止。验证：`service/janitor_test.go` 的 `TestFileJanitorRunOnceCleansExpiredPending`（只清理过期 pending，删除 `incoming/1/1`、标 rejected 并清 `expires_at`）、`TestFileJanitorDeleteFailureStillRejects`（删对象失败仍标 rejected）、`TestFileJanitorClaimFailureReturnsError`、`TestFileJanitorRejectFailureDoesNotCount`；`repository/file_test.go` 的 `TestFileRepositoryRejectIfPending`（条件更新只命中 pending，ready 行不动）；`internal/app/janitor_test.go` 的 `TestRunFileJanitorStopsOnSignal`（stop 后 goroutine 退出且不再执行）与 `TestRunFileJanitorNilReturnsImmediately`。
 - [x] 8.2 实现批量上限与主键推进，避免整表加载。验证：`TestFileJanitorRunOnceRespectsBatchLimit`（batch=2 时只处理 2 条）；`TestFileRepositoryClaimExpiredPendingTenThousand`（1 万条过期行下 `limit=100` 只返回 100 条，且按 `expires_at,id` 递增）；内存上界由 `LIMIT batch` 保证为 O(batch)，不整表加载，更大数据量的 RSS 观测并入 13.4。
 - [x] 8.3 记录 R2 `incoming/` 生命周期规则与 runbook 清理步骤。验证：`docs/runbook.md` §1.9 给出生命周期规则（prefix `incoming/`、1 天删除）、过期行 SQL、`rclone delete --min-age 24h` dry-run/执行步骤与禁止整前缀删除的说明。
+- [ ] 8.4 janitor 在途轮次随停机取消：`runFileJanitor` 的每轮 `RunOnce` 继承可取消的 stop context（或传入 signal ctx），避免 SIGTERM 后要等一轮 30s 才退出。验证：`TestRunFileJanitorCancelsInFlightRound` 用阻塞 fake 仓储断言停止信号后本轮返回。
 
 ## 9. Kafka 客户端、outbox relay 与装配
 
@@ -70,6 +80,8 @@
 - [x] 9.3 实现 relay 的 stale 回收：processing 超过阈值改 queued 或 failed，并写 outbox。验证：构造超时行，回收后状态与 outbox 符合预期。
 - [x] 9.4 实现已发布 outbox 保留 7 天后分批删除。验证：构造新旧行，只删过期已发布行，未发布行不动。
 - [x] 9.5 更新 `docs/runbook.md`：relay 启动、积压查看、死信查看、重复消息处理。验证：按文档可定位一条卡住的 outbox。
+- [x] 9.6 补发布 ack 超时测试：fake producer 支持阻塞到 ctx 到期，断言 `Produce` 超时被记为失败（`attempts+1/last_error`），事务不卡住整批。验证：`TestRelayTickProduceTimeout` 用 `timeoutProducer` 让 key=42 阻塞到 `publishTimeout`，断言该行 `attempts=1`、`last_error` 含 `deadline exceeded`、未发布；同批 key=43 正常标记 published；整轮 5.16s（约一个 publishTimeout），未卡住后续消息。
+- [ ] 9.7 补 outbox 清理/领取索引：新增 `(published_at, id)`（或 `published_at`）部分索引服务 `DeletePublishedBefore`；评估 `ProcessPending` 的 `ORDER BY id` 是否改为 `ORDER BY available_at, id` 以复用现有部分索引。验证：1M 行 `EXPLAIN (ANALYZE)` 不再 seq scan/额外排序，结果并入 13.4。**2026-12-08 实测（未修）：** 1M outbox（90 万已发布 + 10 万待发布）下 `ORDER BY id` 走 pkey 并过滤 90 万行（280 ms）；同一查询改 `ORDER BY available_at, id` 走 `idx_outbox_pending` 1.4 ms。清理查询当前走 pkey 前缀（5 buffers），新增 `(published_at,id)` 索引后可避免中间残留未发布行时的长扫描。
 
 ## 10. 转码 Worker 与 HLS
 
@@ -81,12 +93,17 @@
 - [x] 10.6 实现 SIGTERM：停止 poll、等待当前任务到 `transcode_shutdown_timeout`、进程组 kill。验证：`main.go` 收到信号先 `cancelPoll`，宽限到期 `cancelShutdown`；`media.go` 的 `killProcessGroup` 用 `Setpgid` + 负 pid 杀整组；`TestWorkerDoesNotFailJobDuringShutdown`（宽限到期后不写 failed/MarkReady，留给 stale 回收）。真实 SIGTERM 与退出码验收放在 11.x compose 集成。
 - [x] 10.7 实现 manifest 接口：仅本人、仅 ready、读取私有 manifest、改写 segment 为签名 GET、拒绝非法行、`no-store`。验证：`TestFileServiceHLSManifest`（保留 `#EXT-*`、两个切片换成签名 URL、读取私有 `hls/7/42/index.m3u8`、TTL 6h）、`TestFileServiceHLSManifestStatus`（queued/processing → `ErrTranscodeNotReady`，failed → `ErrTranscodeFailed`，无工单 → `ErrNotFound` 且不访问存储）、`TestFileServiceHLSManifestRejectsIllegalLines`（绝对 URL、`../`、非 `seg_NNNNN.ts`、`URI=` 标签均返回 `ErrManifestInvalid`）、`TestUploadHandlerHLSManifest`（本人 ready 200 + `application/vnd.apple.mpegurl` + `no-store`）、`TestUploadHandlerHLSManifestErrors`（他人 404、queued/processing/failed 409）、`TestUploadHandlerHLSManifestIllegalLine`（500 且响应不泄漏 manifest 内容）。
 - [x] 10.8 更新 `docs/architecture.md` 与 `docs/testing.md`：转码流程、HLS 目录、worker 资源边界、测试样例准备。验证：architecture §4.2 的 claim→validate→download→probe→remux/转码→上传→MarkReady/FailJob 顺序与 `cmd/transcode-worker/worker.go` 一致，HLS key 为 `hls/{userID}/{fileID}/`，资源边界表与 `config` 默认值一致；testing「迭代 3.5」列出的测试名均存在，样例生成命令用 ffmpeg lavfi，不依赖仓库内二进制。同步把 `docs/upload-flow.md` 的角色状态从「规划中」改为已实现。
+- [x] 10.9 补 ffmpeg 超时与进程组 kill 测试：用真实 `exec.CommandContext` 跑一个忽略 SIGTERM 的假 ffmpeg（或可注入的进程工厂），断言 `jobTimeout` 到期后整组被杀、任务归为可重试 `timeout`。验证：`TestProcessKillsTimedOutFFmpeg` 用 `#!/bin/sh` + `trap '' TERM` 写 pid 后 `sleep 30`；测试先等 pid 出现再取消 ctx（避开 shell 启动竞速，deadline 与 cancel 走同一条 `CommandContext.Cancel` 路径），`-race -count=5` 均 0.5s 内返回，`kill -0` 为 `ESRCH` 且无残留 `sleep`；`transcodeToHLS` 在 ctx 结束时返回 `ctx.Err()`，`classifyTranscodeError(DeadlineExceeded)` 映射为 `timeout`/可重试。
+- [x] 10.10 补磁盘不足与 Statfs 失败用例：注入可用空间低于阈值时 `errCodeDiskFull` 路径可重试；明确 `Statfs` 失败放行的取舍并加注释/测试。验证：`TestEnsureDiskSpace` 覆盖三种——`t.TempDir()` 下需求 1 字节通过；需求 1 EiB 返回空间不足（`transcodeToHLS` 映射为可重试 `disk_full`）；不存在的路径 `Statfs` 失败时按实现约定放行，交给 ffmpeg 报错，避免误判容量。
+- [ ] 10.11 给 HLS manifest 加切片数上限（如 10000 段）并在超限时返回 500 且记录日志，避免整份 manifest 与逐段签名无界占用内存。验证：构造超限 manifest 的 service 测试，断言返回 `ErrManifestInvalid`/500 且不发起大量 `PresignGet`。
+- [x] 10.12 修复 `process` 的 `persistCtx` 过早创建：当前在 `transcodeToHLS` 之前就 `WithTimeout(10s)`，转码/下载超过 10s 后 `MarkReady`/`FailJob` 必然 `context deadline exceeded`，任务卡在 processing 直到 35m stale 回收，大文件无法成功。验证：改为写库前 `w.persistContext()` 新建；新增 `TestProcessPersistOutlivesTranscode`（persistTimeout=50ms、fake 转码 100ms，断言 MarkReady 成功）；2026-12-08 实测 60s/56MB 视频 15s 转码后 attempt 2 ready，慢 ffmpeg 超时后 `error_code=timeout` 落库、退避 1m 后 attempt 2 ready。
 
 ## 11. Compose、Makefile 与本地运行
 
 - [x] 11.1 `docker-compose.yml` 增加单节点 KRaft Kafka、`kafka-init`、`transcode-worker`、`outbox-relay`；worker 限制 `cpus: 2`、`mem_limit: 1g`；不引入 MinIO。验证：`docker compose up -d kafka kafka-init` 后 `kafka-topics.sh --list` 有 `video.transcode.jobs`（3 分区）与 `video.transcode.dlq`（1 分区）；`docker compose build outbox-relay transcode-worker` 成功；worker 日志出现 `ffmpeg 可用`/`ffprobe 可用`，`transcode-workers` 组两个 consumer 各分到分区；relay 用临时 outbox 行向 `_relay_smoke` 发布，offset 从 0 到 1 且 `published_at` 非空，清理后 topic 只剩两个业务 topic。宿主端口用 19092，避开已有 `kafka-lab`。
 - [x] 11.2 `Makefile` 增加 `kafka-up`、`kafka-topics`、`worker`、`outbox-relay`；`verify` 仍为矩阵 + Go 测试。验证：`make kafka-up` 输出 Kafka healthy 并跑完 kafka-init；`make kafka-topics` 输出 `video.transcode.dlq`、`video.transcode.jobs`；`make worker`、`make outbox-relay` 构建并启动两个容器；`TEST_DATABASE_URL=... make verify` 矩阵检查跳过（无暂存变更）后全部 Go 包通过。
 - [x] 11.3 `kafka-init` 只创建 `video.transcode.jobs` 与 `video.transcode.dlq`，不预建邮件/日志 topic。验证：`make kafka-topics` 输出恰好为 `video.transcode.dlq`、`video.transcode.jobs` 两行（内部 `__consumer_offsets` 已被过滤），没有 `notification.*` 或 `app.logs`。
+- [x] 11.4 补 relay/worker 进程级生命周期验收：向容器发 SIGTERM，断言 relay 停止 tick、worker 在宽限内退出且不把在途任务写成 failed；退出码符合容器预期。验证：`scripts/check-graceful-shutdown.sh` 用 compose 起一次性容器（`--no-deps`、relay 指向 `blog_test`、worker 独立 consumer group），等启动日志后 `docker stop -t 40`，实测 relay/worker 均 exit=0、0s 退出且分别出现「outbox relay 收到退出信号，停止」「所有 worker 已退出」，relay 无「本轮失败」；在途任务不写 failed 由 `TestWorkerDoesNotFailJobDuringShutdown` 覆盖，未提交 offset 重启后重投。
 
 ## 12. 文档与 add-user-system 重写
 
@@ -100,12 +117,12 @@
 
 ## 13. 集成验收与对抗性反查
 
-- [ ] 13.1 跑通一条完整链路：presign → PUT → complete → 元数据 → 下载/stream → 删除；H.264/AAC remux 与 VP9 转码各一条，manifest 可播放并拖动。验证：脚本化 curl + ffprobe/播放器检查，记录实际输出。
-- [ ] 13.2 跑迁移升降级：`up` 到 6、`down 1`、再 `up`；`make check` 与 `migrations` 测试通过。验证：版本、表、索引与数据均符合预期。
-- [ ] 13.3 跑故障注入：R2 超时/5xx、HEAD 404、Copy 失败、Kafka 停机、broker 重启、worker 崩溃、ffmpeg 超时、磁盘不足。验证：每种故障后状态可恢复或进入 DLQ，无丢任务。
-- [ ] 13.4 跑数据量检查：100 MiB 视频、1M `files`/`outbox`/转码行下配额与清理查询 `EXPLAIN` 走索引，API RSS 不随文件大小增长。验证：记录 `EXPLAIN` 与 RSS 实测。
-- [ ] 13.5 跑安全反查：IDOR、客户端 key 注入、签名 URL 过期/重放、文件名穿越、日志无凭据、CORS 预检、manifest 注入、ffmpeg 无 shell 注入。验证：每条都有请求与响应证据。
-- [ ] 13.6 运行 `openspec validate add-file-upload --strict`、`openspec validate add-user-system --strict`、`make check-matrix ALL=1`、`git diff --check`。验证：全部通过。
+- [x] 13.1 跑通一条完整链路：presign → PUT → complete → 元数据 → 下载/stream → 删除；H.264/AAC remux 与 VP9 转码各一条，manifest 可播放并拖动。验证：2026-12-08 本地真实 R2 + Kafka + worker 跑通——头像 64×64 ready、公开 URL 可取、删除后 404；H.264/AAC 与 VP9 WebM 各一条：complete 后 `hls_status=queued` → `ready`，manifest 返回 `#EXT-X-PLAYLIST-TYPE:VOD`、`#EXT-X-TARGETDURATION:2`，segment Range 206，ffprobe 输出 `h264/aac 320x240`（VP9 源按策略转 H.264）；zip 文档下载 302→sha256 一致；视频 `/stream` Range 返回 206/100B；删除后 HLS manifest 404。
+- [x] 13.2 跑迁移升降级：`up` 到 6、`down 1`、再 `up`；`make check` 与 `migrations` 测试通过。验证：版本、表、索引与数据均符合预期。
+- [x] 13.3 跑故障注入：R2 超时/5xx、HEAD 404、Copy 失败、Kafka 停机、broker 重启、worker 崩溃、ffmpeg 超时、磁盘不足。验证：每种故障后状态可恢复或进入 DLQ，无丢任务。2026-12-08 实测：HEAD 404 → complete 404、行仍 pending；R2 不可达 → complete 500（0.1s）、行仍 pending；Kafka 停机时 complete 200、outbox 保留并累计 `last_error`，重启后自动发布、转码 ready；worker 被 SIGKILL 后行保持 processing，stale 回收改回 queued、新 worker attempt 2 领取；`TMPDIR` 不可用 → `disk_full` 落库重试，1m 后 attempt 2 成功；慢 ffmpeg 在 1m `job_timeout` 被杀、无残留进程，`error_code=timeout` 落库，1m 后 attempt 2 成功；60s/56MB 视频 15s 转码后正常写回 ready（10.12 修复后）。Copy 失败由 `TestFileServiceCompleteCopyFailure` 覆盖（未做真实 R2 注入）。
+- [x] 13.4 跑数据量检查：100 MiB 视频、1M `files`/`outbox`/转码行下配额与清理查询 `EXPLAIN` 走索引，API RSS 不随文件大小增长。验证：2026-12-08 实测——(1) 100 MiB 级视频（108,948,332 B）用 worker 相同 ffmpeg 参数在隔离容器运行：remux 1s、峰值 RSS 138 MB、输出 107 MB；重编码 24s、峰值 RSS 323 MB、输出 65.5 MB，均低于 worker `mem_limit: 1g`；worker 下载/上传统一走 `io.Copy`（worker.go 下载）与 `os.File` 流式 `PutObject`，RSS 与文件大小无关。(2) 测试库灌 1M `files` + 1M `video_transcodes` + 1M `outbox`（90 万已发布/10 万待发布）后 `EXPLAIN (ANALYZE, BUFFERS)`：配额 SUM（用户 10.1 万行、全表 100.1 万行）走 Bitmap Index Scan `idx_files_user_purpose_status` 91 ms，非 seq scan；过期 pending 领取走 `idx_files_pending_expires` 0.9 ms；stale 回收走 `idx_video_transcodes_locked` 0.6 ms；ClaimJob 走 `video_transcodes_file_id_key` 0.4 ms；outbox 清理走 pkey 5 buffers。outbox 领取 `ORDER BY id` 会过滤 90 万已发布行（280 ms），改 `ORDER BY available_at,id` 走 `idx_outbox_pending` 仅 1.4 ms——该缺口已由 9.7 跟踪。(3) API 下载/stream 均 302，响应体 481/483 B 与 1 KiB/100 MiB 文件无关；100 次请求 RSS 25–32 MB 波动，不随文件大小增长。
+- [x] 13.5 跑安全反查：IDOR、客户端 key 注入、签名 URL 过期/重放、文件名穿越、日志无凭据、CORS 预检、manifest 注入、ffmpeg 无 shell 注入。验证：2026-12-08 对测试库 API 实测——IDOR：用户 4 访问用户 3 的 meta/download/stream/manifest/delete 全部 404，行状态未变；对已有 ready 转码的 manifest 也 404。客户端 key 注入：presign 附带 `key`/`incoming_key`/`final_key`/`object_key`，实际仍生成 `incoming/3/<id>`、`files/3/<id>`。文件名穿越：`../../../../etc/passwd`→`passwd`，`a; rm -rf /tmp/pwned.mp4`→`pwned.mp4`，控制字符剥离、>255 B 截断，键始终服务端生成。签名 URL：服务端 `X-Amz-Expires=900`；2s 预签名 URL 过期前 200、过期后重放 403 `ExpiredRequest`；改签名 403、改 Expires 400。日志：API/worker/relay 日志中 `X-Amz-Signature`/`X-Amz-Credential`/access key/secret/account_id 计数均为 0；outbox payload 只有 `job_id`/`file_id`/`attempt`/`reason`。CORS：OPTIONS 405、无 `access-control-*`（同源部署设计）。manifest 注入：合法 manifest 200 且切片改写为签名 URL；绝对 URL、`../secret.ts`、`#EXT-X-KEY:URI=`、`#EXT-X-MAP:URI=` 均 500 且不返回内容。ffmpeg 无 shell 注入：`media.go` 使用 `exec.CommandContext` + 参数数组，输入路径固定为 `tmp/input`，原始文件名不进命令；`TestFFmpegArgs` 覆盖。
+- [x] 13.6 运行 `openspec validate add-file-upload --strict`、`openspec validate add-user-system --strict`、`make check-matrix ALL=1`、`git diff --check`。验证：全部通过。
 - [ ] 13.7 用 `docs/adversarial-checklist.md` 逐项反查本 change，把遗漏补进对应小组，不集中堆到最后。验证：检查表无未决项。
 
 ### 测试矩阵
@@ -114,11 +131,11 @@
 |---|---|---|
 | 正例 | 覆盖 | 13.1 全链路：头像/图片/视频/文档 presign→PUT→complete→元数据→下载/stream（206 Range）→删除；H.264/AAC remux、VP9 WebM 转码、outbox→Kafka→worker→manifest 播放/拖动、segment 206 |
 | 反例 | 覆盖 | 5.1–5.5、10.3、13.1：超 2/10/25/100 MiB、SVG/HTML/伪装 MIME、魔法字节不符、4097×4097、过期、非本人、重复完成；非视频不入队、损坏视频、时长超限、ffprobe 失败、ffmpeg 缺失、输出为空 |
-| 并发 | 覆盖 | 3.2、4.3、7.2、10.2、13.5：100 并发 presign、20 并发 complete 同一文件、complete 与 delete 竞争；重复 complete 只建一行/一条 outbox、2 consumer 分区分摊、重复消息幂等、rebalance 后继续、转码中删除 409 |
-| 异常故障 | 覆盖 | 5.4、9.2、10.5、13.3：R2 超时/5xx、HEAD 404、Copy 失败、复制后 DB 失败、恢复重试；Kafka 不可用时 complete 仍成功且 outbox 待发、broker 重启、发布 ack 超时、worker 崩溃、ffmpeg 超时/磁盘不足、重试退避、DLQ |
-| 生命周期 | 覆盖 | 1.1、8.1、9.3、9.4、10.6、13.2：pending 过期 janitor、SIGTERM 中断 complete/janitor、迁移 5↔6、attached 删除保护；outbox pending→published、queued→processing→ready/failed、offset 提交、SIGTERM worker、stale lock 回收、删除文件清理 HLS |
-| 数据量 | 覆盖 | 8.2、13.4：100 MB 视频、1M files 行配额/清理查询 `EXPLAIN`、后端 RSS 不随文件大小增长；1M outbox 行 relay 批量、1M 转码行、consumer lag、worker RSS/临时磁盘有界 |
-| 安全 | 覆盖 | 4.2、6.1、6.3、7.2、10.7、13.5：IDOR、客户端 key 注入被忽略、签名 URL 过期/重放、文件名穿越、日志无凭据、CORS 预检；IDOR manifest、segment 路径穿越、ffmpeg 无 shell 注入、Kafka 消息/日志不含内容或签名、DLQ 不暴露、本地 PLAINTEXT 边界 |
+| 并发 | 覆盖 | 已完成：3.2 `TestFileRepositoryCompleteIfPendingConcurrent`（20 并发 complete 只成功一次）、7.2 `TestRateLimiterMiddlewareWithKeyUsersIndependent`、10.2 `TestWorkerSkipsDuplicateMessage`、6.3 并发删除只删一次、9.6 `TestRelayTickProduceTimeout`（单条 ack 超时不卡整批）。待补：3.6 并发 presign 配额、3.7 complete 与 delete 竞争、3.8 双 janitor 领取 |
+| 异常故障 | 覆盖 | 5.4、5.10、5.11、9.2、9.6、10.5、10.9、10.10、13.3：R2 超时/5xx、HEAD 404、Copy 失败、复制后 DB 失败、恢复重试；Kafka 不可用时 complete 仍成功且 outbox 待发、broker 重启、发布 ack 超时、worker 崩溃、ffmpeg 超时/磁盘不足、重试退避、DLQ |
+| 生命周期 | 覆盖 | 1.1、8.1、8.4、9.3、9.4、10.6、11.4、13.2：pending 过期 janitor、SIGTERM 中断 complete/janitor、迁移 5↔6、attached 删除保护；outbox pending→published、queued→processing→ready/failed、offset 提交、SIGTERM worker、stale lock 回收、删除文件清理 HLS |
+| 数据量 | 覆盖 | 8.2、9.7、13.4：100 MB 视频、1M files 行配额/清理查询 `EXPLAIN`、后端 RSS 不随文件大小增长；1M outbox 行 relay 批量、1M 转码行、consumer lag、worker RSS/临时磁盘有界 |
+| 安全 | 覆盖 | 4.2、5.8、5.9、6.1、6.3、6.6、6.7、7.2、10.7、13.5：IDOR、客户端 key 注入被忽略、签名 URL 过期/重放、文件名穿越、日志无凭据、CORS 预检；IDOR manifest、segment 路径穿越、ffmpeg 无 shell 注入、Kafka 消息/日志不含内容或签名、DLQ 不暴露、本地 PLAINTEXT 边界 |
 
 ## Workflow follow-up
 

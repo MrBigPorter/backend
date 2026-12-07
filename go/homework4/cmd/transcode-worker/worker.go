@@ -117,6 +117,10 @@ type worker struct {
 	maxDuration  time.Duration
 	maxHeight    int
 	retryBackoff []time.Duration
+	// persistTimeout 是状态写回（MarkReady/FailJob）的独立超时。
+	// 必须在写库前才创建 ctx：WithTimeout 从创建时刻开始计时，
+	// 提前创建会让超过该时长的转码任务永远写不回结果。
+	persistTimeout time.Duration
 
 	// shutdownCtx 在停机宽限期结束后取消，用来杀掉正在跑的 ffmpeg。
 	shutdownCtx context.Context
@@ -200,6 +204,15 @@ func (w *worker) handle(ctx context.Context, rec kafka.Record) error {
 	return w.process(ctx, claimed)
 }
 
+// persistContext 为一次状态写回创建独立超时，默认 10s（测试可注入更短值）。
+func (w *worker) persistContext() (context.Context, context.CancelFunc) {
+	timeout := w.persistTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	return context.WithTimeout(context.Background(), timeout)
+}
+
 // process 处理一条已领到的任务。
 func (w *worker) process(runCtx context.Context, claimed *repository.ClaimedJob) error {
 	job := claimed.Job
@@ -210,11 +223,6 @@ func (w *worker) process(runCtx context.Context, claimed *repository.ClaimedJob)
 	// 停机宽限到期时 shutdownCtx 取消，ffmpeg 一起被杀。
 	taskCtx, cancel := context.WithTimeout(w.shutdownCtx, w.jobTimeout)
 	defer cancel()
-
-	// 状态写回用独立短超时：任务上下文可能已超时/取消，
-	// 但「记录结果/失败原因」仍应尽量完成。
-	persistCtx, cancelPersist := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancelPersist()
 
 	result, err := w.transcodeToHLS(taskCtx, claimed)
 	if err != nil {
@@ -227,7 +235,12 @@ func (w *worker) process(runCtx context.Context, claimed *repository.ClaimedJob)
 
 		code, retryable := classifyTranscodeError(err)
 		backoff := w.backoffFor(job.Attempts)
+		// 状态写回用独立短超时：任务上下文可能已超时/取消，
+		// 但「记录结果/失败原因」仍应尽量完成。写库前才创建，
+		// 避免把下载/转码耗时算进超时。
+		persistCtx, cancelPersist := w.persistContext()
 		retried, failErr := w.repo.FailJob(persistCtx, job.ID, w.workerID, code, retryable, backoff)
+		cancelPersist()
 		if failErr != nil {
 			return failErr
 		}
@@ -239,7 +252,10 @@ func (w *worker) process(runCtx context.Context, claimed *repository.ClaimedJob)
 		return nil
 	}
 
-	if err := w.repo.MarkReady(persistCtx, job.ID, w.workerID, *result); err != nil {
+	persistCtx, cancelPersist := w.persistContext()
+	err = w.repo.MarkReady(persistCtx, job.ID, w.workerID, *result)
+	cancelPersist()
+	if err != nil {
 		return err
 	}
 	log.Info("转码完成",

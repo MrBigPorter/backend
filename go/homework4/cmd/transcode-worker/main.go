@@ -173,17 +173,18 @@ func run() int {
 	workers := make([]*worker, 0, len(consumers))
 	for i, consumer := range consumers {
 		workers = append(workers, &worker{
-			repo:         transcodes,
-			store:        store,
-			media:        media,
-			consumer:     consumer,
-			log:          log,
-			workerID:     fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), i),
-			jobTimeout:   cfg.TranscodeJobTimeout,
-			maxDuration:  cfg.TranscodeMaxDuration,
-			maxHeight:    cfg.TranscodeMaxHeight,
-			retryBackoff: retryBackoff,
-			shutdownCtx:  shutdownCtx,
+			repo:           transcodes,
+			store:          store,
+			media:          media,
+			consumer:       consumer,
+			log:            log,
+			workerID:       fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), i),
+			jobTimeout:     cfg.TranscodeJobTimeout,
+			maxDuration:    cfg.TranscodeMaxDuration,
+			maxHeight:      cfg.TranscodeMaxHeight,
+			retryBackoff:   retryBackoff,
+			persistTimeout: 10 * time.Second,
+			shutdownCtx:    shutdownCtx,
 		})
 	}
 

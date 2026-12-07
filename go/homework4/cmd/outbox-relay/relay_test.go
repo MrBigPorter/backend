@@ -24,6 +24,7 @@ import (
 	"blog/db"
 	"blog/migrations"
 	"blog/models"
+	"blog/pkg/kafka"
 	"blog/pkg/kafka/kafkatest"
 	"blog/repository"
 
@@ -328,5 +329,74 @@ func TestRelayTickCanceledContextDoesNotCountFailure(t *testing.T) {
 	}
 	if after.Attempts != 0 {
 		t.Fatalf("取消不算发布失败，attempts 应为 0，得到 %d", after.Attempts)
+	}
+}
+
+// timeoutProducer 让指定 key 的消息一直不 ack，直到 publish 的 ctx 到期；
+// 其余消息照常交给 kafkatest.Fake。
+type timeoutProducer struct {
+	fake     *kafkatest.Fake
+	blockKey string
+}
+
+func (p timeoutProducer) Produce(ctx context.Context, msg kafka.Message) error {
+	if msg.Key == p.blockKey {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return p.fake.Produce(ctx, msg)
+}
+
+func (timeoutProducer) Close() {}
+
+// 异常故障：单条 Produce 卡到 ack 超时时，记为失败（attempts+1、last_error），
+// 事务不跟着卡死，同批后面的消息仍能发布。
+func TestRelayTickProduceTimeout(t *testing.T) {
+	conn := newRelayEnv(t)
+	fake := kafkatest.New()
+	slowRow := createOutboxRow(t, conn, "video.transcode.jobs", "42")
+	fastRow := createOutboxRow(t, conn, "video.transcode.jobs", "43")
+
+	r := newTestRelay(conn, fake, 10)
+	r.producer = timeoutProducer{fake: fake, blockKey: "42"}
+
+	start := time.Now()
+	r.tick(context.Background())
+	elapsed := time.Since(start)
+
+	// 超时应该是单条的 publishTimeout，而不是整批卡住。
+	if elapsed < 4*time.Second || elapsed > 10*time.Second {
+		t.Fatalf("耗时 %v，期望约一个 publishTimeout（%v）", elapsed, publishTimeout)
+	}
+
+	// 卡住的那条：attempts+1、last_error 记录超时、仍未发布。
+	var slow models.Outbox
+	if err := conn.First(&slow, slowRow.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if slow.Attempts != 1 {
+		t.Fatalf("attempts = %d，期望 1", slow.Attempts)
+	}
+	if slow.LastError == nil || !strings.Contains(*slow.LastError, "deadline exceeded") {
+		t.Fatalf("last_error = %v，期望包含 deadline exceeded", slow.LastError)
+	}
+	if slow.PublishedAt != nil {
+		t.Fatal("超时的行不应标记 published_at")
+	}
+
+	// 同批后面的消息不受影响。
+	var fast models.Outbox
+	if err := conn.First(&fast, fastRow.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if fast.PublishedAt == nil {
+		t.Fatal("同批后面的行应正常标记 published_at")
+	}
+	if fast.Attempts != 0 {
+		t.Fatalf("成功发布的行 attempts 应为 0，得到 %d", fast.Attempts)
+	}
+	msgs := fake.Produced()
+	if len(msgs) != 1 || msgs[0].Key != "43" {
+		t.Fatalf("produced = %+v，期望只有 key=43 一条", msgs)
 	}
 }

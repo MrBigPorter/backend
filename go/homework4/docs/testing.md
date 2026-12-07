@@ -264,6 +264,7 @@
 - **外部依赖全部 fake**：service/handler 用内存版 `fakeFileRepo`/`uploadFakeStore`；worker 用 `fakeRepo`/`fakeStore`/`fakeMedia`；repository 用真实 `blog_test` schema。跑 `go test` 不需要 R2、Kafka 或 ffmpeg。
 - **真实链路**在 11/13 组的 compose 集成验证：Kafka 收到任务、worker 真跑 ffmpeg、manifest 可在 HLS.js/Safari 播放。单元测试只证明分支与状态机，不证明 ffmpeg 兼容性。
 - 数据库用例集中在 `repository/`（`repository_test` schema）与 `service/`（`public`）；`cmd/transcode-worker`、`cmd/outbox-relay` 的测试不连库。
+- 进程生命周期（11.4）：`./scripts/check-graceful-shutdown.sh` 用 compose 起一次性 relay/worker 容器（独立名字、relay 指向 `blog_test`、worker 用独立 consumer group），等启动日志出现后 `docker stop` 发 SIGTERM，断言退出码 0、10s 内退出、日志含停止标记；不碰正在运行的 `blog-outbox-relay` / `blog-transcode-worker`。
 
 **测试样例准备**（手工生成，放 `/tmp`，不进仓库；需要本机安装 ffmpeg）：
 

@@ -13,8 +13,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -50,7 +52,11 @@ func (r *fakeRepo) ClaimJob(_ context.Context, fileID uint, _ string) (*reposito
 	return r.claim, r.claimErr
 }
 
-func (r *fakeRepo) MarkReady(_ context.Context, jobID uint, _ string, result repository.TranscodeResult) error {
+func (r *fakeRepo) MarkReady(ctx context.Context, jobID uint, _ string, result repository.TranscodeResult) error {
+	// 模拟真实仓储：ctx 已过期时写库直接失败。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.markJobID = jobID
@@ -58,7 +64,10 @@ func (r *fakeRepo) MarkReady(_ context.Context, jobID uint, _ string, result rep
 	return nil
 }
 
-func (r *fakeRepo) FailJob(_ context.Context, _ uint, _, code string, retryable bool, backoff time.Duration) (bool, error) {
+func (r *fakeRepo) FailJob(ctx context.Context, _ uint, _, code string, retryable bool, backoff time.Duration) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.failCalls++
@@ -133,10 +142,11 @@ func (s *fakeStore) order() []string {
 type fakeMedia struct {
 	mu sync.Mutex
 
-	info         videoInfo
-	probeErr     error
-	transcodeErr error
-	transcodeN   int
+	info           videoInfo
+	probeErr       error
+	transcodeErr   error
+	transcodeN     int
+	transcodeDelay time.Duration
 }
 
 const fakeManifest = "#EXTM3U\n#EXT-X-VERSION:3\nseg_00000.ts\nseg_00001.ts\n"
@@ -158,6 +168,13 @@ func (m *fakeMedia) transcode(ctx context.Context, _, outDir string, _ videoInfo
 	}
 	if m.transcodeErr != nil {
 		return m.transcodeErr
+	}
+	if m.transcodeDelay > 0 {
+		select {
+		case <-time.After(m.transcodeDelay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	files := map[string]string{
 		"index.m3u8":   fakeManifest,
@@ -321,6 +338,34 @@ func TestWorkerTranscodesAndMarksReady(t *testing.T) {
 	// 切片先传，manifest 最后。
 	if order[len(order)-1] != "hls/7/42/index.m3u8" {
 		t.Fatalf("最后一个上传的应是 manifest，实际 %q", order[len(order)-1])
+	}
+}
+
+// TestProcessPersistOutlivesTranscode 回归 10.12：
+// 转码耗时超过 persistTimeout 时，MarkReady 仍必须成功。
+func TestProcessPersistOutlivesTranscode(t *testing.T) {
+	repo := &fakeRepo{claim: testClaimed(nil)}
+	store := newFakeStore()
+	media := &fakeMedia{
+		info: videoInfo{
+			Duration:   30 * time.Second,
+			Width:      320,
+			Height:     240,
+			VideoCodec: "h264",
+			AudioCodec: "aac",
+		},
+		transcodeDelay: 100 * time.Millisecond,
+	}
+	w := newTestWorker(t, repo, store, media, kafkatest.New())
+	// 故意让写回超时短于转码耗时：ctx 若在转码前创建，这里必失败。
+	w.persistTimeout = 50 * time.Millisecond
+
+	if err := w.process(context.Background(), testClaimed(nil)); err != nil {
+		t.Fatalf("process() = %v，期望写回成功", err)
+	}
+	marks, _, _, failCalls, _ := repo.snapshot()
+	if failCalls != 0 || len(marks) != 1 {
+		t.Fatalf("MarkReady=%d 次，FailJob=%d 次，期望 1/0", len(marks), failCalls)
 	}
 }
 
@@ -571,5 +616,104 @@ func TestOutputDimensions(t *testing.T) {
 	}
 	if w, h := outputDimensions(info, true, 720); w != 1920 || h != 1080 {
 		t.Fatalf("copy 应保持原尺寸，实际 %dx%d", w, h)
+	}
+}
+
+// TestEnsureDiskSpace 覆盖充足、不足、Statfs 失败三种。
+// Statfs 失败按实现约定放行（让 ffmpeg 自己报错，而不是误判容量）。
+func TestEnsureDiskSpace(t *testing.T) {
+	t.Run("充足", func(t *testing.T) {
+		if err := ensureDiskSpace(t.TempDir(), 1); err != nil {
+			t.Fatalf("err = %v，期望通过", err)
+		}
+	})
+
+	t.Run("不足", func(t *testing.T) {
+		// 1 EiB 超过任何测试机剩余空间。
+		if err := ensureDiskSpace(t.TempDir(), 1<<60); err == nil {
+			t.Fatal("期望返回空间不足错误")
+		}
+	})
+
+	t.Run("Statfs 失败放行", func(t *testing.T) {
+		if err := ensureDiskSpace("/definitely/not/a/real/dir", 1<<60); err != nil {
+			t.Fatalf("err = %v，Statfs 失败应放行", err)
+		}
+	})
+}
+
+// TestProcessKillsTimedOutFFmpeg 用真实的 exec.CommandContext 跑一个忽略
+// SIGTERM 的假 ffmpeg，断言 ctx 结束后整个进程组被杀、无残留进程。
+//
+// 不用固定 deadline 和 shell 启动竞速：先等假 ffmpeg 写出 pid（确认它
+// 已在跑），再 cancel。CommandContext 对 deadline 和 cancel 走同一条
+// Cancel 路径，所以这同样覆盖 jobTimeout 到期时的进程组 kill。
+func TestProcessKillsTimedOutFFmpeg(t *testing.T) {
+	dir := t.TempDir()
+	outDir := filepath.Join(dir, "hls")
+	if err := os.Mkdir(outDir, 0o755); err != nil {
+		t.Fatalf("创建输出目录: %v", err)
+	}
+
+	pidFile := filepath.Join(dir, "ffmpeg.pid")
+	script := filepath.Join(dir, "fake-ffmpeg")
+	body := "#!/bin/sh\ntrap '' TERM\necho $$ > '" + pidFile + "'\nsleep 30\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("写假 ffmpeg: %v", err)
+	}
+
+	m := &ffmpegMedia{ffmpegPath: script}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- m.transcode(ctx, filepath.Join(dir, "input"), outDir, videoInfo{Width: 320, Height: 240}, true)
+	}()
+
+	// 等假 ffmpeg 真正跑起来；满负载的 -race 全量测试下 shell 启动可能超过 1s。
+	var pid int
+	waitUntil := time.Now().Add(10 * time.Second)
+	for pid == 0 {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if p, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && p > 0 {
+				pid = p
+				break
+			}
+		}
+		if time.Now().After(waitUntil) {
+			t.Fatal("假 ffmpeg 10s 内未写出 pid")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("期望取消后的错误")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ctx 结束后进程组未被及时杀死")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("耗时 %v，取消后进程组未被及时杀死", elapsed)
+	}
+
+	// transcodeToHLS 遇到 ctx 已结束时返回 ctx.Err()（不是 ffmpeg 的
+	// "signal: killed"）；deadline 版本会被归为可重试 timeout。这里单独
+	// 断言映射，避免让测试依赖固定超时。
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("ctx.Err() = %v，期望 Canceled", ctx.Err())
+	}
+	if code, retryable := classifyTranscodeError(context.DeadlineExceeded); code != errCodeTimeout || !retryable {
+		t.Fatalf("classifyTranscodeError(DeadlineExceeded) = (%q, %v)，期望 (%q, true)", code, retryable, errCodeTimeout)
+	}
+
+	// 等信号送达后确认进程已不存在。测试机是 Linux/macOS，ESRCH 表示已回收。
+	time.Sleep(100 * time.Millisecond)
+	if killErr := syscall.Kill(pid, 0); !errors.Is(killErr, syscall.ESRCH) {
+		t.Fatalf("ffmpeg 进程 %d 仍存在: %v", pid, killErr)
 	}
 }

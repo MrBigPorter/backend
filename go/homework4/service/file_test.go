@@ -1691,3 +1691,71 @@ func TestFileServiceHLSManifestFailures(t *testing.T) {
 		}
 	})
 }
+
+// TestHeadWithRetry 固定 headWithRetry 的两条分支：404 按 3 次/200ms 重试，
+// 其他错误立即返回，不把瞬时 5xx 拖成 600ms。
+func TestHeadWithRetry(t *testing.T) {
+	t.Run("404 重试后成功", func(t *testing.T) {
+		store := &fakeStore{
+			headErrSeq: []error{storage.ErrNotFound, storage.ErrNotFound, nil},
+			headInfo:   storage.ObjectInfo{Size: 123},
+		}
+		svc := newFileService(newFakeFileRepo(), store, testFileOptions())
+
+		start := time.Now()
+		info, err := svc.headWithRetry(context.Background(), "b", "k")
+		elapsed := time.Since(start)
+
+		if err != nil {
+			t.Fatalf("err = %v，期望成功", err)
+		}
+		if info.Size != 123 {
+			t.Fatalf("size = %d，期望 123", info.Size)
+		}
+		if store.headCalls != 3 {
+			t.Fatalf("HEAD 调用 %d 次，期望 3 次", store.headCalls)
+		}
+		if elapsed < 350*time.Millisecond || elapsed > 2*time.Second {
+			t.Fatalf("耗时 %v，期望约 400ms（两次 200ms 退避）", elapsed)
+		}
+	})
+
+	t.Run("5xx 立即返回", func(t *testing.T) {
+		boom := errors.New("r2 503")
+		store := &fakeStore{headErrSeq: []error{boom}}
+		svc := newFileService(newFakeFileRepo(), store, testFileOptions())
+
+		start := time.Now()
+		_, err := svc.headWithRetry(context.Background(), "b", "k")
+		elapsed := time.Since(start)
+
+		if !errors.Is(err, boom) {
+			t.Fatalf("err = %v，期望原始 5xx 错误", err)
+		}
+		if store.headCalls != 1 {
+			t.Fatalf("HEAD 调用 %d 次，期望 1 次", store.headCalls)
+		}
+		if elapsed > 150*time.Millisecond {
+			t.Fatalf("耗时 %v，5xx 不应退避", elapsed)
+		}
+	})
+
+	t.Run("退避中被取消", func(t *testing.T) {
+		store := &fakeStore{headErr: storage.ErrNotFound}
+		svc := newFileService(newFakeFileRepo(), store, testFileOptions())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(50*time.Millisecond, cancel)
+
+		start := time.Now()
+		_, err := svc.headWithRetry(ctx, "b", "k")
+		elapsed := time.Since(start)
+
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v，期望 context.Canceled", err)
+		}
+		if elapsed > 300*time.Millisecond {
+			t.Fatalf("耗时 %v，取消后应立即返回", elapsed)
+		}
+	})
+}
