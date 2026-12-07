@@ -1,0 +1,40 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  # 标准集：errcheck、govet、ineffassign、staticcheck、unused。
+  default: standard
+
+  exclusions:
+    generated: lax
+    rules:
+      # 测试里的 defer/cleanup Close 没有可断言的地方，不强制检查。
+      - path: _test\.go
+        linters:
+          - errcheck
+
+      # 迁移源、R2 响应体、进程退出前的 Close/RemoveAll 不影响业务结果。
+      - path: (migrations/embed|pkg/storage/r2|cmd/.*)\.go
+        linters:
+          - errcheck
+        text: "Error return value of .*(Close|RemoveAll)"
+
+      # 登录时故意忽略 bcrypt 错误，用来抹平用户不存在与密码错误的时间差。
+      - path: service/auth\.go
+        linters:
+          - errcheck
+        text: "bcrypt.CompareHashAndPassword"
+
+      # 存量豁免：db.go 这里显式写接口类型，后面要赋不同的实现。
+      - path: db/db\.go
+        linters:
+          - staticcheck
+        text: "(ST1023|QF1011)"
+
+      # 存量豁免：service/file.go 的 strings.Replace(..., -1) 写法。
+      - path: service/file\.go
+        linters:
+          - staticcheck
+        text: "QF1004"

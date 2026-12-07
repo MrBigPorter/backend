@@ -1,0 +1,132 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # release.yml 打 tag 时复用同一套门禁。
+  workflow_call:
+
+# PR 不做 paths 过滤：被过滤掉的 PR 里 required check 会一直 pending。
+# Go 模块和 Makefile 都在 go/homework4，命令统一在这里跑。
+defaults:
+  run:
+    working-directory: go/homework4
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/homework4/go.mod
+          cache-dependency-path: go/homework4/go.sum
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9.3.0
+        with:
+          version: v2.15.0
+          working-directory: go/homework4
+
+      - name: go build
+        run: go build ./...
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: blog
+          POSTGRES_PASSWORD: blog
+          POSTGRES_DB: blog_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U blog -d blog_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      # 只连 CI 里的临时库，不碰任何开发库。
+      DATABASE_URL: postgres://blog:blog@localhost:5432/blog_test?sslmode=disable
+      TEST_DATABASE_URL: postgres://blog:blog@localhost:5432/blog_test?sslmode=disable
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/homework4/go.mod
+          cache-dependency-path: go/homework4/go.sum
+
+      - name: migrate
+        run: go run ./cmd/migrate up
+
+      - name: test matrix
+        run: make check-matrix ALL=1
+
+      - name: go test
+        run: make test
+
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/homework4/go.mod
+          cache-dependency-path: go/homework4/go.sum
+
+      # 版本固定，避免每天拉到不同的扫描器。
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [api, relay, worker]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: build ${{ matrix.target }} image
+        run: docker build --target ${{ matrix.target }} -t homework4-${{ matrix.target }} .
+
+      - name: scan ${{ matrix.target }} image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: homework4-${{ matrix.target }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: HIGH,CRITICAL

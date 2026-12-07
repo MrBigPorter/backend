@@ -1,0 +1,29 @@
+# 宿主机 Caddy 配置占位。先装 Caddy，再把本文件放到 /etc/caddy/Caddyfile。
+# 域名和邮箱从 /etc/caddy/caddy.env 注入（systemd EnvironmentFile）：
+#   PROD_DOMAIN=blog.example.com
+#   STAGING_DOMAIN=staging.example.com
+#   ACME_EMAIL=ops@example.com
+{
+	email {$ACME_EMAIL:ops@example.com}
+}
+
+{$PROD_DOMAIN:blog.example.com} {
+	encode zstd gzip
+	# app 的 WriteTimeout 是 45s，反代不要比它更短。
+	reverse_proxy 127.0.0.1:8080
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+}
+
+{$STAGING_DOMAIN:staging.example.com} {
+	encode zstd gzip
+	# 先不对外暴露。配置好 basic_auth 或 IP allowlist 后，
+	# 删掉 respond 一行，解开 reverse_proxy。
+	# 生成密码哈希：caddy hash-password --plaintext '...'
+	respond "staging not configured" 503
+	# reverse_proxy 127.0.0.1:8081
+}

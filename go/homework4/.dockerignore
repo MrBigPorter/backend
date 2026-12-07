@@ -1,0 +1,11 @@
+.git
+.gitignore
+.env
+.env.*
+*.log
+coverage.out
+blog
+.agents
+.claude
+deploy
+tmp

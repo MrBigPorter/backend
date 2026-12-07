@@ -1,0 +1,204 @@
+# 部署用的共享定义。本地开发仍用仓库根的 docker-compose.yml，互不影响。
+# VPS 运行目录：/opt/blog/<env>/，本文件与 .env、runtime.env 放在同一层。
+#
+# 用法：
+#   staging: docker compose -f compose.base.yml -f compose.staging.yml ...
+#   prod:    docker compose -f compose.base.yml -f compose.prod.yml --profile full ...
+name: ${COMPOSE_PROJECT_NAME:-blog}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  db:
+    image: postgres:18-alpine
+    # runtime.env 里同时提供 POSTGRES_* 和 API 用的 DATABASE_URL。
+    env_file:
+      - path: runtime.env
+        required: false
+    volumes:
+      - pg_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-blog} -d $${POSTGRES_DB:-blog}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [internal]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging: *default-logging
+    cpus: 1
+    mem_limit: 1g
+
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 192mb
+      - --maxmemory-policy
+      - allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [internal]
+    restart: unless-stopped
+    logging: *default-logging
+    cpus: 0.5
+    mem_limit: 256m
+
+  # 单节点 KRaft。生产不映射宿主端口，只允许容器经 internal 网络访问。
+  kafka:
+    image: apache/kafka:3.9.1
+    profiles: ["full"]
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks: [internal]
+    restart: unless-stopped
+    logging: *default-logging
+    cpus: 1
+    mem_limit: 1536m
+
+  # 一次性建 topic；只建转码任务与死信。
+  kafka-init:
+    image: apache/kafka:3.9.1
+    profiles: ["full"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic video.transcode.jobs --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic video.transcode.dlq --partitions 1 --replication-factor 1
+    networks: [internal]
+    restart: "no"
+
+  api:
+    image: ${API_IMAGE:-ghcr.io/mrbigporter/backend-api}:${IMAGE_TAG:-latest}
+    env_file:
+      - path: runtime.env
+        required: false
+    depends_on:
+      db:
+        condition: service_healthy
+    # 端口在 compose.staging.yml / compose.prod.yml 里各自声明，
+    # 避免 override 合并时同时出现 8080 和 8081。
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks: [internal, egress]
+    restart: unless-stopped
+    # 优雅关闭最多等 35s，给 Docker 留余量。
+    stop_grace_period: 40s
+    logging: *default-logging
+    cpus: 1
+    mem_limit: 512m
+
+  # 一次性迁移。部署脚本显式执行：
+  #   docker compose --profile tools run --rm migrate up
+  migrate:
+    image: ${API_IMAGE:-ghcr.io/mrbigporter/backend-api}:${IMAGE_TAG:-latest}
+    profiles: ["tools"]
+    entrypoint: ["/app/migrate"]
+    command: ["up"]
+    env_file:
+      - path: runtime.env
+        required: false
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [internal]
+    restart: "no"
+    logging: *default-logging
+
+  relay:
+    image: ${RELAY_IMAGE:-ghcr.io/mrbigporter/backend-relay}:${IMAGE_TAG:-latest}
+    profiles: ["full"]
+    env_file:
+      - path: runtime.env
+        required: false
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks: [internal, egress]
+    restart: unless-stopped
+    stop_grace_period: 40s
+    logging: *default-logging
+    cpus: 0.5
+    mem_limit: 256m
+
+  worker:
+    image: ${WORKER_IMAGE:-ghcr.io/mrbigporter/backend-worker}:${IMAGE_TAG:-latest}
+    profiles: ["full"]
+    env_file:
+      - path: runtime.env
+        required: false
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    # 宿主机目录需提前 chown 65534:65534（镜像里是 nobody）。
+    # 空间按「并发数 × 最大视频大小」预留。
+    volumes:
+      - ${WORKER_TMP_DIR:-/opt/blog/tmp/worker}:/tmp
+    networks: [internal, egress]
+    restart: unless-stopped
+    stop_grace_period: 40s
+    logging: *default-logging
+    cpus: 2
+    mem_limit: 1g
+
+networks:
+  # 数据服务只在这里，不接触外网。
+  internal:
+    internal: true
+  # api/relay/worker 需要访问 R2；同时接 internal 才能连 db/kafka。
+  egress:
+
+volumes:
+  pg_data:
+  redis_data:
+  kafka_data:

@@ -1,0 +1,7 @@
+# prod 覆盖项：app 只绑回环 8080，由宿主机 Caddy 终止 TLS。
+# 全栈启动必须显式带 --profile full：
+#   docker compose -f compose.base.yml -f compose.prod.yml --profile full up -d
+services:
+  api:
+    ports:
+      - "127.0.0.1:8080:8080"

@@ -1,0 +1,10 @@
+# staging 覆盖项：默认只跑 api + db + redis。
+# kafka/relay/worker 在 base 里带 full profile，这里不启用。
+services:
+  api:
+    ports:
+      - "127.0.0.1:8081:8080"
+    environment:
+      # staging 没有专用 R2 桶时保持关闭；否则 prod 配置会因 R2 缺失拒绝启动。
+      # 配好 staging 的 R2 后改成 true，并确认没有误用生产桶。
+      UPLOAD_ENABLED: "false"
