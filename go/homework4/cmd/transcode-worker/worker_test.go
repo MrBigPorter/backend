@@ -78,11 +78,11 @@ func (r *fakeRepo) snapshot() (marks []repository.TranscodeResult, failCode stri
 type fakeStore struct {
 	mu sync.Mutex
 
-	objects   map[string][]byte
-	putOrder  []string
-	deleted   []string
-	getErr    error
-	putErr    error
+	objects  map[string][]byte
+	putOrder []string
+	deleted  []string
+	getErr   error
+	putErr   error
 }
 
 func newFakeStore() *fakeStore {
