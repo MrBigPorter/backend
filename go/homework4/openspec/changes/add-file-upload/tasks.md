@@ -10,8 +10,8 @@
 
 ## 2. 配置、依赖与存储抽象
 
-- [ ] 2.1 在 `config/config.go` 增加上传与转码配置项（R2 凭据/桶/域名、TTL、四类大小上限、图片尺寸上限、pending 上限、用户配额、限流、Kafka、worker、ffmpeg、retry backoff）。验证：`config` 包测试覆盖每个默认值与环境变量覆盖。**进度：上传/R2 部分已完成；Kafka、worker、ffmpeg、retry backoff 待 tasks 9–10。**
-- [ ] 2.2 实现配置校验：R2 字段全空时 `dev`/`test` 注入 Disabled 并告警、`prod` 失败；部分缺失所有环境失败；`avatar ≤ image ≤ video`；TTL 范围；上传超时 + 5s ≤ `WriteTimeout` 与关闭等待。验证：表驱动测试覆盖全空/部分/非法组合。**进度：TTL/大小/尺寸/R2 全空与部分缺失已完成；`upload_request_timeout + 5s ≤ WriteTimeout/关闭等待` 待 7.3。**
+- [x] 2.1 在 `config/config.go` 增加上传与转码配置项（R2 凭据/桶/域名、TTL、四类大小上限、图片尺寸上限、pending 上限、用户配额、限流、Kafka、worker、ffmpeg、retry backoff）。验证：`TestLoadUploadDefaults`/`TestLoadUploadEnvOverride` 覆盖上传与 R2；`TestLoadTranscodeDefaults`/`TestLoadTranscodeEnvOverride` 覆盖 Kafka topic/outbox 轮询、consumer group、worker 数、任务/停机超时、ffmpeg 路径、切片参数与 retry backoff 的默认值和环境变量覆盖。
+- [x] 2.2 实现配置校验：R2 字段全空时 `dev`/`test` 注入 Disabled 并告警、`prod` 失败；部分缺失所有环境失败；`avatar ≤ image ≤ video`；TTL 范围；上传超时 + 5s ≤ `WriteTimeout` 与关闭等待。验证：R2 全空/部分缺失/完整由 `pkg/storage` 的 `TestNewFactory` 表驱动覆盖；`TestLoadUploadValidation`（含 `TestLoadUploadReportsAllErrors`）覆盖 TTL、大小、尺寸与超时预算；`TestLoadTranscodeValidation` 表驱动覆盖 worker/attempts/超时/切片/高度/线程越界、`kafka_max_poll_interval > transcode_job_timeout`、`transcode_stale_lock` 范围与跨字段关系、空路径/空 consumer group、非法 retry backoff。
 - [x] 2.3 引入 `github.com/aws/aws-sdk-go-v2` S3 客户端与 `golang.org/x/image/webp` 空导入，新增 `pkg/storage` 接口（PresignPut、PresignGet、Head、Copy、Delete、GetRange、GetObjectText）。验证：`go mod tidy -diff` 无差异（2026-12-07 已把 `x/image` 从 indirect 提为直接依赖），`go build ./...` 通过。
 - [x] 2.4 实现 R2 存储适配器与 Disabled 实现：endpoint 按 account_id 拼接、region `auto`、path-style、跨桶复制；Disabled 全部返回可识别的「上传未启用」错误。验证：用 `httptest` 或 fake S3 覆盖签名、HEAD、Range、Copy 参数，不访问真实 R2。
 - [x] 2.5 更新 `.env.example` 与 `docs/environment.md`：新增配置键、默认值、生产必填项、日志脱敏说明。验证：按文档填写后 `make run` 可启动，缺项时错误信息与文档一致。

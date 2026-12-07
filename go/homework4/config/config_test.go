@@ -813,3 +813,193 @@ jwt_secret: "`+devJWTSecret+`"
 		t.Fatalf("RateLimitIdleSeconds = %d，期望 60", cfg.RateLimitIdleSeconds)
 	}
 }
+
+// 转码/Kafka 配置的默认值与 design.md「Kafka / HLS 配置」表一致。
+func TestLoadTranscodeDefaults(t *testing.T) {
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+
+	if cfg.KafkaBrokers != "localhost:9092" {
+		t.Fatalf("KafkaBrokers = %q，期望 localhost:9092", cfg.KafkaBrokers)
+	}
+	if cfg.KafkaOutboxPollInterval != time.Second || cfg.KafkaOutboxBatch != 100 {
+		t.Fatalf("outbox 轮询 = %s/%d，期望 1s/100",
+			cfg.KafkaOutboxPollInterval, cfg.KafkaOutboxBatch)
+	}
+	if cfg.KafkaTranscodeTopic != "video.transcode.jobs" || cfg.KafkaTranscodeDLQTopic != "video.transcode.dlq" {
+		t.Fatalf("topic = %q/%q", cfg.KafkaTranscodeTopic, cfg.KafkaTranscodeDLQTopic)
+	}
+	if cfg.TranscodeStaleLock != 35*time.Minute || cfg.TranscodeSegmentURLTTL != 6*time.Hour {
+		t.Fatalf("stale lock/segment TTL = %s/%s，期望 35m/6h",
+			cfg.TranscodeStaleLock, cfg.TranscodeSegmentURLTTL)
+	}
+	if !cfg.TranscodeEnabled {
+		t.Fatal("TranscodeEnabled = false，期望默认开启")
+	}
+	if cfg.KafkaConsumerGroup != "transcode-workers" {
+		t.Fatalf("KafkaConsumerGroup = %q，期望 transcode-workers", cfg.KafkaConsumerGroup)
+	}
+	if cfg.KafkaMaxPollInterval != 40*time.Minute {
+		t.Fatalf("KafkaMaxPollInterval = %s，期望 40m", cfg.KafkaMaxPollInterval)
+	}
+	if cfg.TranscodeWorkers != 2 || cfg.TranscodeMaxAttempts != 3 {
+		t.Fatalf("workers/attempts = %d/%d，期望 2/3", cfg.TranscodeWorkers, cfg.TranscodeMaxAttempts)
+	}
+	if cfg.TranscodeJobTimeout != 30*time.Minute || cfg.TranscodeShutdownTimeout != 30*time.Second {
+		t.Fatalf("job/shutdown 超时 = %s/%s，期望 30m/30s",
+			cfg.TranscodeJobTimeout, cfg.TranscodeShutdownTimeout)
+	}
+	if cfg.TranscodeFFmpegPath != "ffmpeg" || cfg.TranscodeFFprobePath != "ffprobe" {
+		t.Fatalf("ffmpeg/ffprobe = %q/%q", cfg.TranscodeFFmpegPath, cfg.TranscodeFFprobePath)
+	}
+	if cfg.TranscodeMaxDuration != 2*time.Hour {
+		t.Fatalf("TranscodeMaxDuration = %s，期望 2h", cfg.TranscodeMaxDuration)
+	}
+	if cfg.TranscodeSegmentSeconds != 6 || cfg.TranscodeMaxHeight != 720 || cfg.TranscodeFFmpegThreads != 2 {
+		t.Fatalf("segment/height/threads = %d/%d/%d，期望 6/720/2",
+			cfg.TranscodeSegmentSeconds, cfg.TranscodeMaxHeight, cfg.TranscodeFFmpegThreads)
+	}
+	if cfg.TranscodeRetryBackoff != "1m,5m,15m" {
+		t.Fatalf("TranscodeRetryBackoff = %q，期望 1m,5m,15m", cfg.TranscodeRetryBackoff)
+	}
+}
+
+// 转码/Kafka 配置都要能被环境变量覆盖。
+func TestLoadTranscodeEnvOverride(t *testing.T) {
+	t.Setenv("KAFKA_BROKERS", "kafka:9092,kafka2:9092")
+	t.Setenv("KAFKA_OUTBOX_POLL_INTERVAL", "2s")
+	t.Setenv("KAFKA_OUTBOX_BATCH", "50")
+	t.Setenv("KAFKA_TRANSCODE_TOPIC", "test.jobs")
+	t.Setenv("KAFKA_TRANSCODE_DLQ_TOPIC", "test.dlq")
+	t.Setenv("TRANSCODE_STALE_LOCK", "25m")
+	t.Setenv("TRANSCODE_SEGMENT_URL_TTL", "2h")
+	t.Setenv("TRANSCODE_ENABLED", "false")
+	t.Setenv("KAFKA_CONSUMER_GROUP", "test-workers")
+	t.Setenv("KAFKA_MAX_POLL_INTERVAL", "50m")
+	t.Setenv("TRANSCODE_WORKERS", "4")
+	t.Setenv("TRANSCODE_MAX_ATTEMPTS", "5")
+	t.Setenv("TRANSCODE_JOB_TIMEOUT", "20m")
+	t.Setenv("TRANSCODE_SHUTDOWN_TIMEOUT", "45s")
+	t.Setenv("TRANSCODE_FFMPEG_PATH", "/opt/ffmpeg")
+	t.Setenv("TRANSCODE_FFPROBE_PATH", "/opt/ffprobe")
+	t.Setenv("TRANSCODE_MAX_DURATION", "1h")
+	t.Setenv("TRANSCODE_SEGMENT_SECONDS", "8")
+	t.Setenv("TRANSCODE_MAX_HEIGHT", "480")
+	t.Setenv("TRANSCODE_FFMPEG_THREADS", "4")
+	t.Setenv("TRANSCODE_RETRY_BACKOFF", "30s,2m")
+
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+
+	if cfg.KafkaBrokers != "kafka:9092,kafka2:9092" {
+		t.Fatalf("KafkaBrokers = %q", cfg.KafkaBrokers)
+	}
+	if cfg.KafkaOutboxPollInterval != 2*time.Second || cfg.KafkaOutboxBatch != 50 {
+		t.Fatalf("outbox 轮询 = %s/%d，期望 2s/50", cfg.KafkaOutboxPollInterval, cfg.KafkaOutboxBatch)
+	}
+	if cfg.KafkaTranscodeTopic != "test.jobs" || cfg.KafkaTranscodeDLQTopic != "test.dlq" {
+		t.Fatalf("topic = %q/%q", cfg.KafkaTranscodeTopic, cfg.KafkaTranscodeDLQTopic)
+	}
+	if cfg.TranscodeStaleLock != 25*time.Minute || cfg.TranscodeSegmentURLTTL != 2*time.Hour {
+		t.Fatalf("stale lock/segment TTL = %s/%s，期望 25m/2h",
+			cfg.TranscodeStaleLock, cfg.TranscodeSegmentURLTTL)
+	}
+	if cfg.TranscodeEnabled {
+		t.Fatal("TranscodeEnabled = true，期望被环境变量覆盖为 false")
+	}
+	if cfg.KafkaConsumerGroup != "test-workers" || cfg.KafkaMaxPollInterval != 50*time.Minute {
+		t.Fatalf("group/max poll = %q/%s", cfg.KafkaConsumerGroup, cfg.KafkaMaxPollInterval)
+	}
+	if cfg.TranscodeWorkers != 4 || cfg.TranscodeMaxAttempts != 5 {
+		t.Fatalf("workers/attempts = %d/%d，期望 4/5", cfg.TranscodeWorkers, cfg.TranscodeMaxAttempts)
+	}
+	if cfg.TranscodeJobTimeout != 20*time.Minute || cfg.TranscodeShutdownTimeout != 45*time.Second {
+		t.Fatalf("job/shutdown 超时 = %s/%s，期望 20m/45s",
+			cfg.TranscodeJobTimeout, cfg.TranscodeShutdownTimeout)
+	}
+	if cfg.TranscodeFFmpegPath != "/opt/ffmpeg" || cfg.TranscodeFFprobePath != "/opt/ffprobe" {
+		t.Fatalf("ffmpeg/ffprobe = %q/%q", cfg.TranscodeFFmpegPath, cfg.TranscodeFFprobePath)
+	}
+	if cfg.TranscodeMaxDuration != time.Hour {
+		t.Fatalf("TranscodeMaxDuration = %s，期望 1h", cfg.TranscodeMaxDuration)
+	}
+	if cfg.TranscodeSegmentSeconds != 8 || cfg.TranscodeMaxHeight != 480 || cfg.TranscodeFFmpegThreads != 4 {
+		t.Fatalf("segment/height/threads = %d/%d/%d，期望 8/480/4",
+			cfg.TranscodeSegmentSeconds, cfg.TranscodeMaxHeight, cfg.TranscodeFFmpegThreads)
+	}
+	if cfg.TranscodeRetryBackoff != "30s,2m" {
+		t.Fatalf("TranscodeRetryBackoff = %q，期望 30s,2m", cfg.TranscodeRetryBackoff)
+	}
+}
+
+// 转码/Kafka 配置越界或交叉关系不成立时，启动阶段一次报全。
+func TestLoadTranscodeValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{"worker 数太少", `transcode_workers: 0`, "transcode_workers"},
+		{"worker 数太多", `transcode_workers: 9`, "transcode_workers"},
+		{"重试次数为 0", `transcode_max_attempts: 0`, "transcode_max_attempts"},
+		{"重试次数太多", `transcode_max_attempts: 11`, "transcode_max_attempts"},
+		{"任务超时太短", `transcode_job_timeout: "30s"`, "transcode_job_timeout"},
+		{"任务超时太长", `transcode_job_timeout: "2h"`, "transcode_job_timeout"},
+		{"停机宽限太短", `transcode_shutdown_timeout: "1s"`, "transcode_shutdown_timeout"},
+		{"停机宽限太长", `transcode_shutdown_timeout: "2m"`, "transcode_shutdown_timeout"},
+		{"最长时长太短", `transcode_max_duration: "30s"`, "transcode_max_duration"},
+		{"最长时长太长", `transcode_max_duration: "7h"`, "transcode_max_duration"},
+		{"切片 URL TTL 太短", `transcode_segment_url_ttl: "1m"`, "transcode_segment_url_ttl"},
+		{"切片 URL TTL 太长", `transcode_segment_url_ttl: "7h"`, "transcode_segment_url_ttl"},
+		{"切片时长为 1", `transcode_segment_seconds: 1`, "transcode_segment_seconds"},
+		{"切片时长为 11", `transcode_segment_seconds: 11`, "transcode_segment_seconds"},
+		{"高度太低", `transcode_max_height: 100`, "transcode_max_height"},
+		{"高度太高", `transcode_max_height: 4000`, "transcode_max_height"},
+		{"线程数为 0", `transcode_ffmpeg_threads: 0`, "transcode_ffmpeg_threads"},
+		{"线程数太多", `transcode_ffmpeg_threads: 9`, "transcode_ffmpeg_threads"},
+		{"poll 间隔不大于任务超时", `kafka_max_poll_interval: "10m"`, "kafka_max_poll_interval"},
+		{"ffmpeg 路径为空", `transcode_ffmpeg_path: ""`, "transcode_ffmpeg_path"},
+		{"ffprobe 路径为空", `transcode_ffprobe_path: ""`, "transcode_ffprobe_path"},
+		{"consumer group 为空", `kafka_consumer_group: ""`, "kafka_consumer_group"},
+		{"重试退避为 0", `transcode_retry_backoff: "0s"`, "transcode_retry_backoff"},
+		{"stale lock 小于 1m", `transcode_stale_lock: "30s"`, "transcode_stale_lock"},
+		{"stale lock 不大于任务超时", `transcode_stale_lock: "30m"`, "transcode_stale_lock"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`+tc.body)
+
+			_, err := loadWith(t, "dev", dir)
+			if err == nil {
+				t.Fatalf("期望报错包含 %q，实际加载成功", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("错误信息 = %q，期望包含 %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
