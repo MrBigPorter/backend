@@ -23,6 +23,20 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-08 5xx 日志只有状态码，定位不到用户和原始错误
+
+- **现象**：访问日志只有 `method/path/status/latency/client_ip`，`respondInternal` 直接写 500 响应，不打原始 `err`。线上出现 500 时只能按时间窗翻别的日志，`request_id` 有而 `user_id` 没有，不知道是谁触发的、错在哪一步。
+
+  ```text
+  level=INFO msg=http_request request_id=... method=POST path=/api/v1/files ... status=500
+  ```
+
+- **影响**：5xx 排查从「一条日志」变成「多份日志对时间」；存储/数据库错误的原始信息（bucket、key、SQL 片段）只存在于响应之外的某处，用户报障时无法复现。访问日志也回答不了「这个用户今天失败了多少次」。
+- **原因**：[handlers/errors.go](../handlers/errors.go) 的 `respondInternal` 只负责映射响应码；[middleware/accesslog.go](../middleware/accesslog.go) 的 `attrs` 没有 `user_id`。两者都缺少「服务端错误要能自证」这一层。
+- **解法**：`respondInternal` 在 500 分支写一条 `internal_error`，带 `user_id/method/path/err`；`request_id` 已在 AccessLog 挂到 logger 的 base attrs，不重复加。访问日志 `attrs` 增加 `user_id`，匿名记为 `0`（用户 ID 从 1 起），字段始终存在便于检索。签名参数与 R2 凭据不进入日志。
+- **怎么提前发现**：`TestRespondInternalLogsDiagnostics` 注入存储错误后断言日志含四个定位字段与原始错误，并断言不含 `X-Amz-Signature`/`X-Amz-Credential`/secret；`TestAccessLogUserID` 覆盖已登录与匿名两种取值。
+- **关联**：[handlers/errors.go](../handlers/errors.go)、[middleware/accesslog.go](../middleware/accesslog.go)、`handlers/errors_test.go`、`middleware/accesslog_test.go`、`add-file-upload` 任务 6.6。504 在超时分支提前返回，但日志写在分支之前，因此同样记录（`TestRespondInternalLogsDeadline`）。
+
 ## 2026-12-08 同一个存储接口，404 只有部分方法翻译成哨兵错误
 
 - **现象**：数据库里文件 `status=ready`、`playlist_key` 有值，但 R2 里的 manifest 已被删。请求 `GET /files/:id/hls/index.m3u8` 返回 **500**，日志里是：

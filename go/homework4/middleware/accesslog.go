@@ -52,6 +52,7 @@ func AccessLog(base *slog.Logger, q *logqueue.Queue) gin.HandlerFunc {
 		// 关键：先把 *gin.Context 上的值读成局部变量。
 		// Gin 会复用 Context，闭包晚执行时不能再碰 c。
 		attrs := []any{
+			"user_id", c.GetUint("user_id"),
 			"method", c.Request.Method,
 			"path", c.Request.URL.Path,
 			"status", status,

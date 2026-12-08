@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"blog/pkg/logger"
 	"blog/pkg/response"
 
 	"github.com/gin-gonic/gin"
@@ -16,10 +17,16 @@ import (
 // 驱动返回的错误不一定会包 context.DeadlineExceeded（pgx 会拼成
 // "timeout: context deadline exceeded; sql: ..."），所以还要看请求 ctx 本身。
 func respondInternal(c *gin.Context, err error, msg string) {
+	logger.FromContext(c.Request.Context()).Error("internal_error",
+		"user_id", c.GetUint("user_id"),
+		"method", c.Request.Method,
+		"path", c.Request.URL.Path,
+		"err", err)
 	if errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(c.Request.Context().Err(), context.DeadlineExceeded) {
 		response.Timeout(c, "请求超时")
 		return
 	}
+
 	response.Internal(c, msg)
 }

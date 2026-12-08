@@ -68,6 +68,10 @@ func newAccessLogEngineWithQueue(t *testing.T, w io.Writer, q *logqueue.Queue) *
 		logger.FromContext(c.Request.Context()).Info("from_handler")
 		c.Status(http.StatusOK)
 	})
+	r.GET("/me", func(c *gin.Context) {
+		c.Set("user_id", uint(7))
+		response.Ok(c, gin.H{"ok": true})
+	})
 	return r
 }
 
@@ -213,6 +217,30 @@ func waitForLog(t *testing.T, buf interface{ String() string }, substr string) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("等待日志 %q 超时，当前内容: %s", substr, buf.String())
+}
+
+// 6.6：访问日志要能回答「是谁的请求」。已登录带 user_id，匿名不加。
+func TestAccessLogUserID(t *testing.T) {
+	t.Run("已登录带 user_id", func(t *testing.T) {
+		var buf bytes.Buffer
+		doAccessLogGet(t, newAccessLogEngine(t, &buf), "/me")
+
+		out := buf.String()
+		if !strings.Contains(out, "msg=http_request") || !strings.Contains(out, "user_id=7") {
+			t.Fatalf("访问日志缺少 user_id=7: %s", out)
+		}
+	})
+
+	// 匿名请求固定记 user_id=0（用户 ID 从 1 起），字段始终存在便于检索。
+	t.Run("匿名记 user_id=0", func(t *testing.T) {
+		var buf bytes.Buffer
+		doAccessLogGet(t, newAccessLogEngine(t, &buf), "/ok")
+
+		out := buf.String()
+		if !strings.Contains(out, "msg=http_request") || !strings.Contains(out, "user_id=0") {
+			t.Fatalf("匿名访问日志缺少 user_id=0: %s", out)
+		}
+	})
 }
 
 func TestAccessLogHandlerUsesSameLogger(t *testing.T) {

@@ -55,7 +55,7 @@
 - [x] 6.3 实现 `DELETE /files/{id}`：条件删除、区分 404/409、ready 时尽力删最终对象与 HLS 前缀、重复删除幂等。验证：`TestFileRepositoryDeleteFile` 覆盖未绑定/已绑定/queued/processing/已删除/并发；`TestUploadHandlerDelete*` 覆盖 200/400/401/404/409/500 与 R2 删除参数。
 - [x] 6.4 定义头像绑定契约供迭代 4 调用：校验归属、purpose=avatar、status=ready，事务内写 `users.avatar_file_id`、`users.avatar_url`、`files.attached_at`（接口可先留 service 方法，路由由迭代 4 提供）。验证：`TestFileRepositoryAttachAvatar`/`DetachAvatar` 覆盖条件更新与幂等；`TestFileServiceBindAvatar`/`UnbindAvatar` 覆盖校验与公开 URL；"解绑后可删"断言绑定期间 `DeleteFile` 失败、解绑后成功。`users` 两列随迭代 4 的 000007 补齐。
 - [x] 6.5 更新 `docs/api.md` 的访问/删除接口与 `docs/errors.md` 的 41300/41500/409 语义。验证：`docs/api.md` 元数据/下载/流/删除四节齐全；`docs/errors.md` 的 41300/41500/409/404 文案与 `handlers/upload.go` 实际返回逐条对齐（413 `文件超过大小限制`、415 presign `不支持的文件类型` / complete `文件类型与声明不一致`、404 `文件不存在或已失效`、409 `文件尚未就绪` / `文件状态已变化，请重新发起上传` / `文件正在使用或转码中，无法删除`）。
-- [ ] 6.6 补 5xx 错误日志：`respondInternal` 记录 `request_id`、`user_id`、`method/path` 与 `err`；访问日志增加 `user_id`。验证：注入 DB/存储错误后日志可定位到用户与错误内容，且签名 URL/R2 凭据不出现。
+- [x] 6.6 补 5xx 错误日志：`respondInternal` 记录 `request_id`、`user_id`、`method/path` 与 `err`；访问日志增加 `user_id`。验证：`TestRespondInternalLogsDiagnostics` 断言 500 日志含 `request_id=trace-6-6`、`user_id=7`、`method=GET`、`path=/files/9` 与原始错误，且不含 `X-Amz-Signature`/`X-Amz-Credential`/secret；`TestAccessLogUserID` 断言已登录 `user_id=7`、匿名固定 `user_id=0`；`TestRespondInternalLogsDeadline` 断言 504 也写 `internal_error`（日志在超时分支之前）。`request_id` 沿用 logger base attrs，无需重复注入。
 - [x] 6.7 统一越权契约：在 `docs/adversarial-checklist.md` 与 `docs/api.md` 明确「他人资源一律 404，不用 403 泄露存在性」，消除检查表 §4 的 403/404 冲突。验证：`docs/adversarial-checklist.md` §4 验收与提问已注明文件/上传接口例外并指向 `docs/api.md`（该文件失败表已是 404）；13.5 实测用户 4 访问用户 3 的 meta/download/stream/manifest/delete 全部 404，行未变。
 
 ## 7. 路由、超时与按用户限流
@@ -135,7 +135,7 @@
 | 异常故障 | 覆盖 | 5.4、5.10、5.11、9.2、9.6、10.5、10.9、10.10、13.3：R2 超时/5xx、HEAD 404、Copy 失败、复制后 DB 失败、恢复重试（`TestR2ErrorMapping`：Head/GetObject/Copy 的 404 → `ErrNotFound`，5xx 与连接中断不误判）；Kafka 不可用时 complete 仍成功且 outbox 待发、broker 重启、发布 ack 超时、worker 崩溃、ffmpeg 超时/磁盘不足、重试退避、DLQ |
 | 生命周期 | 覆盖 | 1.1、8.1、8.4、9.3、9.4、10.6、11.4、13.2：pending 过期 janitor、SIGTERM 中断 complete/janitor、迁移 5↔6、attached 删除保护；outbox pending→published、queued→processing→ready/failed、offset 提交、SIGTERM worker、stale lock 回收、删除文件清理 HLS |
 | 数据量 | 覆盖 | 8.2、9.7、13.4：100 MB 视频、1M files 行配额/清理查询 `EXPLAIN`、后端 RSS 不随文件大小增长；1M outbox 行 relay 批量、1M 转码行、consumer lag、worker RSS/临时磁盘有界 |
-| 安全 | 覆盖 | 4.2、5.8、5.9、6.1、6.3、6.6、6.7、7.2、10.7、13.5：IDOR、客户端 key 注入被忽略、签名 URL 过期/重放、文件名穿越、日志无凭据、CORS 预检；IDOR manifest、segment 路径穿越、ffmpeg 无 shell 注入、Kafka 消息/日志不含内容或签名、DLQ 不暴露、本地 PLAINTEXT 边界 |
+| 安全 | 覆盖 | 4.2、5.8、5.9、6.1、6.3、6.6、6.7、7.2、10.7、13.5：IDOR、客户端 key 注入被忽略、签名 URL 过期/重放、文件名穿越、日志无凭据（`TestRespondInternalLogsDiagnostics` 断言 5xx 日志含用户/方法/路径/错误且无签名参数）、CORS 预检；IDOR manifest、segment 路径穿越、ffmpeg 无 shell 注入、Kafka 消息/日志不含内容或签名、DLQ 不暴露、本地 PLAINTEXT 边界 |
 
 ## Workflow follow-up
 

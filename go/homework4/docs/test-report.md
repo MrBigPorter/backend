@@ -922,3 +922,37 @@ go test ./pkg/storage -run TestR2ErrorMapping -race -count=1 -v
 | `连接中断不当作不存在` | PASS | hijack 后直接断开连接，错误不被误判成 404 |
 
 另跑 `go test ./pkg/storage ./service ./cmd/transcode-worker -race -count=1`，三包均 `ok`。连带影响：`HLSManifest` 现在能拿到 `ErrNotFound`，但 handler 仍统一返回 500，是否透出 404 已在 tasks 5.11 备注，留作后续。
+
+## 12. 6.6 5xx 日志补齐后复测（17:22）
+
+口径同 §9–§11：报告主体仍是 16:29 全量，本节只记录 6.6 的针对性复测。
+
+修复内容：`handlers/errors.go` 的 `respondInternal` 写 `internal_error`，字段为 `user_id/method/path/err`（`request_id` 来自 AccessLog 挂到 logger 的 base attrs）；日志放在超时判断之前，500 与 504 都记录；`middleware/accesslog.go` 的 `attrs` 增加 `user_id`，匿名请求记为 `0`。
+
+复测命令与日志：
+
+```bash
+go test ./handlers ./middleware -run 'TestRespondInternal|TestAccessLog' -race -count=1 -v
+# 日志 /tmp/h4-66-20261208-172210.log
+```
+
+结果 `ok`（退出码 0），新增用例：
+
+| 用例 | 结果 | 断言 |
+|---|---|---|
+| `TestRespondInternalLogsDiagnostics` | PASS | 500 日志含 `msg=internal_error`、`request_id=trace-6-6`、`user_id=7`、`method=GET`、`path=/files/9` 与原始 `err`；不含 `X-Amz-Signature`/`X-Amz-Credential`/secret |
+| `TestAccessLogUserID/已登录带_user_id` | PASS | 已登录请求访问日志出现 `user_id=7` |
+| `TestAccessLogUserID/匿名记_user_id=0` | PASS | 匿名请求字段存在且为 `user_id=0` |
+
+另跑 `go test ./handlers ./middleware -race -count=1`（全包），两包均 `ok`（handlers 75.7s、middleware 4.0s）。
+
+504 补测（17:30）：日志上移到超时判断之前后，请求 ctx 已超时仍返回 504/50400，同时写出 `internal_error`。
+
+```bash
+go test ./handlers -run TestRespondInternal -race -count=1 -v
+# 日志 /tmp/h4-66-504-20261208-173000.log
+```
+
+| 用例 | 结果 | 断言 |
+|---|---|---|
+| `TestRespondInternalLogsDeadline` | PASS | 504 日志含 `msg=internal_error`、`request_id=trace-504`、`user_id=9`、`path=/slow` 与原始超时错误 |
