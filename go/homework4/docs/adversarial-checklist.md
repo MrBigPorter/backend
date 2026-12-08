@@ -324,3 +324,18 @@ make verify                # 矩阵 + 包级测试门禁（给了 TEST_LOG 时�
 | 数据量 | 覆盖 | 10 万篇 `EXPLAIN (ANALYZE, BUFFERS)`；tasks 6.2 |
 | 安全 | 覆盖 | IDOR、坏 token、SQL 注入；tasks 6.5、6.13 |
 ```
+
+### 9.1 `add-file-upload` 逐项反查（13.7，2026-12-08）
+
+按 1–8 节逐项过了一遍本 change，结论：**无未决项**。每类的落点如下（tasks 编号见 `openspec/changes/archive/2026-12-08-add-file-upload/tasks.md`）：
+
+| 维度 | 落点 | 证据 |
+|---|---|---|
+| 并发 | 3.6/3.7/3.8、6.3、7.2、9.6、10.2 | `TestFileRepositoryPresignQuotaConcurrent`（50 并发不超卖）、`TestFileRepositoryCompleteIfPendingConcurrent`、`TestFileRepositoryCompleteRaceLost*`、`TestFileRepositoryClaimExpiredPendingConcurrent`、`TestWorkerSkipsDuplicateMessage`、`TestRelayTickProduceTimeout`、`TestRateLimiterMiddlewareWithKeyUsersIndependent` |
+| 数据量 | 8.2、9.7、10.11、13.4 | 1M `files`/`video_transcodes`/`outbox` 下配额、领取、清理 `EXPLAIN` 全走索引；`TestFileServiceHLSManifestSegmentCap`；API 响应 302 体 481 B、RSS 25–32 MB 不随文件大小增长 |
+| 生命周期 | 7.3、8.4、9.3/9.4、10.6、11.4 | HTTP 读/写/空闲超时与 35s 关闭等待；`TestRunFileJanitorCancelsInFlightRound`；relay/worker SIGTERM `exit=0`（`scripts/check-graceful-shutdown.sh`）；删除文件清理 HLS |
+| 权限 | 6.7、13.5 | 他人文件 meta/download/stream/manifest/delete 一律 404；客户端 `key` 字段被忽略；签名 URL 过期重放 403、改签名 403 |
+| 坏输入 | 5.1–5.11、13.5 | 四类大小上限、MIME/魔法字节、m4a/HEIC/AVIF 伪装、4097×4097、文件名穿越、manifest 绝对 URL/`../`/`URI=`、ffmpeg 参数数组 |
+| 依赖故障 | 5.4/5.10/5.11、9.2、10.9/10.10、13.3 | R2 404/5xx/连接中断映射；Kafka 停机 complete 仍成功、恢复后补发；ffmpeg 超时/磁盘不足落库重试；worker SIGKILL 后 stale 回收 |
+| 观测 | 6.6、13.5 | 5xx 日志含 `request_id`/`user_id`/method/path/err，日志无签名与密钥；访问日志满时累计 `access_log_dropped_total`。`/metrics` 端点仍未实现，属 `docs/architecture.md` 的目标态，本 change 不引入 |
+| 验收 | 13.6、13.7 | `openspec validate --strict`、`make check-matrix ALL=1`、`make check-tests`、`make check-report`、`git diff --check` 全部通过；19:19 全量 497 顶层 + 655 子测试 0 失败 |

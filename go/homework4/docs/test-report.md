@@ -6,32 +6,31 @@
 
 | 项 | 值 |
 |---|---|
-| 运行时间 | 2026-12-08 16:29（UTC+8） |
-| 代码基线 | `83ea0ce` + 工作区未提交改动（6 个文件：`repository/file.go`、`service/janitor.go`、两个测试文件、`tasks.md` 与本报告） |
+| 运行时间 | 2026-12-08 19:19（UTC+8） |
+| 代码基线 | `18b8ef6`（工作区另有本报告 §5.3 的收尾修改，不影响测试） |
 | 操作系统 | macOS 26.7.2（arm64） |
 | Go | 1.27.4 |
 | 数据库 | PostgreSQL 18.7，宿主端口 5433 |
 | 测试库 | `blog_test`，迁移版本 6；不使用开发库 `blog` |
 | 全量命令 | `TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' go test -race -count=1 -v ./...` |
 | 冒烟命令 | `SMOKE_BASE_URL=http://127.0.0.1:18080 go test -tags smoke -count=1 -v -run '^TestSmoke$' ./smoke` |
-| 全量日志 | `/tmp/h4-full-20261208-162920.log`（不提交） |
-| 失败复跑日志 | `/tmp/h4-repo-20261208-163122.log`（不提交） |
+| 全量日志 | `/tmp/h4-full-20261208-191958.log`（不提交） |
 | 冒烟日志 | `/tmp/h4-smoke-20261208-153302.log`（不提交） |
 
-第 2–4 节只使用上述三个日志作为执行证据。没有日志支撑的手工操作不写成 PASS。第 8 节的补充实测另有日志，逐项列在对应小节。
+第 2–4 节只使用全量与冒烟日志作为执行证据。没有日志支撑的手工操作不写成 PASS。第 8 节的补充实测另有日志，逐项列在对应小节。
 
 ## 2. 结果总览
 
-下面的统计块由 `./scripts/test-report-stats.sh /tmp/h4-full-20261208-162920.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
+下面的统计块由 `./scripts/test-report-stats.sh /tmp/h4-full-20261208-191958.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
 
 <!-- stats:begin -->
 | 口径 | 数量 |
 |---|---:|
-| 顶层测试 | 486 |
-| 子测试 | 634 |
-| 合计 RUN | 1120 |
-| PASS | 1118 |
-| FAIL | 2 |
+| 顶层测试 | 497 |
+| 子测试 | 655 |
+| 合计 RUN | 1152 |
+| PASS | 1152 |
+| FAIL | 0 |
 | SKIP | 0 |
 
 | 包 | 顶层用例 | 结果 |
@@ -42,9 +41,9 @@
 | `blog/cmd/transcode-worker` | 15 | ok |
 | `blog/config` | 17 | ok |
 | `blog/db` | 9 | ok |
-| `blog/handlers` | 94 | ok |
-| `blog/internal/app` | 25 | ok |
-| `blog/middleware` | 33 | ok |
+| `blog/handlers` | 96 | ok |
+| `blog/internal/app` | 26 | ok |
+| `blog/middleware` | 34 | ok |
 | `blog/migrations` | 5 | ok |
 | `blog/models` | 3 | ok |
 | `blog/pkg/bloom` | 4 | ok |
@@ -57,57 +56,26 @@
 | `blog/pkg/pagination` | 3 | ok |
 | `blog/pkg/requestid` | 3 | ok |
 | `blog/pkg/response` | 5 | ok |
-| `blog/pkg/storage` | 5 | ok |
+| `blog/pkg/storage` | 7 | ok |
 | `blog/pkg/token` | 2 | ok |
-| `blog/repository` | 68 | FAIL |
+| `blog/repository` | 70 | ok |
 | `blog/router` | 7 | ok |
-| `blog/service` | 145 | ok |
+| `blog/service` | 148 | ok |
 | `blog/smoke` | 0 | no test files |
 <!-- stats:end -->
 
 说明：
 
-- FAIL 的 2 条是同一个用例的父测试与失败子测试：`TestFileRepositoryDeleteIfUnused` 和 `TestFileRepositoryDeleteIfUnused/rejected_不可删`。
-- 顶层用例 PASS 485、FAIL 1；子测试 PASS 633、FAIL 1。
+- 本次全量 0 失败：497 个顶层用例 + 655 个子测试，1152 次 RUN 全部 PASS。
+- 26 个有测试的包全部 `ok`；`blog/smoke` 只在 `smoke` 构建标签下编译，不参与全量。
 - 冒烟是单独一次运行：1 个顶层用例 `TestSmoke` + 12 个子测试，全部 PASS。
 - 本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，普通 `go test` 显示 `[no test files]`，单独运行。`blog` 与 `blog/cmd/migrate` 是入口包，用子进程验证退出码（见 4.7、4.8）。
 
 ## 3. 失败项
 
-### 3.1 原始输出
+本次全量运行 0 失败，无失败原文可记录。
 
-```text
-=== RUN   TestFileRepositoryDeleteIfUnused/rejected_不可删
-    file_test.go:393: rejected 删除 rows = 1, 期望 0
---- FAIL: TestFileRepositoryDeleteIfUnused (0.16s)
-    --- PASS: TestFileRepositoryDeleteIfUnused/pending_未绑定可删 (0.01s)
-    --- PASS: TestFileRepositoryDeleteIfUnused/已绑定不可删 (0.00s)
-    --- PASS: TestFileRepositoryDeleteIfUnused/转码中不可删_queued (0.00s)
-    --- PASS: TestFileRepositoryDeleteIfUnused/转码中不可删_processing (0.00s)
-    --- PASS: TestFileRepositoryDeleteIfUnused/转码已结束可删 (0.00s)
-    --- FAIL: TestFileRepositoryDeleteIfUnused/rejected_不可删 (0.00s)
-```
-
-### 3.2 根因
-
-`repository.DeleteIfUnused` 当前只过滤 `attached_at IS NULL` 和活动转码行，没有限制文件状态。3.7 要求只允许删除 `pending` / `ready`，实现缺少 `status IN ('pending','ready')` 条件，因此 `rejected` 行也能被软删。
-
-### 3.3 复跑确认
-
-单独复跑该用例，结果相同：
-
-```bash
-TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
-  go test -race -count=1 -v -run '^TestFileRepositoryDeleteIfUnused$' ./repository
-```
-
-日志 `/tmp/h4-repo-20261208-163122.log` 中同样是 `rejected 删除 rows = 1, 期望 0`。不是包间并行导致的偶发失败。
-
-### 3.4 影响与处理
-
-- 影响：状态为 `rejected` 的文件记录可能被清理逻辑误删，违反文件生命周期约束。
-- 本次处理：报告中保留修复前的失败证据作为基线；3.7 已于同日修复并针对性复测通过，见 §9。
-- 修复内容：`DeleteIfUnused` 增加 `status IN ('pending','ready')`，产品代码由用户编写。
+修复前的失败基线 `TestFileRepositoryDeleteIfUnused/rejected_不可删` 属于 3.7，已于同日修复并针对性复测通过，命令与日志见 §9。
 
 ## 4. 按功能场景的用例
 
@@ -311,7 +279,7 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 | TC-UPL-014 | 仓储删除文件 | 文件不同状态 | 删除附件/视频、他人、不存在、已绑定、转码中、重复、并发 | 可删的软删；视频清转码行；不可删返回 `ErrFileInUse`；重复/并发只删一次 | `TestFileRepositoryDeleteFile` | PASS | PASS |
 | TC-UPL-015 | 配额内创建 pending | 用户在配额边界 | 数量上限、字节配额边界、50 并发 | 不超配额；并发下仍原子，不超卖 | `TestFileRepositoryCreatePendingWithinQuota`、`TestFileRepositoryPresignQuotaConcurrent` | PASS | PASS |
 | TC-UPL-016 | pending 创建、查询与完成 | 测试库 | 创建后查询、complete 条件更新、并发 complete | 创建成功；complete 只成功一次；并发只有一个赢家 | `TestFileRepositoryCreatePendingAndFind`、`TestFileRepositoryCompleteIfPending`、`TestFileRepositoryCompleteIfPendingConcurrent` | PASS | PASS |
-| TC-UPL-017 | 未使用文件删除 | pending/已绑定/转码中/rejected | 调用 `DeleteIfUnused` | pending 未绑定可删；已绑定/转码中不可删；rejected 不可删 | `TestFileRepositoryDeleteIfUnused` | **FAIL**：`rejected` 子测试 `rows = 1`，期望 0 | **FAIL** |
+| TC-UPL-017 | 未使用文件删除 | pending/已绑定/转码中/rejected | 调用 `DeleteIfUnused` | pending 未绑定可删；已绑定/转码中不可删；rejected 不可删 | `TestFileRepositoryDeleteIfUnused` | PASS（3.7 修复后，§9 复测） | PASS |
 | TC-UPL-018 | 配额统计与过期领取 | pending 过期/未过期 | 统计、`ClaimExpiredPending`（1 万条）、`RejectIfPending` | 统计准确；领取只取过期且 batch 固定；reject 只影响 pending | `TestFileRepositoryQuotaAndPendingCount`、`TestFileRepositoryClaimExpiredPending`、`TestFileRepositoryClaimExpiredPendingConcurrent`、`TestFileRepositoryClaimExpiredPendingTenThousand`、`TestFileRepositoryRejectIfPending` | PASS | PASS |
 | TC-UPL-019 | outbox 与视频完成事务 | 视频文件 pending | 创建 outbox、视频 complete、回滚、竞态、查转码行 | outbox 与状态同事务；回滚不留半成品；竞态按赢家结果补偿 | `TestFileRepositoryCreateOutbox`、`TestFileRepositoryCompleteVideoIfPending`、`TestFileRepositoryCompleteVideoRollback`、`TestFileRepositoryCompleteVideoRaceLost`、`TestFileRepositoryFindTranscodeByFileID` | PASS | PASS |
 | TC-UPL-020 | presign 头像与类型矩阵 | 已登录 | avatar jpeg/png/webp、图片、mp4/webm、pdf、zip | 支持类型返回 URL；key 前缀正确 | `TestFileServicePresignAvatar`、`TestFileServicePresignContentTypes` | PASS | PASS |
@@ -402,9 +370,9 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 
 | 项目 | 结果 |
 |---|---|
-| 全量 `go test -race ./...` | 486 顶层 + 634 子测试；1118 PASS / 2 FAIL / 0 SKIP |
+| 全量 `go test -race ./...` | 497 顶层 + 655 子测试；1152 PASS / 0 FAIL / 0 SKIP |
 | 冒烟 `TestSmoke` | 1 顶层 + 12 子测试全 PASS |
-| 覆盖率 `go test -cover ./...` | 26 个包有数字；`repository` 84.1%（仍含红项），`blog` 71.4%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
+| 覆盖率 `go test -cover ./...` | 27 个包有数字；`service` 85.9%、`blog` 71.4%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
 | `/healthz` 降级 | PASS：停库后 503 / `50301` / 无泄漏，起回恢复 200 |
 | SIGTERM 生命周期 | PASS：relay/worker `exit=0`、`0s` 退出 |
 | 容量 10 万 / 20 万 | PASS：4 个接口 200，15–45 ms |
@@ -434,21 +402,20 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 
 ### 5.3 代码缺口（不是测试项）
 
-以下任务在 `openspec/changes/add-file-upload/tasks.md` 中仍未勾选（3.7、3.8 已完成，见括号与 §9）。它们属于产品代码没实现，和「测没测」无关；跑测试不会让它们消失，本报告不把它们判定为通过。
+`add-file-upload` 的 tasks.md 已无未勾选项，产品代码缺口清零。13.7 反查期间发现并已修复的缺口，针对性复测见对应小节：
 
-- 3.7：已于 2026-12-08 修复并针对性复测通过（见 §9），不在缺口清单内。
-- 3.8：已完成（工作区）：`ClaimExpiredPending` 在单事务里完成 `FOR UPDATE SKIP LOCKED` 与置 `rejected`，`janitor.RunOnce` 只删对象；验证用例已通过，tasks.md 已勾选。
-- 5.8：预签名 PUT 未约束实际字节数，绕过 complete 可超配额上传。
-- 5.9：已于 2026-12-08 修复并针对性复测通过（见 §10），不在缺口清单内。
-- 5.11：已于 2026-12-08 修复并针对性复测通过（见 §11），不在缺口清单内。
-- 6.6：`respondInternal` 未记录 `request_id`/`user_id`，访问日志也没有 `user_id`。
-- 8.4：janitor 的在途轮次不随停机取消，SIGTERM 后要等一轮结束。
-- 9.7：outbox 清理/领取缺索引，1M 行时 `ORDER BY id` 走 pkey 过滤 90 万行（实测 280 ms）。
-- 10.11：manifest 没有切片数上限，超大 manifest 会无界占用内存与签名调用。
+- 3.7：`DeleteIfUnused` 缺 `status IN ('pending','ready')`（§9）。
+- 5.8：预签名 PUT 未约束实际字节数（§13）。
+- 5.9：m4a/HEIC/AVIF 伪装视频（§10）。
+- 5.11：R2 错误映射不分 404/5xx（§11）。
+- 6.6：5xx 日志缺用户与错误上下文（§12）。
+- 8.4：janitor 在途轮次不随停机取消（§14）。
+- 9.7：outbox 领取/清理缺部分索引与稳定排序（§15）。
+- 10.11：manifest 无切片数上限（§16）。
 
 ### 5.4 口径限制
 
-- 本报告主体（第 1–4、7 节）覆盖 2026-12-08 16:29 的全量运行；第 8.1 节覆盖率重跑于 16:31，其余补充实测执行于 15:09–15:27。换代码、换数据库版本、换机器后都需要重新执行。
+- 本报告主体（第 1–4、7 节）覆盖 2026-12-08 19:19 的全量运行；覆盖率数据来自收尾阶段的 `make check-tests`，第 8 节补充实测执行于 15:09–15:27 及后续针对性复测。换代码、换数据库版本、换机器后都需要重新执行。
 - 日志在 `/tmp`，不随仓库提交；复现命令见第 7、8 节。
 - 全量运行使用 `-race`；第 8 节的补充实测未开 `-race`。容量与压测都是本机单机、同一台机器上发请求，不能替代真实压测、故障注入和多实例验证；多实例只验证了限流器独立计数。
 
@@ -482,13 +449,12 @@ $ git diff --check
 
 $ make check-tests
 OK: 27 个包已检查，无「没有测试文件 / 0% 覆盖率」（service 85.9%；blog/smoke 仅有 smoke 标签）
-# 注意：blog/repository 有测试未通过；正确性由 make test 把关
 
-$ make check-report TEST_LOG=/tmp/h4-full-20261208-162920.log
+$ make check-report TEST_LOG=/tmp/h4-full-20261208-191958.log
 OK: 报告与日志一致；日志中的顶层用例全部覆盖；报告中的测试名全部存在
 ```
 
-说明：`Makefile` 中没有 `make check` 目标；迁移验收使用 `go test ./migrations` 或启动时的 `checkSchema`。`make check-tests` 只回答「每个包有没有测试」，测试是否正确仍由 `make test` 与第 3 节的失败项说明负责。
+说明：`Makefile` 中没有 `make check` 目标；迁移验收使用 `go test ./migrations` 或启动时的 `checkSchema`。`make check-tests` 只回答「每个包有没有测试」，测试是否正确仍由 `make test` 负责；本次全量已 0 失败。
 
 ## 7. 复现方式与本次实测证据
 
@@ -503,25 +469,24 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
   > /tmp/h4-full-$(date +%Y%m%d-%H%M%S).log 2>&1
 ```
 
-退出码：`1`（存在失败用例时 `go test` 整体非 0，属预期）。
+退出码：`0`（全部通过）。
 
-本次实测（`/tmp/h4-full-20261208-162920.log`，16:29:20 启动，16:30:47 写完）：
+本次实测（`/tmp/h4-full-20261208-191958.log`，19:19:58 启动，19:21 写完）：
 
-- 486 个顶层用例 + 634 个子测试，共 1120 次 `=== RUN`；1118 PASS、2 FAIL、0 SKIP。
-- 26 个有测试的包：25 个 `ok`，`blog/repository` 为 `FAIL`。
-- 失败仅 `TestFileRepositoryDeleteIfUnused`（父测试）与其子测试 `rejected_不可删`，原文见 3.1，根因见 3.2。
+- 497 个顶层用例 + 655 个子测试，共 1152 次 `=== RUN`；1152 PASS、0 FAIL、0 SKIP。
+- 26 个有测试的包全部 `ok`；`blog/smoke` 不参与全量。
 
 核对：
 
 ```bash
-LOG=/tmp/h4-full-20261208-162920.log
-grep -cE '^=== RUN   Test[^/]+$'   "$LOG"   # 486  顶层用例
-grep -cE '^=== RUN   Test[^/]+/.+$' "$LOG"  # 634  子测试
-grep -cE '^(    )?--- PASS:' "$LOG"        # 1118
-grep -cE '^(    )?--- FAIL:' "$LOG"        # 2    父测试 + failed 子测试
+LOG=/tmp/h4-full-20261208-191958.log
+grep -cE '^=== RUN   Test[^/]+$'   "$LOG"   # 497  顶层用例
+grep -cE '^=== RUN   Test[^/]+/.+$' "$LOG"  # 655  子测试
+grep -cE '^(    )?--- PASS:' "$LOG"        # 1152
+grep -cE '^(    )?--- FAIL:' "$LOG"        # 0
 grep -cE '^(    )?--- SKIP:' "$LOG"        # 0
-grep -cE '^ok  ' "$LOG"                    # 25
-grep -cE '^FAIL[[:space:]]+blog/' "$LOG"   # 1
+grep -cE '^ok[[:space:]]' "$LOG"           # 26
+grep -cE '^FAIL[[:space:]]+blog/' "$LOG"   # 0
 ```
 
 上面的计数若与本报告不一致，说明代码或环境已经变化，不能继续引用本报告的数字，需要重跑并更新。
@@ -529,27 +494,12 @@ grep -cE '^FAIL[[:space:]]+blog/' "$LOG"   # 1
 第 2 节的统计块由该日志生成，并可用下面的命令核对（统计块逐字一致、日志中的顶层用例都出现在报告、报告中的测试名都存在）：
 
 ```bash
-make check-report TEST_LOG=/tmp/h4-full-20261208-162920.log
+make check-report TEST_LOG=/tmp/h4-full-20261208-191958.log
 ```
 
 ### 7.2 失败包单独复跑
 
-```bash
-TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
-  go test -race -count=1 -v -run '^TestFileRepositoryDeleteIfUnused$' ./repository
-```
-
-退出码：`1`。
-
-本次实测（`/tmp/h4-repo-20261208-163122.log`）：包耗时 0.676s，`TestFileRepositoryDeleteIfUnused` 0.24s，仍停在 `file_test.go:393: rejected 删除 rows = 1, 期望 0`；其余 5 个子测试 PASS。故障包在全量运行里单独失败，因此这是可稳定复现的失败，不是偶发。
-
-核对：
-
-```bash
-grep -n '期望 0' /tmp/h4-repo-20261208-163122.log
-```
-
-若这一行变成 PASS，说明 3.7 已修复，本报告的失败项与判定需要同步更新。
+本次全量 0 失败，没有需要单独复跑的问题包。修复前的 3.7 红项与复跑证据保留在 §9。
 
 ### 7.3 冒烟
 
@@ -596,7 +546,7 @@ DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
 
 ## 8. 补充实测（15:09–15:27，另含 16:31 覆盖率重跑）
 
-第 2–4 节只收 16:29 的 `go test ./...` 与 15:33 的 `TestSmoke` 两次运行（其中新增的四个包测试也在全量运行内）。本节补跑第 5.1 节列为未执行的项目：覆盖率、`/healthz` 降级、SIGTERM 生命周期、容量、真实 R2 + Kafka 转码链路、多实例限流、并发压测、R2 5xx、ffmpeg 重试进入死信、Kafka 不可用。全部在 `blog_test` 上执行；结束后测试数据已清零，`blog-transcode-worker` 已恢复运行，18080–18082 端口已释放。
+第 2–4 节只收 19:19 的 `go test ./...` 与 15:33 的 `TestSmoke` 两次运行（其中新增的四个包测试也在全量运行内）。本节补跑第 5.1 节列为未执行的项目：覆盖率、`/healthz` 降级、SIGTERM 生命周期、容量、真实 R2 + Kafka 转码链路、多实例限流、并发压测、R2 5xx、ffmpeg 重试进入死信、Kafka 不可用。全部在 `blog_test` 上执行；结束后测试数据已清零，`blog-transcode-worker` 已恢复运行，18080–18082 端口已释放。
 
 ### 8.1 覆盖率
 
@@ -618,7 +568,7 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 | `blog/handlers` | 92.6% | `blog/pkg/response` | 52.4% |
 | `blog/internal/app` | 61.2% | `blog/pkg/storage` | 75.9% |
 | `blog/middleware` | 92.6% | `blog/pkg/token` | 90.0% |
-| `blog/migrations` | 56.2% | `blog/repository` | 84.1%（仍含那条 FAIL） |
+| `blog/migrations` | 56.2% | `blog/repository` | 84.1% |
 | `blog/models` | 25.0% | `blog/router` | 73.5% |
 | `blog/pkg/bloom` | 85.7% | `blog/service` | 85.9% |
 | `blog/pkg/cache` | 93.3% | `blog/pkg/counter` | 100.0% |
@@ -839,7 +789,7 @@ id=14 attempts=3 published=t
 
 ## 9. 3.7 修复后复测（16:50）
 
-第 1–4、7.1 节仍以 16:29 的全量为基线，那次运行时 3.7 未修，所以 §3 的失败记录和 §2 的 `2 FAIL` 保持原样。3.7 修复后只做了针对性复测，**没有重跑全量**，因此统计块不更新。
+第 1–4、7.1 节现以 19:19 的全量为基线（497 顶层 + 655 子测试，0 失败），本节保留 3.7 修复时的针对性复测作为过程证据。
 
 修复内容：`repository.DeleteIfUnused` 增加 `status IN ('pending','ready')`，`rejected` 行不再被用户 DELETE 改写；`DeletedAt` 已置的行仍走「重复删除幂等」，`queued`/`processing` 仍由 `NOT EXISTS` 子查询挡住。
 
@@ -871,7 +821,7 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 
 ## 10. 5.9 修复后复测（16:56）
 
-与 §9 同样的口径：报告主体仍是 16:29 全量，本节只记录 5.9 修复后的针对性复测，不改统计块。
+与 §9 同样的口径：报告主体仍是 19:19 全量，本节只记录 5.9 修复后的针对性复测，不改统计块。
 
 修复内容：`detectMIME` 在 `ftyp` 之后读取 major brand（文件偏移 8–12），`M4A `/`M4B `/`M4P ` 返回 `audio/mp4`，`heic`/`heix`/`heim`/`heis`/`hevc`/`hevx`/`mif1` 返回 `image/heic`，`avif`/`avis` 返回 `image/avif`；未知 brand 仍返回 `video/mp4`，避免误伤 3gp 等合法容器。complete 侧不需要新错误码：探测结果与声明的 `Content-Type` 不一致即 415（`error_code=magic`）。
 
@@ -902,7 +852,7 @@ go test ./service \
 
 ## 11. 5.11 修复后复测（17:10）
 
-口径同 §9/§10：报告主体仍是 16:29 全量，本节只记录 5.11 修复后的针对性复测。
+口径同 §9/§10：报告主体仍是 19:19 全量，本节只记录 5.11 修复后的针对性复测。
 
 修复内容：`pkg/storage/r2.go` 的 `GetObject` 与 `Copy` 不再只包一层 `fmt.Errorf`，改为调用 `mapS3Error`，404 统一映射为 `storage.ErrNotFound`；`GetObjectText` 走 `GetObject`，自动跟随。`PutObject` 保持原样（写入失败没有「不存在」语义）。
 
@@ -925,7 +875,7 @@ go test ./pkg/storage -run TestR2ErrorMapping -race -count=1 -v
 
 ## 12. 6.6 5xx 日志补齐后复测（17:22）
 
-口径同 §9–§11：报告主体仍是 16:29 全量，本节只记录 6.6 的针对性复测。
+口径同 §9–§11：报告主体仍是 19:19 全量，本节只记录 6.6 的针对性复测。
 
 修复内容：`handlers/errors.go` 的 `respondInternal` 写 `internal_error`，字段为 `user_id/method/path/err`（`request_id` 来自 AccessLog 挂到 logger 的 base attrs）；日志放在超时判断之前，500 与 504 都记录；`middleware/accesslog.go` 的 `attrs` 增加 `user_id`，匿名请求记为 `0`。
 
@@ -959,7 +909,7 @@ go test ./handlers -run TestRespondInternalLogsDeadline -race -count=1 -v
 
 ## 13. 5.8 修复后复测（17:46）
 
-口径同 §9–§12：报告主体仍是 16:29 全量，本节只记录 5.8 的针对性复测。
+口径同 §9–§12：报告主体仍是 19:19 全量，本节只记录 5.8 的针对性复测。
 
 修复内容：`storage.Store.PresignPut` 增加 `size` 参数，`pkg/storage/r2.go` 把它放进 `PutObjectInput.ContentLength`，使 `Content-Length` 进入 `X-Amz-SignedHeaders`；实际字节数不符时 R2 返回 `403 SignatureDoesNotMatch`。`service.Presign` 传 `in.SizeBytes`，接口响应形状不变（`method=PUT` + `headers`）。
 
@@ -994,7 +944,7 @@ PUT 1024 bytes -> 200
 
 ## 14. 8.4 janitor 停机取消在途轮次复测（18:08）
 
-口径同 §9–§13：报告主体仍是 16:29 全量，本节只记录 8.4 的针对性复测。
+口径同 §9–§13：报告主体仍是 19:19 全量，本节只记录 8.4 的针对性复测。
 
 修复内容：`runFileJanitor` 参数由 `stop <-chan struct{}` 改为可取消的 `ctx context.Context`；调用处创建 `janitorCtx` 并在停机 `defer` 里 `janitorCancel()`。每轮 `roundCtx` 从 `janitorCtx` 派生（`WithTimeout(ctx, 30s)`），因此停机时在途的 `RunOnce`（`ClaimExpiredPending` / `store.Delete`）立即收到取消；`ctx.Err() != nil` 时直接返回，不再把停机取消记成「清理过期上传失败」。
 
@@ -1017,7 +967,7 @@ go test -race -count=1 -v ./internal/app
 
 ## 15. 9.7 outbox 索引与排序修复后复测（19:02）
 
-口径同 §9–§14：报告主体仍是 16:29 全量，本节只记录 9.7 的针对性复测。
+口径同 §9–§14：报告主体仍是 19:19 全量，本节只记录 9.7 的针对性复测。
 
 修复内容：
 
@@ -1048,7 +998,7 @@ TEST_DATABASE_URL=... go test -race -count=1 ./repository ./migrations
 
 ## 16. 10.11 HLS manifest 切片数上限复测（19:16）
 
-口径同 §9–§15：报告主体仍是 16:29 全量，本节只记录 10.11 的针对性复测。
+口径同 §9–§15：报告主体仍是 19:19 全量，本节只记录 10.11 的针对性复测。
 
 修复内容：`service/file.go` 的 `rewriteHLSManifest` 增加 `maxHLSSegments = 10000`，每遇到一个合法切片行先计数，超过上限立即返回 `ErrManifestInvalid`，不再继续调用 `PresignGet`。超限错误在 handler 走默认分支（500 + `respondInternal` 的 5xx 日志），该映射已有 `TestUploadHandlerHLSManifestIllegalLine` 覆盖，未新增 handler 用例。
 

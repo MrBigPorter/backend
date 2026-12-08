@@ -46,6 +46,11 @@
 - **WHEN** 从版本 6 执行 `down 1`
 - **THEN** 先删除 `outbox`，再删除 `video_transcodes`，最后删除 `files`；版本回到 5，`users`/`posts`/`comments` 不受影响
 
+#### Scenario: 000006 重复升降级
+
+- **WHEN** 在测试库执行 `up` → `down 1` → `up`
+- **THEN** 每次结构与首次 `up` 一致，无重复建表或残留对象错误
+
 #### Scenario: 从版本 6 升级到 000007
 
 - **WHEN** 版本 6 的数据库执行 `up`

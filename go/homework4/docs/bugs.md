@@ -108,7 +108,7 @@
 
 - **怎么提前发现**：`TestR2ErrorMapping` 用 httptest 假 S3，分别返回 404、500、连接中断（hijack 后直接断开），断言 404 能被 `errors.Is(err, storage.ErrNotFound)` 识别、5xx 与中断不被误判，覆盖 Head/GetObject/GetObjectText/Copy。原则：**同一个接口的多个方法要共用同一套错误翻译**，不能按方法各写各的；新增方法时对照兄弟方法抄错误处理。
 
-- **关联**：[pkg/storage/r2.go](../pkg/storage/r2.go) 的 `mapS3Error`、`GetObject`、`Copy`；[pkg/storage/r2_test.go](../pkg/storage/r2_test.go) 的 `TestR2ErrorMapping`；`openspec/changes/add-file-upload/tasks.md` 的 5.11；[test-report.md](test-report.md) §11。
+- **关联**：[pkg/storage/r2.go](../pkg/storage/r2.go) 的 `mapS3Error`、`GetObject`、`Copy`；[pkg/storage/r2_test.go](../pkg/storage/r2_test.go) 的 `TestR2ErrorMapping`；`openspec/changes/archive/2026-12-08-add-file-upload/tasks.md` 的 5.11；[test-report.md](test-report.md) §11。
 
 ## 2026-12-08 只认 ftyp 就判视频，m4a/HEIC 混进转码队列
 
@@ -155,7 +155,7 @@
 
 - **怎么提前发现**：`TestDetectMIME` 增加了 m4a/m4b/HEIC/heix/AVIF 与 mp42/avc1/未知 brand 的样本；`TestFileServiceCompleteRejectsAudioOnlyContainer` 在 complete 层断言 m4a 冒充 mp4、HEIC 冒充 png 都返回 415、`error_code=magic`、不写转码行、不复制正式对象。原则：**容器魔数只能证明「是这类容器」，不能证明「有需要的流」**；凡是靠下游解析器（ffprobe/ffmpeg、图片解码器）才能发现的问题，尽量在入口用同一维度先挡，否则错误会晚到、且分类失真。
 
-- **关联**：[service/file.go](../service/file.go) 的 `detectMIME`、`Complete`；[service/file_test.go](../service/file_test.go) 的 `TestDetectMIME`、`TestFileServiceCompleteRejectsAudioOnlyContainer`；`openspec/changes/add-file-upload/tasks.md` 的 5.9；[test-report.md](test-report.md) §10。
+- **关联**：[service/file.go](../service/file.go) 的 `detectMIME`、`Complete`；[service/file_test.go](../service/file_test.go) 的 `TestDetectMIME`、`TestFileServiceCompleteRejectsAudioOnlyContainer`；`openspec/changes/archive/2026-12-08-add-file-upload/tasks.md` 的 5.9；[test-report.md](test-report.md) §10。
 
 ## 2026-12-08 complete 与 delete 竞态，R2 留下无主正式文件（跨系统无补偿）
 
@@ -207,7 +207,7 @@
 
 - **怎么提前发现**：单线程测试永远发现不了，必须真库并发交替跑 complete/delete。task 3.7 的验收用例：`TestFileServiceCompleteRaceLostToDelete`、`TestFileServiceCompleteRaceLostToJanitor`、`TestFileServiceCompleteRaceLostToComplete`、`TestFileRepositoryDeleteIfUnused/rejected_不可删`，断言「DB 无行时桶里没有 `files/`/`avatars/` 残留」。检查思路：凡是「改数据库 + 改 R2/Kafka/文件」的多步操作，问一句「中间失败或被杀，谁来收尾」；没有答案就按补偿处理。
 
-- **关联**：[service/file.go](../service/file.go) 的 `Complete`/`Delete`；[repository/file.go](../repository/file.go) 的 `CompleteIfPending`、`DeleteIfUnused`；`openspec/changes/add-file-upload/tasks.md` 的 3.7；上文「2026-12-08 并发 presign 绕过上传配额」中的跨系统/收尾讨论。
+- **关联**：[service/file.go](../service/file.go) 的 `Complete`/`Delete`；[repository/file.go](../repository/file.go) 的 `CompleteIfPending`、`DeleteIfUnused`；`openspec/changes/archive/2026-12-08-add-file-upload/tasks.md` 的 3.7；上文「2026-12-08 并发 presign 绕过上传配额」中的跨系统/收尾讨论。
 
 ## 2026-12-08 janitor 领取与标记分两步，两个实例会重复处理同一批 pending（锁只在事务内有效）
 
@@ -251,7 +251,7 @@
 
 - **怎么提前发现**：`TestFileRepositoryClaimExpiredPending` 断言领取后行已是 `rejected`、`expires_at` 清零，且第二次领取为空；`TestFileRepositoryClaimExpiredPendingConcurrent` 用两个 goroutine 各循环领取 20 行，断言每个 ID 只出现一次、最终全部 `rejected`；`TestFileJanitorRunOnceCleansExpiredPending` 断言每行只删一次对象。旧实现下并发用例会稳定失败（行不被标记，反复领到）。原则：看到 `FOR UPDATE`/`SKIP LOCKED` 先问一句「这条语句在事务里吗」，不在事务里就只是一次性快照锁。
 
-- **关联**：[repository/file.go](../repository/file.go) 的 `ClaimExpiredPending`；[service/janitor.go](../service/janitor.go) 的 `RunOnce`；[repository/file_test.go](../repository/file_test.go)、[service/janitor_test.go](../service/janitor_test.go)；`openspec/changes/add-file-upload/tasks.md` 的 3.8；上文 3.6/3.7 条目。
+- **关联**：[repository/file.go](../repository/file.go) 的 `ClaimExpiredPending`；[service/janitor.go](../service/janitor.go) 的 `RunOnce`；[repository/file_test.go](../repository/file_test.go)、[service/janitor_test.go](../service/janitor_test.go)；`openspec/changes/archive/2026-12-08-add-file-upload/tasks.md` 的 3.8；上文 3.6/3.7 条目。
 
 ## 2026-12-08 并发 presign 绕过上传配额（check-then-act）
 
@@ -301,7 +301,7 @@
 
   原则：只要看到「先 SELECT 再根据结果 INSERT/UPDATE」，就按 `docs/adversarial-checklist.md` 的并发项做多轮压测；`-race` 检测不到这种数据库层竞态。
 
-- **关联**：[repository/file_quota_test.go](../repository/file_quota_test.go)；[service/file.go](../service/file.go) 的 `Presign`；[repository/file.go](../repository/file.go)；`openspec/changes/add-file-upload/tasks.md` 的 3.6–3.8；上文「2026-12-02 UPDATE 影响行数为 0」的 TOCTOU 讨论。
+- **关联**：[repository/file_quota_test.go](../repository/file_quota_test.go)；[service/file.go](../service/file.go) 的 `Presign`；[repository/file.go](../repository/file.go)；`openspec/changes/archive/2026-12-08-add-file-upload/tasks.md` 的 3.6–3.8；上文「2026-12-02 UPDATE 影响行数为 0」的 TOCTOU 讨论。
 
 ## 2026-12-05 负缓存挡住重复 ID，挡不住并发首访和随机 ID
 

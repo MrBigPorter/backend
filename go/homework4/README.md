@@ -1,6 +1,6 @@
 # Blog 后端 — 设计文档
 
-Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 3.5「文件上传、HLS 与转码 Kafka」已实现**（`openspec/changes/add-file-upload`，迁移 000006）：预签名直传 R2、`files` 状态机与配额、`video_transcodes` + 事务性 `outbox`、Kafka `video.transcode.jobs`、独立 `transcode-worker`（ffmpeg 单码率 HLS）、outbox relay、按用户限流与 HLS manifest 接口；集成验收 13.1–13.6 已通过，13.7 待 3.7–3.8 等产品代码缺口补齐后收口。迭代 3「规模与查询」已归档（2026-12-05）；迭代 2 文章生命周期、迭代 1 评论与生产基线、迭代 0（注册、登录、鉴权、文章 CRUD）、用户数据访问收口与审计修复均已归档。
+Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 3.5「文件上传、HLS 与转码 Kafka」已实现**（`openspec/changes/archive/2026-12-08-add-file-upload`，迁移 000006）：预签名直传 R2、`files` 状态机与配额、`video_transcodes` + 事务性 `outbox`、Kafka `video.transcode.jobs`、独立 `transcode-worker`（ffmpeg 单码率 HLS）、outbox relay、按用户限流与 HLS manifest 接口；集成验收 13.1–13.7 全部通过；变更已归档（2026-12-08）。迭代 3「规模与查询」已归档（2026-12-05）；迭代 2 文章生命周期、迭代 1 评论与生产基线、迭代 0（注册、登录、鉴权、文章 CRUD）、用户数据访问收口与审计修复均已归档。
 
 下一步是补齐 `add-file-upload` 剩余产品代码任务并归档，然后开始迭代 4「用户体系」（`openspec/changes/add-user-system`，迁移 000007，头像改为绑定 `files`）；迭代 4.5「异步邮件/通知」与迭代 7 的日志 Kafka 缓冲作为后续独立 change。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
 
@@ -76,7 +76,7 @@ set -a; source .env; set +a
 
 分页响应用六字段信封（`items/total/page/size/total_pages/has_next`），默认 `page=1&size=10`，`size` 上限 100。请求/响应示例与错误码见 [docs/api.md](docs/api.md)、[docs/errors.md](docs/errors.md)。
 
-**迭代 3.5 文件接口**（已实现，见 `openspec/changes/add-file-upload/`）：`POST /api/v1/uploads/presign`、`POST /api/v1/uploads/{id}/complete`、`GET /api/v1/files/{id}`、`GET /api/v1/files/{id}/download`、`GET /api/v1/files/{id}/stream`、`DELETE /api/v1/files/{id}`、`GET /api/v1/files/{id}/hls/index.m3u8`。全部需要登录且只允许本人访问（他人文件一律 404）；文件字节经预签名 URL 直传/直读 R2，后端不代理；manifest 里的切片改写为短时签名 URL。
+**迭代 3.5 文件接口**（已实现，见 `openspec/changes/archive/2026-12-08-add-file-upload/`）：`POST /api/v1/uploads/presign`、`POST /api/v1/uploads/{id}/complete`、`GET /api/v1/files/{id}`、`GET /api/v1/files/{id}/download`、`GET /api/v1/files/{id}/stream`、`DELETE /api/v1/files/{id}`、`GET /api/v1/files/{id}/hls/index.m3u8`。全部需要登录且只允许本人访问（他人文件一律 404）；文件字节经预签名 URL 直传/直读 R2，后端不代理；manifest 里的切片改写为短时签名 URL。
 
 ## 功能规格（OpenSpec）
 

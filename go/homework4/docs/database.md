@@ -308,7 +308,7 @@ down 只删三个索引，**保留 `pg_trgm` 扩展**：可能有其他查询依
 
 ### 迭代 3.5：文件上传（000006）
 
-up 建三张表；完整 DDL 见 `openspec/changes/add-file-upload/design.md` 与 `migrations/000006_files.up.sql`。要点：
+up 建三张表；完整 DDL 见 `openspec/changes/archive/2026-12-08-add-file-upload/design.md` 与 `migrations/000006_files.up.sql`。要点：
 
 ```sql
 CREATE TABLE files (...);              -- 统一暂存 + 定稿、状态机、attached_at

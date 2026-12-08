@@ -10,7 +10,7 @@
 | 1 | 评论 + 生产基线 | 评论 | golang-migrate、优雅关闭、Request-ID、healthz、slog 结构化日志、统一错误出口、Makefile、首批测试 | 基线迁移、建表+外键+索引、down | **作业交付点** |
 | 2 | 文章生命周期 | 草稿/发布、软删除、浏览量 | 状态机、GORM 软删除、atomic 计数+Ticker、异步日志、超时中间件 | 加列+默认值+回填、数据迁移、索引 | 可交付 |
 | 3 | 规模与查询 | 公开/作者列表分页、评论分页、标题搜索、热门文章 | 六字段分页信封、`pg_trgm` 搜索、热门 Top N、Redis 缓存（TTL 抖动/负缓存/singleflight/布隆）、IP 令牌桶限流 | 索引、`pg_trgm` 扩展、并发建索引的坑 | 已交付并归档（2026-12-05） |
-| 3.5 | 文件上传、HLS 与转码 Kafka | 头像/附件预签名直传、校验、文件生命周期；视频异步转码与 HLS | R2 直传、暂存+CopyObject、事务性 outbox、Kafka consumer group、独立 ffmpeg worker、分组超时与按用户限流 | 000006 三张新表、up/down、对象存储不随迁移删除 | 规划完成，待实施 |
+| 3.5 | 文件上传、HLS 与转码 Kafka | 头像/附件预签名直传、校验、文件生命周期；视频异步转码与 HLS | R2 直传、暂存+CopyObject、事务性 outbox、Kafka consumer group、独立 ffmpeg worker、分组超时与按用户限流 | 000006 三张新表、up/down、对象存储不随迁移删除 | 已完成并归档（2026-12-08） |
 | 4 | 用户体系 | 昵称、头像绑定、角色、改密码、评论审核/管理员 | RBAC（DB 权威 role，不入 JWT）、RequireAdmin、评论审核状态机 | 加列回填、`avatar_file_id` 外键、大小写不敏感唯一索引 | 可交付（迁移 000007） |
 | 4.5 | 异步邮件/通知 | 注册欢迎/验证、登录提醒、改密通知、评论审核结果 | 复用事务性 outbox 与 Kafka，`mail-worker` + SMTP，失败重试与死信 | 通知投递表、唯一事件键 | 规划占位，迭代 4 后另开 change |
 | 5 | 标签系统 | 标签、按标签筛选 | GORM many2many | 关联表、复合主键、唯一约束 | 可交付 |
@@ -37,9 +37,9 @@
 - 限流是单实例语义：每个进程各自维护 IP 限流器 `map`，多实例部署时实际阈值是「单实例阈值 × 实例数」；同一 NAT 出口的多个用户共享一个 IP 配额。
 - 布隆过滤器只适合单实例：本实例看不到其他实例的发布事件，多实例须关闭或改为共享/定期重建；删除不从位图移除，残留只会多查一次库。
 
-## 迭代 3.5 — 文件上传、HLS 与转码 Kafka（规划）
+## 迭代 3.5 — 文件上传、HLS 与转码 Kafka（已完成，2026-12-08 归档）
 
-`add-file-upload` 排在迭代 4 前，交付两个 capability：`file-upload` 与 `video-hls`。迁移 `000006_files` 建 `files`、`video_transcodes`、`outbox`；所有文件字节由浏览器预签名直传 R2，后端只做校验、元数据与访问授权。视频 complete 在同一事务写 outbox，`outbox-relay` 发布到 Kafka，`transcode-worker` 用 consumer group 消费并生成单码率 HLS。API 不连 Kafka、不跑 ffmpeg，Kafka 故障时上传仍成功。头像上限 2 MiB、图片 10 MiB、视频 100 MiB、文档 25 MiB；HLS 为私有桶，播放接口动态签发 segment 地址。详见 `openspec/changes/add-file-upload/`。
+`add-file-upload` 排在迭代 4 前，交付两个 capability：`file-upload` 与 `video-hls`。迁移 `000006_files` 建 `files`、`video_transcodes`、`outbox`；所有文件字节由浏览器预签名直传 R2，后端只做校验、元数据与访问授权。视频 complete 在同一事务写 outbox，`outbox-relay` 发布到 Kafka，`transcode-worker` 用 consumer group 消费并生成单码率 HLS。API 不连 Kafka、不跑 ffmpeg，Kafka 故障时上传仍成功。头像上限 2 MiB、图片 10 MiB、视频 100 MiB、文档 25 MiB；HLS 为私有桶，播放接口动态签发 segment 地址。详见 `openspec/changes/archive/2026-12-08-add-file-upload/`。
 
 **边界**：单节点 KRaft、PLAINTEXT；不做多码率、DRM、HLS 加密、缩略图、病毒扫描、分片上传。异步邮件与日志 Kafka 缓冲不在本 change 内。
 
