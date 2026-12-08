@@ -23,6 +23,34 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-08 同一个存储接口，404 只有部分方法翻译成哨兵错误
+
+- **现象**：数据库里文件 `status=ready`、`playlist_key` 有值，但 R2 里的 manifest 已被删。请求 `GET /files/:id/hls/index.m3u8` 返回 **500**，日志里是：
+
+  ```text
+  storage: get private/hls/7/index.m3u8: operation error S3: GetObject,
+  https response error StatusCode: 404 ... NoSuchKey: NoSuchKey
+  ```
+
+  而同一个服务里 `Head` 拿到 404 会返回 `ErrObjectMissing`（404）。同样是「对象不存在」，两个入口给出不同结果。
+
+- **影响**：用户看到 500 而不是 404，客户端会当成服务故障重试；worker 下载源文件时 `GetObject` 返回原始错误，`errors.Is(err, storage.ErrNotFound)` 为假，分不出「对象永久没了」和「网络抖动」，只能按普通失败重试 3 次后落 `failed`。监控上这两种情况的指标也混在一起。
+
+- **原因**：[pkg/storage/r2.go](../pkg/storage/r2.go) 里 `Head` 和 `GetRange` 的错误经过 `mapS3Error`（把 SDK 的 `*awshttp.ResponseError` 且状态 404 翻译成 `ErrNotFound`），但 `GetObject` 和 `Copy` 直接 `fmt.Errorf(... %w, err)` 原样上抛：
+
+  ```go
+  // GetObject（旧）
+  return nil, fmt.Errorf("storage: get %s/%s: %w", bucket, key, err) // 没有 ErrNotFound
+  ```
+
+  SDK 的 404 信息一直都在（`ResponseError.HTTPStatusCode()`），只是没人翻译。上层只看哨兵错误，所以「认不出来」。
+
+- **解法**（5.11，已实现，提交 `bd205e1`）：`GetObject` 改成 `mapS3Error(err, "get", bucket, key)`，`Copy` 改成 `mapS3Error(err, "copy", srcBucket, srcKey)`；`GetObjectText` 走 `GetObject` 自动跟随。`PutObject` 不改——写入失败没有「对象不存在」语义。
+
+- **怎么提前发现**：`TestR2ErrorMapping` 用 httptest 假 S3，分别返回 404、500、连接中断（hijack 后直接断开），断言 404 能被 `errors.Is(err, storage.ErrNotFound)` 识别、5xx 与中断不被误判，覆盖 Head/GetObject/GetObjectText/Copy。原则：**同一个接口的多个方法要共用同一套错误翻译**，不能按方法各写各的；新增方法时对照兄弟方法抄错误处理。
+
+- **关联**：[pkg/storage/r2.go](../pkg/storage/r2.go) 的 `mapS3Error`、`GetObject`、`Copy`；[pkg/storage/r2_test.go](../pkg/storage/r2_test.go) 的 `TestR2ErrorMapping`；`openspec/changes/add-file-upload/tasks.md` 的 5.11；[test-report.md](test-report.md) §11。
+
 ## 2026-12-08 只认 ftyp 就判视频，m4a/HEIC 混进转码队列
 
 - **现象**：上传一个 m4a（纯音频）并声明 `video/mp4`：presign 和 PUT 的 Content-Type 都是 `video/mp4`，HEAD 返回的类型也一致，`detectMIME` 看到 offset 4 的 `ftyp` 就返回 `video/mp4`，complete 返回 200 并把任务写进 `video_transcodes`。worker 下载后 ffprobe 发现没有视频流：

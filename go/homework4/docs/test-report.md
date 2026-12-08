@@ -334,6 +334,7 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 | TC-UPL-037 | janitor 基本运行 | 有过期 pending | 默认 batch、RunOnce 清理、batch 限制 | 默认 batch 正确；过期 pending 被 reject；不超 batch | `TestNewFileJanitorDefaultBatch`、`TestFileJanitorRunOnceCleansExpiredPending`、`TestFileJanitorRunOnceRespectsBatchLimit` | PASS | PASS |
 | TC-UPL-038 | janitor 失败处理 | 注入删除/领取/reject 错误 | 删除失败、claim 失败、reject 失败 | 删除失败仍 reject；claim 失败返回错误；reject 失败不计数 | `TestFileJanitorDeleteFailureStillRejects`、`TestFileJanitorClaimFailureReturnsError`、`TestFileJanitorRejectFailureDoesNotCount` | PASS | PASS |
 | TC-UPL-039 | 头像服务绑定/解绑 | 文件 ready 且为头像 | 绑定、重复、非本人、非头像、未 ready、解绑、库错误 | 成功返回公开 URL；重复幂等；非法状态拒绝；解绑幂等；错误上抛 | `TestFileServiceBindAvatar`、`TestFileServiceUnbindAvatar` | PASS | PASS |
+| TC-UPL-040 | R2 错误映射 | SDK 返回 404/500/连接中断 | Head、GetObject、GetObjectText、Copy | 404 → `storage.ErrNotFound`；5xx 与连接中断不误判 | `TestR2ErrorMapping`（5.11） | PASS | PASS |
 
 ### 4.10 转码 worker
 
@@ -439,7 +440,7 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 - 3.8：已完成（工作区）：`ClaimExpiredPending` 在单事务里完成 `FOR UPDATE SKIP LOCKED` 与置 `rejected`，`janitor.RunOnce` 只删对象；验证用例已通过，tasks.md 已勾选。
 - 5.8：预签名 PUT 未约束实际字节数，绕过 complete 可超配额上传。
 - 5.9：已于 2026-12-08 修复并针对性复测通过（见 §10），不在缺口清单内。
-- 5.11：`GetObject` 未走 `mapS3Error`，`r2_test.go` 缺 404/5xx/超时用例。
+- 5.11：已于 2026-12-08 修复并针对性复测通过（见 §11），不在缺口清单内。
 - 6.6：`respondInternal` 未记录 `request_id`/`user_id`，访问日志也没有 `user_id`。
 - 8.4：janitor 的在途轮次不随停机取消，SIGTERM 后要等一轮结束。
 - 9.7：outbox 清理/领取缺索引，1M 行时 `ORDER BY id` 走 pkey 过滤 90 万行（实测 280 ms）。
@@ -898,3 +899,26 @@ go test ./service \
 | `TestFileServiceCompleteMagicMismatch` | PASS | 原有伪装类型路径不变 |
 
 另跑 `go test ./service -race -count=1` 整包通过（4.130s）。结论：5.9 的目标用例全绿；同样等 13.7 全量重跑时把本节并入主体后删除。
+
+## 11. 5.11 修复后复测（17:10）
+
+口径同 §9/§10：报告主体仍是 16:29 全量，本节只记录 5.11 修复后的针对性复测。
+
+修复内容：`pkg/storage/r2.go` 的 `GetObject` 与 `Copy` 不再只包一层 `fmt.Errorf`，改为调用 `mapS3Error`，404 统一映射为 `storage.ErrNotFound`；`GetObjectText` 走 `GetObject`，自动跟随。`PutObject` 保持原样（写入失败没有「不存在」语义）。
+
+复测命令与日志：
+
+```bash
+go test ./pkg/storage -run TestR2ErrorMapping -race -count=1 -v
+# 日志 /tmp/h4-511-20261208-171029.log
+```
+
+结果 `ok`（退出码 0）：
+
+| 子用例 | 结果 | 断言 |
+|---|---|---|
+| `404 映射为 ErrNotFound` | PASS | Head、GetObject、GetObjectText、Copy 的 404 都能被 `errors.Is(err, storage.ErrNotFound)` 识别 |
+| `5xx 不当作不存在` | PASS | 500 返回非 nil 错误且不是 `ErrNotFound` |
+| `连接中断不当作不存在` | PASS | hijack 后直接断开连接，错误不被误判成 404 |
+
+另跑 `go test ./pkg/storage ./service ./cmd/transcode-worker -race -count=1`，三包均 `ok`。连带影响：`HLSManifest` 现在能拿到 `ErrNotFound`，但 handler 仍统一返回 500，是否透出 404 已在 tasks 5.11 备注，留作后续。
