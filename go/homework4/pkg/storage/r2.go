@@ -69,11 +69,14 @@ func NewR2(cfg R2Config) (*R2, error) {
 	}, nil
 }
 
-func (r *R2) PresignPut(ctx context.Context, bucket, key, contentType string, ttl time.Duration) (string, error) {
+// PresignPut 把 Content-Length 一起签进去，限死客户端只能上传 size 字节。
+// R2 不支持 POST policy（实测 501），但会校验签名头：多传/少传都返回 403。
+func (r *R2) PresignPut(ctx context.Context, bucket, key, contentType string, size int64, ttl time.Duration) (string, error) {
 	req, err := r.presigner.PresignPutObject(ctx, &s3.PutObjectInput{
-		Bucket:      aws.String(bucket),
-		Key:         aws.String(key),
-		ContentType: aws.String(contentType),
+		Bucket:        aws.String(bucket),
+		Key:           aws.String(key),
+		ContentType:   aws.String(contentType),
+		ContentLength: aws.Int64(size),
 	}, s3.WithPresignExpires(ttl))
 	if err != nil {
 		return "", fmt.Errorf("storage: presign put %s/%s: %w", bucket, key, err)

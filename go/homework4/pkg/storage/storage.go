@@ -21,8 +21,9 @@ var ErrNotFound = errors.New("storage: object not found")
 // Copy/Delete 不会“建目录”，只按完整 key 操作。
 type Store interface {
 	// PresignPut 生成直传 PUT 的签名 URL。key 必须由服务端生成，不能来自客户端。
-	// contentType 参与签名，客户端 PUT 时必须带同样的 Content-Type。
-	PresignPut(ctx context.Context, bucket, key, contentType string, ttl time.Duration) (string, error)
+	// size 会作为 Content-Length 参与签名：客户端只能上传恰好这么多字节，
+	// 多传或少传都会被 R2 以签名不匹配拒绝（403）。content-type 同样参与签名。
+	PresignPut(ctx context.Context, bucket, key, contentType string, size int64, ttl time.Duration) (string, error)
 
 	// PresignGet 生成下载/播放的签名 URL。
 	// opts 可指定 Content-Disposition，用于 PDF/ZIP 强制附件下载。
@@ -48,7 +49,7 @@ type Store interface {
 	GetObject(ctx context.Context, bucket, key string) (io.ReadCloser, error)
 
 	// PutObject 由服务端直接写入对象，供转码 worker 上传 HLS 切片与 manifest。
-	// 客户端上传仍走 PresignPut；这个方法只给可信的内部进程用。
+	// 客户端上传走 PresignPut；这个方法只给可信的内部进程用。
 	PutObject(ctx context.Context, bucket, key string, body io.Reader, size int64, contentType string) error
 
 	// GetObjectText 读取小文本对象，用于 HLS manifest。

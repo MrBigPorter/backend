@@ -23,6 +23,31 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-08 预签名 PUT 不限大小，声明 1 KB 可实传 10 GB
+
+- **现象**：`POST /files/presign` 声明 `size_bytes=1024` 后拿到的 URL 长这样：
+
+  ```text
+  PUT https://<bucket>/incoming/7/42?X-Amz-Signature=...&X-Amz-SignedHeaders=content-type%3Bhost
+  ```
+
+  签名只覆盖方法、路径、`content-type` 头和过期时间，body 大小不在签名里。拿同一个 URL PUT 10 GB，R2 照收；甚至不调 complete，对象也已经占了存储和流量。
+
+- **影响**：配额只按声明的 1 KB 记账，`pending` 名额 × 任意大文件 = 配额形同虚设；任何人拿到一张 URL 就能把你的 bucket 当免费网盘。janitor 要等 pending 过期才尽力删 `incoming/`，这期间的存储费和出口流量已经产生，删除失败还会留下孤儿对象。
+- **原因**：[pkg/storage/r2.go](../pkg/storage/r2.go) 的 `PresignPut` 只签 `PutObjectInput{Bucket, Key, ContentType}`。[service/file.go](../service/file.go) 的 `size_bytes` 只用于配额 SQL 和 complete 时的 HEAD 校验，上传阶段没有任何强制。
+- **解法**：把 `size` 放进 `PutObjectInput.ContentLength` 一起签名（`PresignPut(..., sizeBytes, ttl)`）。R2 校验 `X-Amz-SignedHeaders` 里的 `content-length`：实际字节数不符就返回 `403 SignatureDoesNotMatch`。complete 仍按 HEAD 复核，两层一致。
+- **走过的弯路**：先按 S3 POST policy（`content-length-range`）实现，真实 R2 直接回：
+
+  ```text
+  HTTP 501 NotImplemented
+  Presigned post requests are not yet implemented
+  ```
+
+  所以 POST 方案在 R2 上不可用；改成签名 Content-Length 后实测：声明 1024 传 2048 → `403`，传 1024 → `200`，`SignedHeaders` 为 `Content-Length:[1024]; Content-Type:[image/png]; Host:...`。
+
+- **怎么提前发现**：`TestR2PresignPutSignsSize` 断言 `X-Amz-SignedHeaders` 含 `content-length` 与 `content-type`，且不同 size 生成不同签名；`TestFileServicePresignSignsDeclaredSize` 用同一类型三个声明值断言传给存储层的 size 跟声明走（不退化成类型上限）；真实 R2 上验证超限 403、恰好等于上限 200。
+- **关联**：[pkg/storage/storage.go](../pkg/storage/storage.go)、[pkg/storage/r2.go](../pkg/storage/r2.go)、[service/file.go](../service/file.go)、[docs/api.md](api.md)、`add-file-upload` 任务 5.8。
+
 ## 2026-12-08 5xx 日志只有状态码，定位不到用户和原始错误
 
 - **现象**：访问日志只有 `method/path/status/latency/client_ip`，`respondInternal` 直接写 500 响应，不打原始 `err`。线上出现 500 时只能按时间窗翻别的日志，`request_id` 有而 `user_id` 没有，不知道是谁触发的、错在哪一步。

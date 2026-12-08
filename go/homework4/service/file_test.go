@@ -46,8 +46,8 @@ import (
 // type PresignResult struct {
 //     FileID    uint
 //     UploadURL string
-//     Method    string            // 固定 "PUT"
-//     Headers   map[string]string // 至少 {"Content-Type": in.ContentType}
+//     Method    string            // 固定 "POST"（POST policy 才能限 body 大小）
+//     Fields    map[string]string // 至少 {"key","Content-Type","policy"}
 //     ExpiresAt time.Time
 // }
 //
@@ -59,7 +59,7 @@ import (
 // 流程：校验 purpose/content_type/size → 清洗 filename → CountPending
 //      → SumQuotaBytes → CreatePending（先拿到数据库 ID）
 //      → 条件更新 incoming_key/final_key（ID 只有插入后才知道）
-//      → PresignPut。
+//      → PresignPut（size_bytes 作为 Content-Length 参与签名）。
 //
 // 允许的类型（小写、精确匹配、不带参数）：
 //   avatar     : image/jpeg image/png image/webp
@@ -113,10 +113,13 @@ type deleteCall struct {
 	bucket, key string
 }
 
+// presignPutCall 记录签名入参：size 必须是本次声明的 size_bytes（不是类型上限），
+// 否则 5.8 的配额绕过又回来了。
 type presignPutCall struct {
 	bucket      string
 	key         string
 	contentType string
+	size        int64
 	ttl         time.Duration
 }
 
@@ -132,10 +135,12 @@ type getTextCall struct {
 	key    string
 }
 
-func (f *fakeStore) PresignPut(_ context.Context, bucket, key, contentType string, ttl time.Duration) (string, error) {
+func (f *fakeStore) PresignPut(_ context.Context, bucket, key, contentType string, size int64, ttl time.Duration) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.presignPutCalls = append(f.presignPutCalls, presignPutCall{bucket: bucket, key: key, contentType: contentType, ttl: ttl})
+	f.presignPutCalls = append(f.presignPutCalls, presignPutCall{
+		bucket: bucket, key: key, contentType: contentType, size: size, ttl: ttl,
+	})
 	if f.presignPutErr != nil {
 		return "", f.presignPutErr
 	}
@@ -667,8 +672,39 @@ func TestFileServicePresignAvatar(t *testing.T) {
 		t.Fatalf("PresignPut 调用 %d 次，期望 1 次", len(store.presignPutCalls))
 	}
 	call := store.presignPutCalls[0]
-	if call.bucket != "private" || call.key != "incoming/7/1" || call.contentType != "image/png" || call.ttl != 15*time.Minute {
+	// size 是本次声明的 1024，不是头像类型上限 2 MiB。
+	if call.bucket != "private" || call.key != "incoming/7/1" || call.contentType != "image/png" ||
+		call.size != 1024 || call.ttl != 15*time.Minute {
 		t.Fatalf("PresignPut 参数 = %+v", call)
+	}
+}
+
+// TestFileServicePresignSignsDeclaredSize 5.8：参与签名的 Content-Length 必须等于
+// 本次声明的 size_bytes。同一种类型声明多少就限多少，不能退化成类型全局上限，
+// 否则「声明 1 KB、实传 2 MB」的配额绕过依然存在。
+func TestFileServicePresignSignsDeclaredSize(t *testing.T) {
+	const avatarMax = 2 << 20
+	for _, size := range []int64{4000, 1 << 20, avatarMax} {
+		t.Run(fmt.Sprintf("声明 %d 字节", size), func(t *testing.T) {
+			repo := newFakeFileRepo()
+			store := &fakeStore{}
+			svc := newFileService(repo, store, testFileOptions())
+
+			if _, err := svc.Presign(context.Background(), 7, PresignInput{
+				Purpose: models.FilePurposeAvatar, Filename: "me.png",
+				ContentType: "image/png", SizeBytes: size,
+			}); err != nil {
+				t.Fatalf("Presign() 失败: %v", err)
+			}
+
+			if len(store.presignPutCalls) != 1 {
+				t.Fatalf("PresignPut 调用 = %d 次，期望 1", len(store.presignPutCalls))
+			}
+			got := store.presignPutCalls[0].size
+			if got != size {
+				t.Fatalf("签名的 Content-Length = %d，期望等于声明值 %d（类型上限 %d）", got, size, avatarMax)
+			}
+		})
 	}
 }
 
@@ -723,8 +759,12 @@ func TestFileServicePresignContentTypes(t *testing.T) {
 			if file.FinalKey != wantKey {
 				t.Fatalf("final_key = %q，期望 %q", file.FinalKey, wantKey)
 			}
-			if len(store.presignPutCalls) != 1 || store.presignPutCalls[0].ttl != tc.ttl {
-				t.Fatalf("PresignPut TTL = %v，期望 %v", store.presignPutCalls, tc.ttl)
+			if len(store.presignPutCalls) != 1 {
+				t.Fatalf("PresignPut 调用 = %+v，期望 1 次", store.presignPutCalls)
+			}
+			call := store.presignPutCalls[0]
+			if call.ttl != tc.ttl || call.size != tc.maxBytes {
+				t.Fatalf("PresignPut ttl/size = %v/%d，期望 %v/%d", call.ttl, call.size, tc.ttl, tc.maxBytes)
 			}
 		})
 	}

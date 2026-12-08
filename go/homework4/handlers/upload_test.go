@@ -237,7 +237,7 @@ func (r *uploadFakeRepo) WithTx(*gorm.DB) repository.FileRepository { return r }
 
 func (r *uploadFakeRepo) CreateOutbox(context.Context, *models.Outbox) error { return nil }
 
-// uploadFakeStore 只让 PresignPut 可配置，其余方法满足接口即可。
+// uploadFakeStore 只让 PresignPut/PresignGet 可配置，其余方法满足接口即可。
 type uploadFakeStore struct {
 	err error
 
@@ -271,7 +271,7 @@ type getCall struct {
 	opts   storage.GetOptions
 }
 
-func (s *uploadFakeStore) PresignPut(_ context.Context, bucket, key, contentType string, _ time.Duration) (string, error) {
+func (s *uploadFakeStore) PresignPut(_ context.Context, bucket, key, contentType string, _ int64, _ time.Duration) (string, error) {
 	if s.err != nil {
 		return "", s.err
 	}

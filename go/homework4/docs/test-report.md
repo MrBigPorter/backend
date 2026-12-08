@@ -956,3 +956,38 @@ go test ./handlers -run TestRespondInternal -race -count=1 -v
 | 用例 | 结果 | 断言 |
 |---|---|---|
 | `TestRespondInternalLogsDeadline` | PASS | 504 日志含 `msg=internal_error`、`request_id=trace-504`、`user_id=9`、`path=/slow` 与原始超时错误 |
+
+## 13. 5.8 修复后复测（17:46）
+
+口径同 §9–§12：报告主体仍是 16:29 全量，本节只记录 5.8 的针对性复测。
+
+修复内容：`storage.Store.PresignPut` 增加 `size` 参数，`pkg/storage/r2.go` 把它放进 `PutObjectInput.ContentLength`，使 `Content-Length` 进入 `X-Amz-SignedHeaders`；实际字节数不符时 R2 返回 `403 SignatureDoesNotMatch`。`service.Presign` 传 `in.SizeBytes`，接口响应形状不变（`method=PUT` + `headers`）。
+
+**走过的弯路**：先实现 S3 POST policy（`content-length-range`），真实 R2 返回 `501 NotImplemented: Presigned post requests are not yet implemented`，该方案不可用；改为签名 Content-Length。
+
+单元测试（`ok`，退出码 0）：
+
+```bash
+go test ./pkg/storage ./service ./handlers \
+  -run 'TestR2PresignPutSignsSize|TestFileServicePresign|TestUploadHandlerPresign' \
+  -race -count=1 -v
+# 日志 /tmp/h4-58-unit-20261208-174700.log
+```
+
+| 用例 | 结果 | 断言 |
+|---|---|---|
+| `TestR2PresignPutSignsSize` | PASS | `X-Amz-SignedHeaders` 含 `content-length` 与 `content-type`；1024 与 2048 生成不同签名 |
+| `TestFileServicePresignSignsDeclaredSize` | PASS | 同一类型声明 4000 / 1 MiB / 2 MiB，传给存储层的 size 分别等于声明值 |
+| `TestFileServicePresignAvatar` | PASS | `method=PUT`、`headers.Content-Type`、签名调用 size=1024 |
+| `TestFileServicePresignContentTypes` | PASS | 8 种组合的 TTL 与 size（边界值=类型上限） |
+| `TestUploadHandlerPresignValid` | PASS | 响应 `method=PUT`，`headers.Content-Type` 与请求一致 |
+
+真实 R2 复测（临时程序，验收后删除）：
+
+```text
+PUT 2048 bytes -> 403
+PUT 1024 bytes -> 200
+# 日志 /tmp/h4-58-r2-20261208-174600.log
+```
+
+声明 1024 字节时：实传 2048 被 R2 以签名不匹配拒绝，恰好 1024 成功。

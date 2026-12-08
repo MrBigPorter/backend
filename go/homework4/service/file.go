@@ -174,12 +174,13 @@ func (s *FileService) Presign(ctx context.Context, userID uint, in PresignInput)
 	if rows != 1 {
 		return nil, fmt.Errorf("upload: pending 行状态已变化")
 	}
-	// 5. 生成签名 PUT URL
+	// 5. 生成签名 PUT URL：size_bytes 作为 Content-Length 参与签名，
+	//    实际字节数不符会被 R2 拒绝，堵住「声明小、实传大」的配额绕过。
 	ttl := s.opts.PresignTTL
 	if in.ContentType == "video/mp4" || in.ContentType == "video/webm" {
 		ttl = s.opts.PresignTTLVideo
 	}
-	url, err := s.store.PresignPut(ctx, s.opts.PrivateBucket, incomingKey, in.ContentType, ttl)
+	url, err := s.store.PresignPut(ctx, s.opts.PrivateBucket, incomingKey, in.ContentType, in.SizeBytes, ttl)
 	if err != nil {
 		return nil, err
 	}

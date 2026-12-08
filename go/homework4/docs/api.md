@@ -443,13 +443,17 @@ Authorization: Bearer <token>
 ```json
 {"code":0,"message":"ok","data":{
   "file_id":42,
-  "upload_url":"https://<account>.r2.cloudflarestorage.com/...X-Amz-Signature=...",
+  "upload_url":"https://<account>.r2.cloudflarestorage.com/<private-bucket>/incoming/7/42?X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost&X-Amz-Signature=...",
   "method":"PUT",
   "headers":{"Content-Type":"image/png"},
   "expires_at":"2026-12-05T15:10:00Z"
 }}
 ```
 
+- 上传方式是普通 PUT，`Content-Type` 必须与 `headers` 一致
+- `size_bytes` 作为 **Content-Length 参与签名**：请求实际字节数必须恰好等于声明值，多传或少传 R2 都返回 403 `SignatureDoesNotMatch`
+- 请求不能使用 chunked 编码（会没有 Content-Length）；浏览器 `fetch(file)`、`curl --data-binary @file` 都会自动带上正确的 Content-Length
+- 不能改用 S3 POST policy：R2 实测返回 `501 NotImplemented`（presigned post 未实现），所以用「签名 Content-Length」这个等价机制
 - 服务端只签自己生成的 `incoming/{userID}/{fileID}`，客户端无法指定 key
 - 同一用户可同时存在 `pending` 上限 20 个；配额按 `pending + ready` 的原始文件大小合计
 - 失败返回：

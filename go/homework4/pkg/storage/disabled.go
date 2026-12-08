@@ -12,7 +12,7 @@ type Disabled struct{}
 
 var _ Store = Disabled{}
 
-func (Disabled) PresignPut(context.Context, string, string, string, time.Duration) (string, error) {
+func (Disabled) PresignPut(context.Context, string, string, string, int64, time.Duration) (string, error) {
 	return "", ErrDisabled
 }
 

@@ -58,7 +58,27 @@ func TestR2Presign(t *testing.T) {
 	store := newTestR2(t, http.NotFound)
 	ctx := context.Background()
 
-	putURL, err := store.PresignPut(ctx, "private", "incoming/1/2", "image/png", 15*time.Minute)
+	getURL, err := store.PresignGet(ctx, "private", "files/1/2", 15*time.Minute,
+		GetOptions{ContentDisposition: "attachment"})
+	if err != nil {
+		t.Fatalf("PresignGet() 失败: %v", err)
+	}
+	u, err := url.Parse(getURL)
+	if err != nil {
+		t.Fatalf("解析 GET URL 失败: %v", err)
+	}
+	if got := u.Query().Get("response-content-disposition"); got != "attachment" {
+		t.Fatalf("response-content-disposition = %q，期望 attachment", got)
+	}
+}
+
+// TestR2PresignPutSignsSize 5.8：size 必须作为 Content-Length 参与签名。
+// R2 不支持 POST policy（实测 501），但会校验签名头：多传/少传都返回 403。
+func TestR2PresignPutSignsSize(t *testing.T) {
+	store := newTestR2(t, http.NotFound)
+	ctx := context.Background()
+
+	putURL, err := store.PresignPut(ctx, "private", "incoming/1/2", "image/png", 1024, 15*time.Minute)
 	if err != nil {
 		t.Fatalf("PresignPut() 失败: %v", err)
 	}
@@ -73,21 +93,20 @@ func TestR2Presign(t *testing.T) {
 	if q.Get("X-Amz-Signature") == "" {
 		t.Fatal("PUT URL 缺少 X-Amz-Signature")
 	}
-	if !strings.Contains(q.Get("X-Amz-SignedHeaders"), "content-type") {
-		t.Fatalf("签名头 = %q，期望包含 content-type", q.Get("X-Amz-SignedHeaders"))
+	signed := q.Get("X-Amz-SignedHeaders")
+	for _, h := range []string{"content-length", "content-type"} {
+		if !strings.Contains(signed, h) {
+			t.Fatalf("SignedHeaders = %q，期望包含 %s", signed, h)
+		}
 	}
 
-	getURL, err := store.PresignGet(ctx, "private", "files/1/2", 15*time.Minute,
-		GetOptions{ContentDisposition: "attachment"})
+	// 声明大小不同，签名必须不同；否则说明 size 没进签名。
+	other, err := store.PresignPut(ctx, "private", "incoming/1/2", "image/png", 2048, 15*time.Minute)
 	if err != nil {
-		t.Fatalf("PresignGet() 失败: %v", err)
+		t.Fatalf("PresignPut() 失败: %v", err)
 	}
-	u, err = url.Parse(getURL)
-	if err != nil {
-		t.Fatalf("解析 GET URL 失败: %v", err)
-	}
-	if got := u.Query().Get("response-content-disposition"); got != "attachment" {
-		t.Fatalf("response-content-disposition = %q，期望 attachment", got)
+	if other == putURL {
+		t.Fatal("1024 与 2048 生成了同一个签名 URL，size 没有参与签名")
 	}
 }
 
@@ -294,7 +313,7 @@ func TestDisabledReturnsErrDisabled(t *testing.T) {
 		name string
 		err  error
 	}{
-		{"PresignPut", func() error { _, err := d.PresignPut(ctx, "b", "k", "text/plain", time.Minute); return err }()},
+		{"PresignPut", func() error { _, err := d.PresignPut(ctx, "b", "k", "text/plain", 1024, time.Minute); return err }()},
 		{"PresignGet", func() error {
 			_, err := d.PresignGet(ctx, "b", "k", time.Minute, GetOptions{})
 			return err
