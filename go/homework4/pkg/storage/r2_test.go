@@ -206,6 +206,86 @@ func TestR2Operations(t *testing.T) {
 	mu.Unlock()
 }
 
+// writeS3Error 返回 S3 风格的 XML 错误体，让 SDK 能解析出 HTTP 状态与错误码。
+func writeS3Error(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(status)
+	io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>`+code+`</Code><Message>`+code+`</Message></Error>`)
+}
+
+// TestR2ErrorMapping 5.11：404 必须映射成 storage.ErrNotFound，5xx 与连接中断不能误判。
+func TestR2ErrorMapping(t *testing.T) {
+	store := newTestR2(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "missing"):
+			writeS3Error(w, http.StatusNotFound, "NoSuchKey")
+		case strings.Contains(r.URL.Path, "boom"):
+			writeS3Error(w, http.StatusInternalServerError, "InternalError")
+		case strings.Contains(r.URL.Path, "drop"):
+			// 模拟连接被对端直接断开（超时/网络故障的表现之一）。
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("ResponseWriter 不支持 Hijacker")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("Hijack 失败: %v", err)
+				return
+			}
+			conn.Close()
+		default:
+			t.Errorf("未预期的请求: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	ctx := context.Background()
+
+	t.Run("404 映射为 ErrNotFound", func(t *testing.T) {
+		if _, err := store.Head(ctx, "private", "missing.png"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Head error = %v，期望 ErrNotFound", err)
+		}
+		body, err := store.GetObject(ctx, "private", "missing.png")
+		if err == nil {
+			body.Close()
+			t.Fatal("GetObject error = nil，期望 ErrNotFound")
+		}
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetObject error = %v，期望 ErrNotFound", err)
+		}
+		if _, err := store.GetObjectText(ctx, "private", "missing.m3u8"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetObjectText error = %v，期望 ErrNotFound", err)
+		}
+		if err := store.Copy(ctx, "private", "incoming/1/2", "public", "missing-dst.png"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Copy error = %v，期望 ErrNotFound", err)
+		}
+	})
+
+	t.Run("5xx 不当作不存在", func(t *testing.T) {
+		if _, err := store.Head(ctx, "private", "boom.png"); err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("Head error = %v，期望非 nil 且不是 ErrNotFound", err)
+		}
+		if _, err := store.GetObject(ctx, "private", "boom.png"); err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetObject error = %v，期望非 nil 且不是 ErrNotFound", err)
+		}
+		if err := store.Copy(ctx, "private", "incoming/1/2", "public", "boom-dst.png"); err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("Copy error = %v，期望非 nil 且不是 ErrNotFound", err)
+		}
+	})
+
+	t.Run("连接中断不当作不存在", func(t *testing.T) {
+		if _, err := store.Head(ctx, "private", "drop.png"); err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("Head error = %v，期望非 nil 且不是 ErrNotFound", err)
+		}
+		if _, err := store.GetObject(ctx, "private", "drop.png"); err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetObject error = %v，期望非 nil 且不是 ErrNotFound", err)
+		}
+		if err := store.Copy(ctx, "private", "incoming/1/2", "public", "drop-dst.png"); err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("Copy error = %v，期望非 nil 且不是 ErrNotFound", err)
+		}
+	})
+}
+
 func TestDisabledReturnsErrDisabled(t *testing.T) {
 	ctx := context.Background()
 	d := Disabled{}

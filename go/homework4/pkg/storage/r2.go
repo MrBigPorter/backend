@@ -121,7 +121,7 @@ func (r *R2) Copy(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey stri
 		CopySource: aws.String(source),
 	})
 	if err != nil {
-		return fmt.Errorf("storage: copy %s/%s -> %s/%s: %w", srcBucket, srcKey, dstBucket, dstKey, err)
+		return mapS3Error(err, "copy", srcBucket, srcKey)
 	}
 	return nil
 }
@@ -196,7 +196,7 @@ func (r *R2) GetObject(ctx context.Context, bucket, key string) (io.ReadCloser, 
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("storage: get %s/%s: %w", bucket, key, err)
+		return nil, mapS3Error(err, "get", bucket, key)
 	}
 	return out.Body, nil
 }
