@@ -1918,6 +1918,68 @@ func TestFileServiceHLSManifestRejectsIllegalLines(t *testing.T) {
 	}
 }
 
+// hlsManifestWithSegments 生成含 n 个合法切片行的 manifest。
+func hlsManifestWithSegments(n int) string {
+	var b strings.Builder
+	b.WriteString("#EXTM3U\n#EXT-X-VERSION:3\n")
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "#EXTINF:6.0,\nseg_%05d.ts\n", i)
+	}
+	b.WriteString("#EXT-X-ENDLIST\n")
+	return b.String()
+}
+
+// TestFileServiceHLSManifestSegmentCap 切片行数上限（10.11）：
+// 上限内正常返回；超限返回 ErrManifestInvalid，且签名次数有界，
+// 不会随着 manifest 行数无界增长。
+func TestFileServiceHLSManifestSegmentCap(t *testing.T) {
+	const maxSegments = 10000
+
+	newSvc := func(text string) (*FileService, *fakeStore) {
+		repo := newFakeFileRepo()
+		store := &fakeStore{text: text}
+		svc := newFileService(repo, store, testFileOptions())
+		repo.transcode = &models.VideoTranscode{
+			Status:      models.TranscodeStatusReady,
+			HLSPrefix:   strPtr("hls/7/42"),
+			PlaylistKey: strPtr("hls/7/42/index.m3u8"),
+		}
+		return svc, store
+	}
+
+	t.Run("恰好等于上限", func(t *testing.T) {
+		svc, store := newSvc(hlsManifestWithSegments(maxSegments))
+		if _, err := svc.HLSManifest(context.Background(), 7, 42); err != nil {
+			t.Fatalf("上限内应成功，实际 err = %v", err)
+		}
+		if n := len(store.presignGetCalls); n != maxSegments {
+			t.Fatalf("PresignGet 调用 %d 次，期望 %d 次", n, maxSegments)
+		}
+	})
+
+	t.Run("超过上限", func(t *testing.T) {
+		svc, store := newSvc(hlsManifestWithSegments(maxSegments + 1))
+		_, err := svc.HLSManifest(context.Background(), 7, 42)
+		if !errors.Is(err, ErrManifestInvalid) {
+			t.Fatalf("err = %v，期望 ErrManifestInvalid", err)
+		}
+		if n := len(store.presignGetCalls); n > maxSegments {
+			t.Fatalf("PresignGet 调用 %d 次，签发了超过上限的切片", n)
+		}
+	})
+
+	t.Run("远超上限", func(t *testing.T) {
+		svc, store := newSvc(hlsManifestWithSegments(maxSegments * 5))
+		_, err := svc.HLSManifest(context.Background(), 7, 42)
+		if !errors.Is(err, ErrManifestInvalid) {
+			t.Fatalf("err = %v，期望 ErrManifestInvalid", err)
+		}
+		if n := len(store.presignGetCalls); n > maxSegments {
+			t.Fatalf("PresignGet 调用 %d 次，签发了超过上限的切片", n)
+		}
+	})
+}
+
 // TestFileServiceHLSManifestFailures 存储/签名失败向外传播、不返回半成品。
 func TestFileServiceHLSManifestFailures(t *testing.T) {
 	t.Run("读取 manifest 失败", func(t *testing.T) {

@@ -1045,3 +1045,26 @@ TEST_DATABASE_URL=... go test -race -count=1 ./repository ./migrations
 | `TestMigrationUpDownUp` / `TestMigration000005DownKeepsData` | PASS | `idx_outbox_published` 存在、`indisvalid=true`，定义为 `(published_at, id) ... WHERE published_at IS NOT NULL` |
 
 说明：复测前连跑两次 `./repository ./migrations` 出现过一次 `000005` 的 `CREATE INDEX CONCURRENTLY` 报 `relation "posts" does not exist`（两个包并行重建 schema 的瞬时竞争，之后连续 4 次单跑/并行均通过，未再复现）；13.7 全量重跑会一并观察。
+
+## 16. 10.11 HLS manifest 切片数上限复测（19:16）
+
+口径同 §9–§15：报告主体仍是 16:29 全量，本节只记录 10.11 的针对性复测。
+
+修复内容：`service/file.go` 的 `rewriteHLSManifest` 增加 `maxHLSSegments = 10000`，每遇到一个合法切片行先计数，超过上限立即返回 `ErrManifestInvalid`，不再继续调用 `PresignGet`。超限错误在 handler 走默认分支（500 + `respondInternal` 的 5xx 日志），该映射已有 `TestUploadHandlerHLSManifestIllegalLine` 覆盖，未新增 handler 用例。
+
+测试（`ok`，退出码 0，日志 `/tmp/h4-1011-20261208-191651.log`）：
+
+```bash
+TEST_DATABASE_URL=... go test -race -count=1 -v -run 'TestFileServiceHLSManifest' ./service
+```
+
+| 用例 | 结果 | 断言 |
+|---|---|---|
+| `TestFileServiceHLSManifest` | PASS | 正常 manifest 逐段签名、注释保留、TTL 6h、读私有桶 |
+| `TestFileServiceHLSManifestSegmentCap/恰好等于上限` | PASS | 10000 段成功，`PresignGet` 恰好 10000 次 |
+| `TestFileServiceHLSManifestSegmentCap/超过上限` | PASS | 10001 段返回 `ErrManifestInvalid`，签名次数 ≤ 10000 |
+| `TestFileServiceHLSManifestSegmentCap/远超上限` | PASS | 50000 段返回 `ErrManifestInvalid`，签名次数 ≤ 10000（不随行数增长） |
+| `TestFileServiceHLSManifestRejectsIllegalLines` | PASS | 非法行仍整体拒绝、零签名 |
+| `TestFileServiceHLSManifestStatus` / `TestFileServiceHLSManifestFailures` | PASS | 状态与存储失败路径无回归 |
+
+包级回归（`ok`，退出码 0，日志 `/tmp/h4-1011-svc-20261208-191659.log`）：`go test -race -count=1 ./service ./handlers`，`blog/service 26.8s`、`blog/handlers 75.5s`，全部通过。

@@ -504,6 +504,10 @@ func (s *FileService) HLSManifest(ctx context.Context, userID, fileID uint) (str
 	})
 }
 
+// maxHLSSegments 限制一份 manifest 能引用的切片数，避免私有桶里的
+// 异常对象导致无界内存与无界次数的逐段签名。
+const maxHLSSegments = 10000
+
 // rewriteHLSManifest 保留 #EXT-* 与空行，只把切片行换成签名 URL。
 //
 // 防御 manifest 注入/路径穿越：切片行必须精确匹配 seg_NNNNN.ts，
@@ -512,6 +516,7 @@ func rewriteHLSManifest(ctx context.Context, manifest string,
 	sign func(context.Context, string) (string, error)) (string, error) {
 	lines := strings.Split(manifest, "\n")
 	var b strings.Builder
+	segments := 0
 	for i, raw := range lines {
 		line := strings.TrimSpace(raw)
 		switch {
@@ -525,6 +530,10 @@ func rewriteHLSManifest(ctx context.Context, manifest string,
 		default:
 			if !hlsSegmentName.MatchString(line) {
 				return "", fmt.Errorf("%w: 非法切片行 %q", ErrManifestInvalid, line)
+			}
+			segments++
+			if segments > maxHLSSegments {
+				return "", fmt.Errorf("%w: 切片数超过上限 %d", ErrManifestInvalid, maxHLSSegments)
 			}
 			url, err := sign(ctx, line)
 			if err != nil {
