@@ -88,7 +88,22 @@ jobs:
         run: make check-matrix ALL=1
 
       - name: go test
-        run: make test
+        run: |
+          set -o pipefail
+          make test TEST_FLAGS=-v | tee /tmp/ci-test.log
+
+      - name: package test guard
+        if: always()
+        run: make check-tests
+
+      - name: test report consistent with log
+        if: always()
+        run: |
+          if [ ! -f /tmp/ci-test.log ]; then
+            echo "没有测试日志（前面的步骤未跑到 go test），跳过报告核对"
+            exit 0
+          fi
+          make check-report TEST_LOG=/tmp/ci-test.log
 
   security:
     runs-on: ubuntu-latest

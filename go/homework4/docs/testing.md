@@ -463,3 +463,26 @@ engine.ServeHTTP(w, req)
 3. 用 helper 拿依赖，表驱动列输入
 4. `-run` 单跑看红绿，全量 `-race` 回归（命令见 [runbook.md](runbook.md) 2.4）
 5. 覆盖率目标 ≥ 70%，生成命令见 runbook 2.7
+
+### 5.7 功能完成的测试门槛
+
+功能算完成，必须同时满足这四件，缺一件都会被门禁或核对脚本拦下：
+
+1. **测试文件存在**：新增包必须有 `*_test.go`；只加实现不加测试不算完成。
+2. **包级门禁通过**：`make check-tests`（需要 `TEST_DATABASE_URL`）
+   - 每个 `go list ./...` 包都有测试；`blog/smoke` 例外，它只有 `//go:build smoke`；
+   - 没有 `[no test files]`，没有 `0.0%` 覆盖率；
+   - `blog/service` ≥ 70%（当前 85.9%）；
+   - 测试本身是否通过由 `make test` 负责，本门禁只回答「有没有测试」。
+3. **矩阵可定位**：`make check-matrix` 要求每条「覆盖」行写测试名/命令/tasks 编号；已开工变更（至少一个 `- [x]`）里的 `TestXxx` 必须真实存在，编造测试名会失败。
+4. **报告可核对**：测试报告的数字只能来自日志，不能手抄：
+   ```bash
+   # 1) 跑全量并保存日志
+   make test TEST_FLAGS=-v 2>&1 | tee /tmp/full.log
+   # 2) 生成统计块，粘贴到 docs/test-report.md 的 stats 标记之间
+   ./scripts/test-report-stats.sh /tmp/full.log
+   # 3) 核对：统计块逐字一致、日志里的用例都出现、报告里的测试名都存在
+   make check-report TEST_LOG=/tmp/full.log
+   ```
+
+`make verify` 已包含矩阵与包级门禁；设置了 `TEST_LOG=/tmp/full.log` 时会额外核对报告。CI 用同一套命令：先跑 `make test TEST_FLAGS=-v | tee /tmp/ci-test.log`，再跑 `make check-tests` 和 `make check-report TEST_LOG=/tmp/ci-test.log`（即使测试红也会核对报告，确保报告没有漏写跑过的用例）。

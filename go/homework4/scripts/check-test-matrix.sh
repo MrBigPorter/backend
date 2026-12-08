@@ -91,6 +91,12 @@ check_file() {
 "
 	}
 
+	# 只要有一个任务已勾选，就认为变更已开工：验证列里的测试名必须真实存在。
+	implemented=0
+	if grep -qE '^- \[x\]' "$file"; then
+		implemented=1
+	fi
+
 	in_matrix=0
 	header_ok=0
 	line_no=0
@@ -170,6 +176,19 @@ check_file() {
 		覆盖)
 			if is_placeholder "$verify"; then
 				fail "第 ${line_no} 行「${dim}」状态为覆盖，但验证列为空或占位符"
+			else
+				# 必须是可定位的测试名、命令或 tasks 编号，不能只写「已测试」。
+				if ! printf '%s' "$verify" | grep -qE 'Test[A-Za-z0-9_]+|[0-9]+\.[0-9]+|go test|make [[:alnum:]_-]+|scripts/'; then
+					fail "第 ${line_no} 行「${dim}」验证列没有可定位内容（测试名/命令/tasks 编号）"
+				fi
+				if [ "$implemented" -eq 1 ]; then
+					names="$(printf '%s\n' "$verify" | grep -oE 'Test[A-Za-z0-9_]+' | sort -u || true)"
+					for name in $names; do
+						if ! grep -rqE "^func ${name}\(" --include='*_test.go' "$PROJECT_ROOT"; then
+							fail "第 ${line_no} 行「${dim}」的测试名 ${name} 在代码中不存在"
+						fi
+					done
+				fi
 			fi
 			;;
 		不适用)
@@ -212,7 +231,7 @@ check_file() {
 	if [ -n "$errs" ]; then
 		echo "FAIL $rel"
 		printf '%s' "$errs"
-		echo "修复：在「### 测试矩阵」中补全七行；覆盖写测试名/命令/tasks 编号，不适用写具体原因。"
+		echo "修复：在「### 测试矩阵」中补全七行；覆盖写测试名/命令/tasks 编号（不能只写「已测试」），已开工变更里的测试名必须真实存在；不适用写具体原因。"
 		return 1
 	fi
 

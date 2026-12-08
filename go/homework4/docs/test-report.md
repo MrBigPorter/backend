@@ -22,56 +22,55 @@
 
 ## 2. 结果总览
 
-### 2.1 总数
+下面的统计块由 `./scripts/test-report-stats.sh /tmp/h4-full-20261208-153123.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
 
+<!-- stats:begin -->
 | 口径 | 数量 |
 |---|---:|
-| 顶层测试 `=== RUN` | 485 |
-| 子测试 `=== RUN` | 634 |
+| 顶层测试 | 485 |
+| 子测试 | 634 |
 | 合计 RUN | 1119 |
 | PASS | 1117 |
 | FAIL | 2 |
 | SKIP | 0 |
+
+| 包 | 顶层用例 | 结果 |
+|---|---:|---|
+| `blog` | 1 | ok |
+| `blog/cmd/migrate` | 2 | ok |
+| `blog/cmd/outbox-relay` | 6 | ok |
+| `blog/cmd/transcode-worker` | 15 | ok |
+| `blog/config` | 17 | ok |
+| `blog/db` | 9 | ok |
+| `blog/handlers` | 94 | ok |
+| `blog/internal/app` | 25 | ok |
+| `blog/middleware` | 33 | ok |
+| `blog/migrations` | 5 | ok |
+| `blog/models` | 3 | ok |
+| `blog/pkg/bloom` | 4 | ok |
+| `blog/pkg/cache` | 3 | ok |
+| `blog/pkg/counter` | 8 | ok |
+| `blog/pkg/kafka` | 4 | ok |
+| `blog/pkg/kafka/kafkatest` | 4 | ok |
+| `blog/pkg/logger` | 10 | ok |
+| `blog/pkg/logqueue` | 5 | ok |
+| `blog/pkg/pagination` | 3 | ok |
+| `blog/pkg/requestid` | 3 | ok |
+| `blog/pkg/response` | 5 | ok |
+| `blog/pkg/storage` | 5 | ok |
+| `blog/pkg/token` | 2 | ok |
+| `blog/repository` | 67 | FAIL |
+| `blog/router` | 7 | ok |
+| `blog/service` | 145 | ok |
+| `blog/smoke` | 0 | no test files |
+<!-- stats:end -->
 
 说明：
 
 - FAIL 的 2 条是同一个用例的父测试与失败子测试：`TestFileRepositoryDeleteIfUnused` 和 `TestFileRepositoryDeleteIfUnused/rejected_不可删`。
 - 顶层用例 PASS 484、FAIL 1；子测试 PASS 633、FAIL 1。
 - 冒烟是单独一次运行：1 个顶层用例 `TestSmoke` + 12 个子测试，全部 PASS。
-
-### 2.2 包级结果
-
-| 包 | 顶层用例 | 结果 | 耗时 |
-|---|---:|---|---:|
-| `blog` | 1 | ok | 2.309s |
-| `blog/cmd/migrate` | 2 | ok | 2.755s |
-| `blog/cmd/outbox-relay` | 6 | ok | 9.348s |
-| `blog/cmd/transcode-worker` | 15 | ok | 7.619s |
-| `blog/config` | 17 | ok | 4.209s |
-| `blog/db` | 9 | ok | 5.903s |
-| `blog/handlers` | 94 | ok | 82.785s |
-| `blog/internal/app` | 25 | ok | 11.828s |
-| `blog/middleware` | 33 | ok | 6.600s |
-| `blog/migrations` | 5 | ok | 8.165s |
-| `blog/models` | 3 | ok | 3.722s |
-| `blog/pkg/bloom` | 4 | ok | 2.488s |
-| `blog/pkg/cache` | 3 | ok | 1.493s |
-| `blog/pkg/counter` | 8 | ok | 1.627s |
-| `blog/pkg/kafka` | 4 | ok | 1.833s |
-| `blog/pkg/kafka/kafkatest` | 4 | ok | 1.418s |
-| `blog/pkg/logger` | 10 | ok | 1.603s |
-| `blog/pkg/logqueue` | 5 | ok | 1.866s |
-| `blog/pkg/pagination` | 3 | ok | 1.942s |
-| `blog/pkg/requestid` | 3 | ok | 1.745s |
-| `blog/pkg/response` | 5 | ok | 2.138s |
-| `blog/pkg/storage` | 5 | ok | 2.204s |
-| `blog/pkg/token` | 2 | ok | 2.399s |
-| `blog/repository` | 67 | **FAIL** | 15.915s |
-| `blog/router` | 7 | ok | 4.928s |
-| `blog/service` | 145 | ok | 28.995s |
-| **合计** | **485** | 25 ok / 1 fail | — |
-
-本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，单独运行。`blog` 与 `blog/cmd/migrate` 是入口包，用子进程验证退出码（见 4.7、4.8）。
+- 本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，普通 `go test` 显示 `[no test files]`，单独运行。`blog` 与 `blog/cmd/migrate` 是入口包，用子进程验证退出码（见 4.7、4.8）。
 
 ## 3. 失败项
 
@@ -479,9 +478,16 @@ $ gofmt -l .
 
 $ git diff --check
 # 无输出，退出码 0
+
+$ make check-tests
+OK: 27 个包已检查，无「没有测试文件 / 0% 覆盖率」（service 85.9%；blog/smoke 仅有 smoke 标签）
+# 注意：blog/repository 有测试未通过；正确性由 make test 把关
+
+$ make check-report TEST_LOG=/tmp/h4-full-20261208-153123.log
+OK: 报告与日志一致；日志中的顶层用例全部覆盖；报告中的测试名全部存在
 ```
 
-说明：`Makefile` 中没有 `make check` 目标；迁移验收使用 `go test ./migrations` 或启动时的 `checkSchema`。
+说明：`Makefile` 中没有 `make check` 目标；迁移验收使用 `go test ./migrations` 或启动时的 `checkSchema`。`make check-tests` 只回答「每个包有没有测试」，测试是否正确仍由 `make test` 与第 3 节的失败项说明负责。
 
 ## 7. 复现方式与本次实测证据
 
@@ -518,6 +524,12 @@ grep -cE '^FAIL[[:space:]]+blog/' "$LOG"   # 1
 ```
 
 上面的计数若与本报告不一致，说明代码或环境已经变化，不能继续引用本报告的数字，需要重跑并更新。
+
+第 2 节的统计块由该日志生成，并可用下面的命令核对（统计块逐字一致、日志中的顶层用例都出现在报告、报告中的测试名都存在）：
+
+```bash
+make check-report TEST_LOG=/tmp/h4-full-20261208-153123.log
+```
 
 ### 7.2 失败包单独复跑
 

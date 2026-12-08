@@ -1,8 +1,10 @@
-.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix verify kafka-up kafka-topics worker outbox-relay
+.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix check-tests check-report verify kafka-up kafka-topics worker outbox-relay
 
 N ?= 1
 V ?= 0
 ALL ?= 0
+TEST_FLAGS ?=
+TEST_LOG ?=
 
 migrate-up:
 	go run ./cmd/migrate up
@@ -29,7 +31,7 @@ seed-large:
 
 test:
 	@test -n "$(TEST_DATABASE_URL)" || (echo "TEST_DATABASE_URL 未设置，数据库用例会全部 skip；请指向独立测试库 blog_test" >&2; exit 1)
-	go test -race -count=1 ./...
+	go test -race -count=1 $(TEST_FLAGS) ./...
 
 # 不依赖数据库的单元测试入口
 test-unit:
@@ -44,8 +46,20 @@ check-matrix:
 		./scripts/check-test-matrix.sh --staged; \
 	fi
 
-# 提交前自检：矩阵 + 完整 Go 测试
-verify: check-matrix test
+# 包级测试门禁：每个包必须有测试，覆盖率不能是 0.0%，service ≥ 70%。
+check-tests:
+	./scripts/check-package-tests.sh
+
+# 测试报告核对：报告统计块必须与日志一致，跑过的用例不能漏写，测试名必须存在。
+check-report:
+	@test -n "$(TEST_LOG)" || (echo "TEST_LOG 未设置；请指向一次 go test -v 的完整日志" >&2; exit 1)
+	./scripts/check-test-report.sh docs/test-report.md "$(TEST_LOG)"
+
+# 提交前自检：矩阵 + 包级测试门禁；给了 TEST_LOG 时再核对测试报告。
+verify: check-matrix check-tests
+	@if [ -n "$(TEST_LOG)" ]; then \
+		./scripts/check-test-report.sh docs/test-report.md "$(TEST_LOG)"; \
+	fi
 
 # 起单节点 Kafka，并同步建好两个业务 topic 再返回。
 kafka-up:
