@@ -1323,6 +1323,61 @@ func TestFileServiceCompleteMagicMismatch(t *testing.T) {
 	}
 }
 
+// TestFileServiceCompleteRejectsAudioOnlyContainer 5.9：m4a / HEIC 等有 ftyp
+// 但没有视频流的容器，必须在 complete 阶段 415，不能入队后才 no_video_stream。
+func TestFileServiceCompleteRejectsAudioOnlyContainer(t *testing.T) {
+	t.Run("m4a 冒充 mp4", func(t *testing.T) {
+		repo := newFakeFileRepo()
+		store := &fakeStore{}
+		svc := newFileService(repo, store, testFileOptions())
+		repo.seed(pendingVideo(7))
+
+		prefix := ftypPrefix("M4A ")
+		store.headInfo = storage.ObjectInfo{Size: int64(len(prefix)), ContentType: "video/mp4", ETag: "etag-a"}
+		store.rangeBytes = prefix
+
+		_, err := svc.Complete(context.Background(), 7, 42)
+		if !errors.Is(err, ErrUnsupportedType) {
+			t.Fatalf("err = %v，期望 ErrUnsupportedType", err)
+		}
+		if len(repo.videoCalls) != 0 {
+			t.Fatalf("不应入队：videoCalls=%d", len(repo.videoCalls))
+		}
+		if len(store.copyCalls) != 0 {
+			t.Fatalf("不应复制正式对象：%+v", store.copyCalls)
+		}
+		stored := repo.stored[42]
+		if stored.Status != models.FileStatusRejected ||
+			stored.ErrorCode == nil || *stored.ErrorCode != "magic" {
+			t.Fatalf("status/error_code = %q/%v，期望 rejected/magic", stored.Status, stored.ErrorCode)
+		}
+	})
+
+	t.Run("heic 冒充 png", func(t *testing.T) {
+		repo := newFakeFileRepo()
+		store := &fakeStore{}
+		svc := newFileService(repo, store, testFileOptions())
+		repo.seed(pendingAvatar(7))
+
+		prefix := ftypPrefix("heic")
+		store.headInfo = storage.ObjectInfo{Size: int64(len(prefix)), ContentType: "image/png", ETag: "etag-h"}
+		store.rangeBytes = prefix
+
+		_, err := svc.Complete(context.Background(), 7, 42)
+		if !errors.Is(err, ErrUnsupportedType) {
+			t.Fatalf("err = %v，期望 ErrUnsupportedType", err)
+		}
+		if len(store.copyCalls) != 0 {
+			t.Fatalf("不应复制正式对象：%+v", store.copyCalls)
+		}
+		stored := repo.stored[42]
+		if stored.Status != models.FileStatusRejected ||
+			stored.ErrorCode == nil || *stored.ErrorCode != "magic" {
+			t.Fatalf("status/error_code = %q/%v，期望 rejected/magic", stored.Status, stored.ErrorCode)
+		}
+	})
+}
+
 // TestFileServiceCompleteImageDimension 头像每边 1024、通用图片 8192，只读头部判断。
 func TestFileServiceCompleteImageDimension(t *testing.T) {
 	t.Run("头像 2048x2048 超限", func(t *testing.T) {
@@ -1524,7 +1579,17 @@ func TestDetectMIME(t *testing.T) {
 		{"jpeg", []byte{0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0}, "image/jpeg"},
 		{"png", []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"), "image/png"},
 		{"webp", []byte("RIFF\x00\x00\x00\x00WEBPVP8 "), "image/webp"},
-		{"mp4", []byte{0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'}, "video/mp4"},
+		{"mp4 isom", ftypPrefix("isom"), "video/mp4"},
+		{"mp4 mp42", ftypPrefix("mp42"), "video/mp4"},
+		{"mp4 avc1", ftypPrefix("avc1"), "video/mp4"},
+		// 5.9：ftyp 是所有 ISO-BMFF 容器的公共头，不能一律当视频。
+		{"m4a", ftypPrefix("M4A "), "audio/mp4"},
+		{"m4b", ftypPrefix("M4B "), "audio/mp4"},
+		{"heic", ftypPrefix("heic"), "image/heic"},
+		{"heix", ftypPrefix("heix"), "image/heic"},
+		{"avif", ftypPrefix("avif"), "image/avif"},
+		// 未知 brand 保持旧行为当视频，避免误伤 3gp 等合法容器。
+		{"unknown brand 3gp4", ftypPrefix("3gp4"), "video/mp4"},
 		{"webm", []byte{0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x00, 0x00, 0x00}, "video/webm"},
 		{"pdf", []byte("%PDF-1.7\n"), "application/pdf"},
 		{"zip", []byte("PK\x03\x04"), "application/zip"},
@@ -1564,8 +1629,13 @@ func pendingVideo(userID uint) models.File {
 	}
 }
 
+// ftypPrefix 构造 ISO-BMFF 头部：4 字节 box 长度 + "ftyp" + 4 字节 major brand。
+func ftypPrefix(brand string) []byte {
+	return []byte{0, 0, 0, 0x18, 'f', 't', 'y', 'p', brand[0], brand[1], brand[2], brand[3]}
+}
+
 func mp4Prefix() []byte {
-	return []byte{0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'}
+	return ftypPrefix("isom")
 }
 
 // TestFileServiceCompleteVideoEnqueues 视频走三表事务，并返回 hls_status=queued。

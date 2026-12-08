@@ -571,7 +571,15 @@ func isVideoFile(contentType string) bool {
 // detectMIME 只读文件头，返回标准 MIME。MP4/WebM 标准库认不全，单独判断。
 func detectMIME(prefix []byte) string {
 	if len(prefix) >= 12 && string(prefix[4:8]) == "ftyp" {
-		return "video/mp4"
+		switch string(prefix[8:12]) {
+		case "M4A ", "M4B ", "M4P ":
+			return "audio/mp4"
+		case "heic", "heix", "heim", "heis", "hevc", "hevx", "mif1":
+			return "image/heic"
+		case "avif", "avis":
+			return "image/avif"
+		}
+		return "video/mp4" // 未知 brand（3gp 等）保持旧行为
 	}
 	if len(prefix) >= 4 && prefix[0] == 0x1A && prefix[1] == 0x45 &&
 		prefix[2] == 0xDF && prefix[3] == 0xA3 {
