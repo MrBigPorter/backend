@@ -51,20 +51,20 @@ func Run(ctx context.Context) error {
 		runViewFlush(viewStop, d.postSvc, cfg.ViewFlushInterval, cfg.ViewFlushTimeout, cfg.ViewFlushBatchSize, appLog)
 	}()
 
-	// janitor：每分钟清理一批过期 pending。上传关闭时 d.janitor 为 nil，
-	// 此时不启动 goroutine——避免把 nil 指针装进 interface 后调用 RunOnce。
-	janitorStop := make(chan struct{})
 	var janitorWG sync.WaitGroup
 	if d.janitor != nil {
+		// janitor：每分钟清理一批过期 pending。上传关闭时 d.janitor 为 nil，
+		// 此时不启动 goroutine——避免把 nil 指针装进 interface 后调用 RunOnce。
+		janitorCtx, janitorCancel := context.WithCancel(context.Background())
 		janitorWG.Add(1)
 		go func() {
 			defer janitorWG.Done()
-			runFileJanitor(janitorStop, d.janitor, time.Minute, appLog)
+			runFileJanitor(janitorCtx, d.janitor, time.Minute, appLog)
 		}()
 
 		defer func() {
 			// 先发停止信号再 Wait：确认它不再碰 DB，后面的 d.close 才能关连接池。
-			close(janitorStop)
+			janitorCancel()
 			janitorWG.Wait()
 		}()
 	}
@@ -176,7 +176,7 @@ type fileJanitorRunner interface {
 }
 
 // runFileJanitor 每分钟清理一批过期 pending 上传。
-func runFileJanitor(stop <-chan struct{}, j fileJanitorRunner, interval time.Duration, log *slog.Logger) {
+func runFileJanitor(ctx context.Context, j fileJanitorRunner, interval time.Duration, log *slog.Logger) {
 	if j == nil {
 		return
 	}
@@ -186,13 +186,16 @@ func runFileJanitor(stop <-chan struct{}, j fileJanitorRunner, interval time.Dur
 
 	for {
 		select {
-		case <-stop:
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			// 一轮单独设超时：对象存储慢时只放弃本轮，不拖死退出。
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			n, err := j.RunOnce(ctx, time.Now())
+			roundCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			n, err := j.RunOnce(roundCtx, time.Now())
 			cancel()
+			if ctx.Err() != nil { // 停机取消，不是失败
+				return
+			}
 			if err != nil {
 				log.Warn("清理过期上传失败", "err", err)
 				continue

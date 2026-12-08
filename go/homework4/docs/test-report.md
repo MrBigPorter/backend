@@ -991,3 +991,26 @@ PUT 1024 bytes -> 200
 ```
 
 声明 1024 字节时：实传 2048 被 R2 以签名不匹配拒绝，恰好 1024 成功。
+
+## 14. 8.4 janitor 停机取消在途轮次复测（18:08）
+
+口径同 §9–§13：报告主体仍是 16:29 全量，本节只记录 8.4 的针对性复测。
+
+修复内容：`runFileJanitor` 参数由 `stop <-chan struct{}` 改为可取消的 `ctx context.Context`；调用处创建 `janitorCtx` 并在停机 `defer` 里 `janitorCancel()`。每轮 `roundCtx` 从 `janitorCtx` 派生（`WithTimeout(ctx, 30s)`），因此停机时在途的 `RunOnce`（`ClaimExpiredPending` / `store.Delete`）立即收到取消；`ctx.Err() != nil` 时直接返回，不再把停机取消记成「清理过期上传失败」。
+
+修复前：SIGTERM 后最多要等在途轮次跑满 30s 超时，`janitorWG.Wait()` 才能返回，期间也无法先关连接池。
+
+单元测试（`ok`，退出码 0）：
+
+```bash
+go test -race -count=1 -v ./internal/app
+# 日志 /tmp/h4-84-20261208-180819.log
+```
+
+| 用例 | 结果 | 断言 |
+|---|---|---|
+| `TestRunFileJanitorCancelsInFlightRound` | PASS（0.01s） | `RunOnce` 阻塞在 `<-ctx.Done()`；取消后 1s 内循环返回，`RunOnce` 收到的 `ctx.Err()` 非 nil，日志无「清理过期上传失败」 |
+| `TestRunFileJanitorStopsOnSignal` | PASS（0.04s） | 取消后退出，退出后不再触发 `RunOnce` |
+| `TestRunFileJanitorNilReturnsImmediately` | PASS | `nil` runner 立即返回 |
+
+静态检查：`go vet ./internal/app` 无输出（曾报 `lostcancel`，`janitorCancel` 声明移入 `if d.janitor != nil` 后消除）。

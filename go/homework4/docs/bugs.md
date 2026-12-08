@@ -23,6 +23,26 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-08 SIGTERM 后进程卡住，最多等 30s 才退出
+
+- **现象**：`SIGTERM` 后进程迟迟不退出，`janitorWG.Wait()` 卡住。按代码路径推演：若信号恰好落在某一轮 `RunOnce` 执行中，要等这轮自己返回（最坏 30s）才会命中 `case <-stop`。测试里用阻塞 fake 复现了等价场景：取消父 ctx 后，旧实现仍要求等满该轮超时。
+
+- **影响**：停机时间被单轮 30s 超时放大；`janitorWG.Wait()` 不返回，后面的连接池也无法关闭。滚动发布时新实例起不来、旧实例不退，端口和连接都要多占一份。
+
+- **原因**：[internal/app/app.go](../internal/app/app.go) 的 `runFileJanitor` 每轮用 `context.WithTimeout(context.Background(), 30*time.Second)` 的 ctx，和停机信号完全无关。`case <-stop: return` 只在**两轮之间**才被看到；`stop` 关闭时如果 goroutine 已进入 `RunOnce`，必须等它自己返回（最坏 30s）。
+
+  ```go
+  case <-ticker.C:
+      ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second) // 外部取消不了
+      n, err := j.RunOnce(ctx, time.Now())
+  ```
+
+- **解法**：`runFileJanitor` 参数改为 `ctx context.Context`，调用处用 `context.WithCancel` 创建、停机 `defer` 里 `janitorCancel()`；每轮 `roundCtx` 从该 ctx 派生，停机取消会顺着 `ctx.Done()` 传进 `ClaimExpiredPending` 和 `store.Delete`。`ctx.Err() != nil` 时直接返回，不把停机取消记成失败日志。`janitorCancel` 的声明放在 `if d.janitor != nil` 内，避免上传关闭时 cancel 无人调用（`go vet` lostcancel 会报）。
+
+- **怎么提前发现**：`TestRunFileJanitorCancelsInFlightRound` 用阻塞到 `<-ctx.Done()` 的 fake，断言取消后 1s 内返回、`RunOnce` 收到 `ctx.Err()`、日志无「清理过期上传失败」；停机路径的静态检查是 `go vet ./internal/app`（lostcancel）。
+
+- **关联**：[internal/app/app.go](../internal/app/app.go)、`internal/app/janitor_test.go`、`add-file-upload` 任务 8.4、测试报告 §14。
+
 ## 2026-12-08 预签名 PUT 不限大小，声明 1 KB 可实传 10 GB
 
 - **现象**：`POST /files/presign` 声明 `size_bytes=1024` 后拿到的 URL 长这样：

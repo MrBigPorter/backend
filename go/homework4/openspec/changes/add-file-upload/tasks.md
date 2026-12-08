@@ -71,7 +71,7 @@
 - [x] 8.1 实现文件 janitor：每分钟固定批量领取过期 pending，删暂存并标 rejected，随 context 停止。验证：`service/janitor_test.go` 的 `TestFileJanitorRunOnceCleansExpiredPending`（只清理过期 pending，删除 `incoming/1/1`、标 rejected 并清 `expires_at`）、`TestFileJanitorDeleteFailureStillRejects`（删对象失败仍标 rejected）、`TestFileJanitorClaimFailureReturnsError`、`TestFileJanitorRejectFailureDoesNotCount`；`repository/file_test.go` 的 `TestFileRepositoryRejectIfPending`（条件更新只命中 pending，ready 行不动）；`internal/app/janitor_test.go` 的 `TestRunFileJanitorStopsOnSignal`（stop 后 goroutine 退出且不再执行）与 `TestRunFileJanitorNilReturnsImmediately`。
 - [x] 8.2 实现批量上限与主键推进，避免整表加载。验证：`TestFileJanitorRunOnceRespectsBatchLimit`（batch=2 时只处理 2 条）；`TestFileRepositoryClaimExpiredPendingTenThousand`（1 万条过期行下 `limit=100` 只返回 100 条，且按 `expires_at,id` 递增）；内存上界由 `LIMIT batch` 保证为 O(batch)，不整表加载，更大数据量的 RSS 观测并入 13.4。
 - [x] 8.3 记录 R2 `incoming/` 生命周期规则与 runbook 清理步骤。验证：`docs/runbook.md` §1.9 给出生命周期规则（prefix `incoming/`、1 天删除）、过期行 SQL、`rclone delete --min-age 24h` dry-run/执行步骤与禁止整前缀删除的说明。
-- [ ] 8.4 janitor 在途轮次随停机取消：`runFileJanitor` 的每轮 `RunOnce` 继承可取消的 stop context（或传入 signal ctx），避免 SIGTERM 后要等一轮 30s 才退出。验证：`TestRunFileJanitorCancelsInFlightRound` 用阻塞 fake 仓储断言停止信号后本轮返回。
+- [x] 8.4 janitor 在途轮次随停机取消：`runFileJanitor` 改为接收可取消的 ctx 参数（调用处 `janitorCancel()` 替代 `close(janitorStop)`），每轮 `RoundCtx` 从该 ctx 派生，停机时在途 DB/存储调用立即返回；停机取消记 `context.Canceled` 不打 `Warn`。验证：`TestRunFileJanitorCancelsInFlightRound` 用阻塞到 `ctx.Done()` 的 fake 断言取消后 1s 内返回、无失败日志；`TestRunFileJanitorStopsOnSignal`、`TestRunFileJanitorNilReturnsImmediately` 同步改为 ctx 版；`go vet ./internal/app` 无 lostcancel 报告（cancel 声明在 `if d.janitor != nil` 内），`go test -race ./internal/app` 全绿（`/tmp/h4-84-20261208-180819.log`）。
 
 ## 9. Kafka 客户端、outbox relay 与装配
 
