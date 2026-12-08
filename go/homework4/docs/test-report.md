@@ -932,8 +932,8 @@ go test ./pkg/storage -run TestR2ErrorMapping -race -count=1 -v
 复测命令与日志：
 
 ```bash
-go test ./handlers ./middleware -run 'TestRespondInternal|TestAccessLog' -race -count=1 -v
-# 日志 /tmp/h4-66-20261208-172210.log
+go test ./handlers ./middleware -run 'TestRespondInternalLogsDiagnostics|TestAccessLogUserID' -race -count=1 -v
+# 日志 /tmp/h4-66-20261208-172210.log（该次还跑了同前缀的 500/504 映射与访问级别用例）
 ```
 
 结果 `ok`（退出码 0），新增用例：
@@ -949,7 +949,7 @@ go test ./handlers ./middleware -run 'TestRespondInternal|TestAccessLog' -race -
 504 补测（17:30）：日志上移到超时判断之前后，请求 ctx 已超时仍返回 504/50400，同时写出 `internal_error`。
 
 ```bash
-go test ./handlers -run TestRespondInternal -race -count=1 -v
+go test ./handlers -run TestRespondInternalLogsDeadline -race -count=1 -v
 # 日志 /tmp/h4-66-504-20261208-173000.log
 ```
 
@@ -969,9 +969,9 @@ go test ./handlers -run TestRespondInternal -race -count=1 -v
 
 ```bash
 go test ./pkg/storage ./service ./handlers \
-  -run 'TestR2PresignPutSignsSize|TestFileServicePresign|TestUploadHandlerPresign' \
+  -run 'TestR2PresignPutSignsSize|TestFileServicePresignSignsDeclaredSize|TestFileServicePresignAvatar|TestFileServicePresignContentTypes|TestUploadHandlerPresignValid' \
   -race -count=1 -v
-# 日志 /tmp/h4-58-unit-20261208-174700.log
+# 日志 /tmp/h4-58-unit-20261208-174700.log（该次还跑了同批次其余 presign 用例）
 ```
 
 | 用例 | 结果 | 断言 |
@@ -1014,3 +1014,34 @@ go test -race -count=1 -v ./internal/app
 | `TestRunFileJanitorNilReturnsImmediately` | PASS | `nil` runner 立即返回 |
 
 静态检查：`go vet ./internal/app` 无输出（曾报 `lostcancel`，`janitorCancel` 声明移入 `if d.janitor != nil` 后消除）。
+
+## 15. 9.7 outbox 索引与排序修复后复测（19:02）
+
+口径同 §9–§14：报告主体仍是 16:29 全量，本节只记录 9.7 的针对性复测。
+
+修复内容：
+
+- `repository/outbox.go` 的 `ProcessPending` 排序 `ORDER BY id` → `ORDER BY available_at, id`，复用已有部分索引 `idx_outbox_pending (available_at, id) WHERE published_at IS NULL`。
+- `DeletePublishedBefore` 子查询排序 `ORDER BY id` → `ORDER BY published_at, id`，并使用新部分索引 `idx_outbox_published (published_at, id) WHERE published_at IS NOT NULL`（`000006_files` up/down 同步）。
+
+数据量复测：临时 schema 灌 1M 行 outbox（90 万已发布、10 万待发布），`ANALYZE` 后跑 `EXPLAIN (ANALYZE, BUFFERS)`，日志 `/tmp/h4-97-explain-20261208-190217.log`。
+
+| 查询 | 修复前 | 修复后 |
+|---|---|---|
+| `ProcessPending`（LIMIT 100） | pkey，过滤 90 万已发布行，81.0ms / 12690 buffers | `idx_outbox_pending` Index Scan，0.46ms / 102 buffers，免排序 |
+| `DeletePublishedBefore`（LIMIT 100，7 天前） | pkey，过滤 60.5 万行，67.5ms / 8528 buffers | `idx_outbox_published` Index Only Scan，0.04ms / 5 buffers，免排序 |
+
+单元测试（`ok`，退出码 0）：
+
+```bash
+TEST_DATABASE_URL=... go test -race -count=1 ./repository ./migrations
+# 日志 /tmp/h4-97-race.log
+```
+
+| 用例 | 结果 | 断言 |
+|---|---|---|
+| `TestOutboxRepositoryProcessPendingOrdersByAvailableAt` | PASS | 三行 id 顺序与到点顺序相反时，发布顺序为 `b,c,a`（available_at 升序） |
+| `TestOutboxRepositoryDeletePublishedBeforeDeletesOldestFirst` | PASS | batch=1 时删除 published_at 更早的行，较新的留给下一批 |
+| `TestMigrationUpDownUp` / `TestMigration000005DownKeepsData` | PASS | `idx_outbox_published` 存在、`indisvalid=true`，定义为 `(published_at, id) ... WHERE published_at IS NOT NULL` |
+
+说明：复测前连跑两次 `./repository ./migrations` 出现过一次 `000005` 的 `CREATE INDEX CONCURRENTLY` 报 `relation "posts" does not exist`（两个包并行重建 schema 的瞬时竞争，之后连续 4 次单跑/并行均通过，未再复现）；13.7 全量重跑会一并观察。

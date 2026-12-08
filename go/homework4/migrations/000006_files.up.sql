@@ -90,3 +90,5 @@ CREATE TABLE outbox (
 
 CREATE INDEX idx_outbox_pending
   ON outbox (available_at, id) WHERE published_at IS NULL;
+
+CREATE INDEX idx_outbox_published ON outbox (published_at, id) WHERE published_at IS NOT NULL;

@@ -85,6 +85,7 @@ func (r *outboxRepository) ProcessPending(ctx context.Context, batch int, publis
 		var rows []models.Outbox
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where("published_at IS NULL AND available_at <= now()").
+			Order("available_at").
 			Order("id").
 			Limit(batch).
 			Find(&rows).Error; err != nil {
@@ -131,6 +132,7 @@ func (r *outboxRepository) DeletePublishedBefore(ctx context.Context, cutoff tim
 		Model(&models.Outbox{}).
 		Select("id").
 		Where("published_at IS NOT NULL AND published_at < ?", cutoff).
+		Order("published_at").
 		Order("id").
 		Limit(batch)
 

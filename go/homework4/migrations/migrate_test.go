@@ -239,12 +239,23 @@ func assertFileUploadSchema(t *testing.T, conn *gorm.DB) {
 			"video_transcodes_file_id_key",
 			"idx_video_transcodes_status_updated", "idx_video_transcodes_locked",
 		},
-		"outbox": {"idx_outbox_pending"},
+		"outbox": {"idx_outbox_pending", "idx_outbox_published"},
 	} {
 		for _, idx := range indexes {
 			if !indexExists(t, conn, table, idx) {
 				t.Fatalf("缺少索引 %s.%s", table, idx)
 			}
+		}
+	}
+
+	// 9.7：清理查询要有「只含已发布行」的部分索引，列顺序 (published_at, id)。
+	if !indexIsValid(t, conn, "idx_outbox_published") {
+		t.Fatal("索引 idx_outbox_published 的 indisvalid=false")
+	}
+	def := indexDefinition(t, conn, "idx_outbox_published")
+	for _, want := range []string{"published_at, id", "published_at IS NOT NULL"} {
+		if !strings.Contains(def, want) {
+			t.Fatalf("索引 idx_outbox_published 定义缺少 %q，实际: %s", want, def)
 		}
 	}
 }

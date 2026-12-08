@@ -145,3 +145,41 @@ func TestOutboxRepositoryDeletePublishedBeforeRejectsBadArgs(t *testing.T) {
 		t.Fatal("batch=0 应报错")
 	}
 }
+
+// 9.7：分批清理必须按 published_at 再按 id 取最老的一批，
+// 这样 ORDER BY published_at, id 才能走 idx_outbox_published 的部分索引。
+func TestOutboxRepositoryDeletePublishedBeforeDeletesOldestFirst(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewOutboxRepository(conn)
+	ctx := context.Background()
+
+	// id 小的反而发布得更晚：id=1 发布于 8 天前，id=2 发布于 30 天前。
+	recent := mustCreateOutbox(t, conn, "video.transcode.jobs", "41", time.Now().Add(-8*24*time.Hour))
+	oldest := mustCreateOutbox(t, conn, "video.transcode.jobs", "42", time.Now().Add(-30*24*time.Hour))
+	mustMarkOutboxPublished(t, conn, recent.ID, time.Now().Add(-8*24*time.Hour))
+	mustMarkOutboxPublished(t, conn, oldest.ID, time.Now().Add(-30*24*time.Hour))
+
+	cutoff := time.Now().Add(-7 * 24 * time.Hour)
+	deleted, err := repo.DeletePublishedBefore(ctx, cutoff, 1)
+	if err != nil {
+		t.Fatalf("DeletePublishedBefore 失败: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted=%d，想要 1", deleted)
+	}
+
+	// 发布更早的 id=2 应先被删；id=1 留给下一批。
+	var count int64
+	if err := conn.Model(&models.Outbox{}).Where("id = ?", oldest.ID).Count(&count).Error; err != nil {
+		t.Fatalf("查询 oldest 失败: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("应删除 published_at 更早的行 %d，实际还在", oldest.ID)
+	}
+	if err := conn.Model(&models.Outbox{}).Where("id = ?", recent.ID).Count(&count).Error; err != nil {
+		t.Fatalf("查询 recent 失败: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("published_at 较新的行 %d 不应在本批被删", recent.ID)
+	}
+}

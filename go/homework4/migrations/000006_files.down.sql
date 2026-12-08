@@ -4,3 +4,4 @@
 DROP TABLE IF EXISTS outbox;
 DROP TABLE IF EXISTS video_transcodes;
 DROP TABLE IF EXISTS files;
+DROP INDEX IF EXISTS idx_outbox_published;

@@ -172,3 +172,40 @@ func TestOutboxRepositoryProcessPendingRejectsZeroBatch(t *testing.T) {
 		t.Fatal("batch=0 应返回错误")
 	}
 }
+
+// 9.7：领取顺序必须按 available_at 再按 id，而不是只看 id。
+// 这样 ORDER BY available_at, id 才能直接走 idx_outbox_pending
+// （WHERE published_at IS NULL），不必扫描并过滤大量已发布行。
+func TestOutboxRepositoryProcessPendingOrdersByAvailableAt(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewOutboxRepository(conn)
+	ctx := context.Background()
+
+	// id 顺序与 available_at 顺序刻意相反：
+	//   id=1 key=a 到点最晚（-1s），id=2 key=b 最早（-10s），id=3 key=c 居中（-5s）。
+	mustCreateOutbox(t, conn, "video.transcode.jobs", "a", time.Now().Add(-time.Second))
+	mustCreateOutbox(t, conn, "video.transcode.jobs", "b", time.Now().Add(-10*time.Second))
+	mustCreateOutbox(t, conn, "video.transcode.jobs", "c", time.Now().Add(-5*time.Second))
+
+	var order []string
+	claimed, err := repo.ProcessPending(ctx, 10, func(_ context.Context, row models.Outbox) error {
+		order = append(order, row.PartitionKey)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ProcessPending 失败: %v", err)
+	}
+	if claimed != 3 {
+		t.Fatalf("claimed=%d，想要 3", claimed)
+	}
+
+	want := []string{"b", "c", "a"}
+	if len(order) != len(want) {
+		t.Fatalf("发布顺序 = %v，想要 %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("发布顺序 = %v，想要 %v", order, want)
+		}
+	}
+}
