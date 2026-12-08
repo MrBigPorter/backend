@@ -99,6 +99,10 @@ type fakeStore struct {
 
 	deleteErr   error
 	deleteCalls []deleteCall
+
+	// objects 模拟桶里的对象：Copy 写入目标 key，Delete 删除。
+	// 竞态测试用它断言「数据库无行时，桶里没有残留正式对象」。
+	objects map[string]bool
 }
 
 type copyCall struct {
@@ -172,14 +176,36 @@ func (f *fakeStore) Copy(_ context.Context, srcBucket, srcKey, dstBucket, dstKey
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.copyCalls = append(f.copyCalls, copyCall{srcBucket: srcBucket, srcKey: srcKey, dstBucket: dstBucket, dstKey: dstKey})
-	return f.copyErr
+	if f.copyErr != nil {
+		return f.copyErr
+	}
+	f.putObjectLocked(dstBucket, dstKey)
+	return nil
 }
 
 func (f *fakeStore) Delete(_ context.Context, bucket, key string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleteCalls = append(f.deleteCalls, deleteCall{bucket: bucket, key: key})
-	return f.deleteErr
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	delete(f.objects, bucket+"/"+key)
+	return nil
+}
+
+func (f *fakeStore) putObjectLocked(bucket, key string) {
+	if f.objects == nil {
+		f.objects = map[string]bool{}
+	}
+	f.objects[bucket+"/"+key] = true
+}
+
+// hasObject 供竞态测试断言桶里是否还存在某个对象。
+func (f *fakeStore) hasObject(bucket, key string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.objects[bucket+"/"+key]
 }
 
 func (f *fakeStore) DeletePrefix(context.Context, string, string) error { return nil }
@@ -223,6 +249,11 @@ type fakeFileRepo struct {
 	sumErr    error
 	updateErr error
 	zeroRows  bool
+	// 条件更新命中 0 行后，行实际变成了什么：
+	// zeroRowsGone 表示已被 delete 软删（重查 ErrNotFound）；
+	// zeroRowsState 表示仍在但状态变了（如另一个 complete 改成 ready、janitor 改成 rejected）。
+	zeroRowsGone  bool
+	zeroRowsState string
 
 	// janitor 用：记录领取参数，默认没有过期行。
 	claimCalls int
@@ -295,11 +326,25 @@ func (r *fakeFileRepo) CreatePendingWithinQuota(_ context.Context, file *models.
 	return nil
 }
 
+// applyZeroRowsLocked 模拟条件更新 0 行之后行的真实变化；调用方必须已持有 r.mu。
+func (r *fakeFileRepo) applyZeroRowsLocked(id uint) {
+	if r.zeroRowsGone {
+		delete(r.stored, id)
+		return
+	}
+	if r.zeroRowsState != "" {
+		if f, ok := r.stored[id]; ok {
+			f.Status = r.zeroRowsState
+			r.stored[id] = f
+		}
+	}
+}
+
 func (r *fakeFileRepo) FindByIDAndUser(_ context.Context, id, userID uint) (*models.File, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	file, ok := r.stored[id]
-	if !ok || file.UserID != userID {
+	if !ok || file.UserID != userID || file.Status == models.FileStatusDeleted {
 		return nil, repository.ErrNotFound
 	}
 	return &file, nil
@@ -328,6 +373,7 @@ func (r *fakeFileRepo) CompleteIfPending(_ context.Context, id, userID uint, upd
 	}
 	r.updates = append(r.updates, updates)
 	if r.zeroRows {
+		r.applyZeroRowsLocked(id)
 		return 0, nil
 	}
 	file, ok := r.stored[id]
@@ -357,7 +403,21 @@ func (r *fakeFileRepo) RejectIfPending(_ context.Context, id uint) (int64, error
 
 func (r *fakeFileRepo) DeleteIfUnused(context.Context, uint, uint) (int64, error) { return 0, nil }
 
-func (r *fakeFileRepo) DeleteFile(context.Context, uint, uint) error { return r.deleteErr }
+// DeleteFile 模拟软删：打上 deleted 状态，之后 FindByIDAndUser 返回 ErrNotFound。
+func (r *fakeFileRepo) DeleteFile(_ context.Context, id, userID uint) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.deleteErr != nil {
+		return r.deleteErr
+	}
+	file, ok := r.stored[id]
+	if !ok || file.UserID != userID {
+		return repository.ErrNotFound
+	}
+	file.Status = models.FileStatusDeleted
+	r.stored[id] = file
+	return nil
+}
 
 func (r *fakeFileRepo) AttachAvatar(context.Context, uint, uint) (int64, error) {
 	r.mu.Lock()
@@ -390,6 +450,7 @@ func (r *fakeFileRepo) CompleteVideoIfPending(_ context.Context, id, userID uint
 	}
 	r.videoCalls = append(r.videoCalls, videoCompleteCall{id: id, userID: userID, updates: updates, job: job, outbox: outbox})
 	if r.zeroRows {
+		r.applyZeroRowsLocked(id)
 		return 0, nil
 	}
 	file, ok := r.stored[id]
@@ -1081,21 +1142,29 @@ func TestFileServiceCompleteIdempotent(t *testing.T) {
 	}
 }
 
-// TestFileServiceCompleteInvalidStatus rejected/deleted 返回 409 语义错误。
+// TestFileServiceCompleteInvalidStatus rejected 返回 409 语义错误；
+// deleted 走软删，查询直接 ErrNotFound（对外 404），与真实仓储一致。
 func TestFileServiceCompleteInvalidStatus(t *testing.T) {
-	for _, status := range []string{models.FileStatusRejected, models.FileStatusDeleted} {
-		t.Run(status, func(t *testing.T) {
+	cases := []struct {
+		status  string
+		wantErr error
+	}{
+		{models.FileStatusRejected, ErrInvalidStatus},
+		{models.FileStatusDeleted, repository.ErrNotFound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.status, func(t *testing.T) {
 			repo := newFakeFileRepo()
 			store := &fakeStore{}
 			svc := newFileService(repo, store, testFileOptions())
 
 			file := pendingAvatar(7)
-			file.Status = status
+			file.Status = tc.status
 			repo.seed(file)
 
 			_, err := svc.Complete(context.Background(), 7, 42)
-			if !errors.Is(err, ErrInvalidStatus) {
-				t.Fatalf("err = %v，期望 ErrInvalidStatus", err)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v，期望 %v", err, tc.wantErr)
 			}
 			if store.headCalls != 0 {
 				t.Fatal("状态不符时不应访问存储")
@@ -1340,13 +1409,44 @@ func TestFileServiceCompleteDBFailureRollback(t *testing.T) {
 	}
 }
 
-// TestFileServiceCompleteRaceLost 条件更新 0 行（并发输了）时不能删最终对象。
-func TestFileServiceCompleteRaceLost(t *testing.T) {
+// TestFileServiceCompleteRaceLostToComplete 条件更新 0 行、行已是 ready：
+// 对手是另一个 complete，final key 属于赢家，不能删。
+func TestFileServiceCompleteRaceLostToComplete(t *testing.T) {
 	repo := newFakeFileRepo()
 	store := &fakeStore{}
 	svc := newFileService(repo, store, testFileOptions())
 	repo.seed(pendingAvatar(7))
 	repo.zeroRows = true
+	repo.zeroRowsState = models.FileStatusReady
+
+	data := encodedPNG(t, 1, 1)
+	store.headInfo = storage.ObjectInfo{Size: int64(len(data)), ContentType: "image/png"}
+	store.rangeBytes = data
+
+	res, err := svc.Complete(context.Background(), 7, 42)
+	if err != nil {
+		t.Fatalf("对手已完成时应幂等返回，实际: %v", err)
+	}
+	if res.Status != models.FileStatusReady {
+		t.Fatalf("status = %q，期望 ready", res.Status)
+	}
+	if len(store.deleteCalls) != 0 {
+		t.Fatalf("对手是 complete 时不应删任何对象，实际 %+v", store.deleteCalls)
+	}
+	if !store.hasObject("public", "avatars/7/42") {
+		t.Fatal("赢家的正式对象不应被删")
+	}
+}
+
+// TestFileServiceCompleteRaceLostToDelete 条件更新 0 行、行已被 delete 软删：
+// complete 必须删掉自己刚复制的正式对象，保证「DB 无行 ⇒ 桶里无残留」。
+func TestFileServiceCompleteRaceLostToDelete(t *testing.T) {
+	repo := newFakeFileRepo()
+	store := &fakeStore{}
+	svc := newFileService(repo, store, testFileOptions())
+	repo.seed(pendingAvatar(7))
+	repo.zeroRows = true
+	repo.zeroRowsGone = true
 
 	data := encodedPNG(t, 1, 1)
 	store.headInfo = storage.ObjectInfo{Size: int64(len(data)), ContentType: "image/png"}
@@ -1356,11 +1456,35 @@ func TestFileServiceCompleteRaceLost(t *testing.T) {
 	if !errors.Is(err, ErrInvalidStatus) {
 		t.Fatalf("err = %v，期望 ErrInvalidStatus", err)
 	}
-	if len(store.deleteCalls) != 0 {
-		t.Fatalf("并发失败方不应删除任何对象，实际 %+v", store.deleteCalls)
+	if store.hasObject("public", "avatars/7/42") {
+		t.Fatal("记录已被删除，正式对象却残留在桶里")
 	}
-	if got := repo.stored[42].Status; got != models.FileStatusPending {
-		t.Fatalf("status = %q，期望保持 pending", got)
+	if len(store.deleteCalls) != 1 ||
+		store.deleteCalls[0].bucket != "public" || store.deleteCalls[0].key != "avatars/7/42" {
+		t.Fatalf("Delete 调用 = %+v，期望只删正式对象", store.deleteCalls)
+	}
+}
+
+// TestFileServiceCompleteRaceLostToJanitor 行被 janitor 标成 rejected：
+// 同样没有任何记录会指向 final key，complete 要删掉自己复制的对象。
+func TestFileServiceCompleteRaceLostToJanitor(t *testing.T) {
+	repo := newFakeFileRepo()
+	store := &fakeStore{}
+	svc := newFileService(repo, store, testFileOptions())
+	repo.seed(pendingAvatar(7))
+	repo.zeroRows = true
+	repo.zeroRowsState = models.FileStatusRejected
+
+	data := encodedPNG(t, 1, 1)
+	store.headInfo = storage.ObjectInfo{Size: int64(len(data)), ContentType: "image/png"}
+	store.rangeBytes = data
+
+	_, err := svc.Complete(context.Background(), 7, 42)
+	if !errors.Is(err, ErrInvalidStatus) {
+		t.Fatalf("err = %v，期望 ErrInvalidStatus", err)
+	}
+	if store.hasObject("public", "avatars/7/42") {
+		t.Fatal("记录已是 rejected，正式对象却残留在桶里")
 	}
 }
 
@@ -1534,13 +1658,15 @@ func TestFileServiceCompleteVideoDBFailure(t *testing.T) {
 	}
 }
 
-// TestFileServiceCompleteVideoRaceLost 并发抢输：0 行时不能删最终对象。
-func TestFileServiceCompleteVideoRaceLost(t *testing.T) {
+// TestFileServiceCompleteVideoRaceLostToDelete 视频事务命中 0 行且行已被删：
+// 和普通文件一样，要删掉自己复制出的最终对象，不留无主文件。
+func TestFileServiceCompleteVideoRaceLostToDelete(t *testing.T) {
 	repo := newFakeFileRepo()
 	store := &fakeStore{}
 	svc := newFileService(repo, store, testFileOptions())
 	repo.seed(pendingVideo(7))
 	repo.zeroRows = true
+	repo.zeroRowsGone = true
 
 	prefix := mp4Prefix()
 	store.headInfo = storage.ObjectInfo{Size: int64(len(prefix)), ContentType: "video/mp4"}
@@ -1550,11 +1676,12 @@ func TestFileServiceCompleteVideoRaceLost(t *testing.T) {
 	if !errors.Is(err, ErrInvalidStatus) {
 		t.Fatalf("err = %v，期望 ErrInvalidStatus", err)
 	}
-	if len(store.deleteCalls) != 0 {
-		t.Fatalf("抢输方不应删除对象，实际 %+v", store.deleteCalls)
+	if store.hasObject("private", "files/7/42") {
+		t.Fatal("记录已被删除，最终对象却残留在桶里")
 	}
-	if got := repo.stored[42].Status; got != models.FileStatusPending {
-		t.Fatalf("status = %q，期望保持 pending", got)
+	if len(store.deleteCalls) != 1 || store.deleteCalls[0].bucket != "private" ||
+		store.deleteCalls[0].key != "files/7/42" {
+		t.Fatalf("Delete = %+v，期望只删最终对象", store.deleteCalls)
 	}
 }
 

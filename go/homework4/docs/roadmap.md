@@ -19,7 +19,7 @@
 
 ## 迭代 3 交付状态（2026-12-05）
 
-`add-scale-and-query` 已实现第 1–9 节，集成与对抗性验收通过并归档（2026-12-05）。证据见 `openspec/changes/archive/2026-12-05-add-scale-and-query/tasks.md` 与 `docs/test-report.md` 第十八、十九节；规格已并入 `posts`、`comments`、`production-baseline`。
+`add-scale-and-query` 已实现第 1–9 节，集成与对抗性验收通过并归档（2026-12-05）。证据见 `openspec/changes/archive/2026-12-05-add-scale-and-query/tasks.md`；`docs/test-report.md` 只记录最近一次全量运行。规格已并入 `posts`、`comments`、`production-baseline`。
 
 **已交付能力**
 

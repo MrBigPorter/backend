@@ -327,8 +327,15 @@ func (s *FileService) Complete(ctx context.Context, userID, fileID uint) (*Compl
 		// 并发输了：对象相同，不能删最终 key，只重查确认结果
 		if f2, e2 := s.files.FindByIDAndUser(ctx, file.ID, userID); e2 == nil &&
 			f2.Status == models.FileStatusReady {
+			// 另一个 complete 赢了，final key 是它的，保留
 			return completeResult(f2), nil
 		}
+		// 重查不是 ready，说明这条记录已经没有「完成」的可能：
+		//   - ErrNotFound：并发的 delete 把记录删了
+		//   - pending / rejected：janitor 已经把它处理成终态
+		// 此时没有任何记录会指向这个 final key，删掉自己刚复制的那份，
+		// 否则 R2 里会留下永远没人清理的无主对象（头像还在公开桶里，key 可猜）。
+		_ = s.store.Delete(ctx, file.FinalBucket, file.FinalKey)
 		return nil, ErrInvalidStatus
 	}
 

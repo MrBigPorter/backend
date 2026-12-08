@@ -1,1145 +1,825 @@
-# 迭代 0 测试报告
+# 博客后端测试报告（2026-12-08 全量运行）
 
-- 测试日期：2026-11-28（注册）、2026-11-29（请求体上限、JWT、登录 service）、2026-11-30（文章 CRUD）
-- 测试对象：`POST /api/v1/register`、全局 1MB 请求体限制（BodyLimit）、JWT 签发与解析（`pkg/token`）、登录 service（`AuthService.Login`）、登录 HTTP 接口、鉴权中间件、文章 CRUD（`PostService`、`/api/v1/posts`）、端到端冒烟（`smoke/`）
-- 环境：macOS (arm64) / Go 1.27.4 / PostgreSQL 18.7（Docker，宿主端口 5433）/ Gin 1.12.0 / GORM 1.31.2
-- 服务地址：`http://localhost:8080`
-- 测试方式：curl 冒烟（手工，模拟 Postman 请求）+ Go 自动化测试（`go test`）
+本报告只记录下面这一次全量自动化运行，所有结果都来自本次执行留下的日志；复现命令见第 7 节。
 
-## 一、接口冒烟测试
+## 1. 运行信息
 
-启动服务后逐条发送请求，记录实际状态码与响应体。
-
-| # | 用例 | 请求体 | 期望 | 实际状态 | 实际响应体 | 结果 |
-|---|---|---|---|---|---|---|
-| 1 | 正常注册（含大写和首尾空格） | `{"username":" Smoke_Porter ","email":" Smoke@Example.com ","password":"secret123"}` | 201，用户名/邮箱归一化为小写 | 201 | `{"code":0,"message":"ok","data":{"id":2,"username":"smoke_porter","email":"smoke@example.com","created_at":"2026-11-28T21:56:25.017796+08:00"}}` | 通过 |
-| 2 | 重复用户名 | `{"username":"smoke_porter","email":"other@example.com","password":"secret123"}` | 409 | 409 | `{"code":40900,"message":"用户名或邮箱已被注册"}` | 通过 |
-| 3 | 重复邮箱 | `{"username":"other_name","email":"smoke@example.com","password":"secret123"}` | 409 | 409 | `{"code":40900,"message":"用户名或邮箱已被注册"}` | 通过 |
-| 4 | 大小写变体 | `{"username":"SMOKE_PORTER","email":"x@example.com","password":"secret123"}` | 409 | 409 | `{"code":40900,"message":"用户名或邮箱已被注册"}` | 通过 |
-| 5 | 缺必填字段 | `{"username":"tester"}` | 400 | 400 | `{"code":40000,"message":"参数不合法"}` | 通过 |
-| 6 | 非法 JSON | `not-json` | 400（统一格式，非 Gin 默认响应） | 400 | `{"code":40000,"message":"参数不合法"}` | 通过 |
-| 7 | 密码过短 | `{"username":"tester","email":"t@example.com","password":"123"}` | 400 | 400 | `{"code":40000,"message":"参数不合法"}` | 通过 |
-| 8 | 用户名含非法字符 | `{"username":"<script>","email":"t@example.com","password":"secret123"}` | 400 | 400 | `{"code":40000,"message":"参数不合法"}` | 通过 |
-| 9 | 邮箱格式错误 | `{"username":"tester","email":"not-an-email","password":"secret123"}` | 400 | 400 | `{"code":40000,"message":"参数不合法"}` | 通过 |
-
-复现命令（用例 1）：
-
-```bash
-curl -i -X POST http://localhost:8080/api/v1/register \
-  -H 'Content-Type: application/json' \
-  -d '{"username":" Smoke_Porter ","email":" Smoke@Example.com ","password":"secret123"}'
-```
-
-9 条冒烟用例全部符合预期。
-
-## 二、数据库验证
-
-注册成功后直连数据库检查落库结果：
-
-```sql
-SELECT id, username, email, left(password, 7) AS hash_prefix, length(password) AS hash_len
-FROM users WHERE username = 'smoke_porter';
-```
-
-```
- id |   username   |       email       | hash_prefix | hash_len
-----+--------------+-------------------+-------------+----------
-  2 | smoke_porter | smoke@example.com | $2a$10$     |       60
-```
-
-结论：
-
-- 用户名、邮箱已归一化（trim + 小写）
-- password 列存的是 bcrypt 哈希（`$2a$10$` 前缀，60 字符），不是明文
-- 同一用户名只有一条记录
-
-## 三、自动化测试
-
-执行：
-
-```bash
-cd go/homework4
-TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
-  go test -race -count=1 ./...
-```
-
-结果：`blog/service` 与 `blog/handlers` 全部通过（`ok`），无 `DATA RACE`。
-
-### 3.1 service 层（含数据库）
-
-| 测试 | 覆盖点 | 结果 |
-|---|---|---|
-| `TestRegisterSuccess` | 注册成功、归一化、密码哈希可校验 | PASS |
-| `TestRegisterDuplicateUsername` | 用户名重复 → `ErrUsernameTaken` | PASS |
-| `TestRegisterDuplicateEmail` | 邮箱重复 → `ErrEmailTaken` | PASS |
-| `TestRegisterCaseInsensitive` | 大小写变体视为同一用户 | PASS |
-| `TestRegisterTrimmedVariant` | 首尾空格归一化后冲突 | PASS |
-| `TestRegisterInvalidInput` | 用户名太短/含中文、邮箱无 `@`/域名无点、密码过短/超 72 字节（6 个子用例） | PASS |
-| `TestRegisterConcurrent` | 两 goroutine 同名并发，恰好 1 成功 1 冲突（唯一索引兜底） | PASS |
-| `TestRegisterQueryError` | 连接池关闭后返回错误，不误判为可注册 | PASS |
-| `TestMapUniqueViolation` | 23505 按约束名映射 username/email/未知约束/非 23505（5 个子用例） | PASS |
-| `TestValidateRegisterInput` | 校验函数表驱动 11 个子用例 | PASS |
-
-### 3.2 handler 层（httptest 走完整链路）
-
-| 测试 | 覆盖点 | 结果 |
-|---|---|---|
-| `TestRegisterHandlerSuccess` | 201、`code=0`、字段仅 id/username/email/created_at、无 password | PASS |
-| `TestRegisterHandlerDuplicate` | 先 201 后 409、`code=40900`、统一文案 | PASS |
-| `TestRegisterHandlerBadRequest` | 非法 JSON/缺字段/短密码/非法用户名/邮箱格式错误（5 个子用例）→ 400/40000 | PASS |
-| `TestRegisterHandlerInternalError` | 关闭连接池 → 500/50000，响应不含内部细节 | PASS |
-
-## 四、请求体上限（BodyLimit，2026-11-29）
-
-### 4.1 自动化测试
-
-执行：
-
-```bash
-go test -count=1 ./middleware -run TestBodyLimit -v
-```
-
-结果：
-
-```
-=== RUN   TestBodyLimit
-=== RUN   TestBodyLimit/正常大小
-=== RUN   TestBodyLimit/超过1MB
-=== RUN   TestBodyLimit/超限后恢复
---- PASS: TestBodyLimit (0.00s)
-    --- PASS: TestBodyLimit/正常大小 (0.00s)
-    --- PASS: TestBodyLimit/超过1MB (0.00s)
-    --- PASS: TestBodyLimit/超限后恢复 (0.00s)
-PASS
-ok  	blog/middleware	0.330s
-```
-
-| 子用例 | 请求体 | 期望 | 实际 | 结果 |
-|---|---|---|---|---|
-| 正常大小 | `{"name":"porter"}` | 200 | 200 | 通过 |
-| 超过1MB | `{"pad":"<2MB 的 a>"}` | 400 | 400 | 通过 |
-| 超限后恢复 | `{"name":"porter"}` | 200 | 200 | 通过 |
-
-测试使用独立的 Gin engine 和 `/test` 路由，handler 内调用 `ShouldBindJSON` 触发读取；不依赖数据库，也不需要 `TEST_DATABASE_URL`。最后一个子用例证明超限请求后服务仍能处理正常请求。
-
-### 4.2 手工冒烟
-
-生成约 2MB 的 JSON 并发送：
-
-```bash
-python3 -c 'import json; print(json.dumps({"username":"biguser","password":"123456","email":"big@example.com","pad":"a"*2000000}))' > /tmp/big.json
-
-curl -si -X POST http://localhost:8080/api/v1/register \
-  -H 'Content-Type: application/json' \
-  --data-binary @/tmp/big.json
-```
-
-实际响应头（节选）：
-
-```http
-Content-Length: 42
-Connection: close
-```
-
-实际响应体：
-
-```json
-{"code":40000,"message":"参数不合法"}
-```
-
-随后发送正常注册请求，返回 `code=0` 和 `id=8`，服务未退出、仍可正常处理请求。
-
-- `400 / 40000`：超过 1MB，绑定失败被映射为参数不合法
-- `Connection: close`：`MaxBytesReader` 超限后通知服务器关闭连接，属预期行为
-- `Content-Length: 42`：正好是上述错误 JSON 的字节数
-
-### 4.3 结论
-
-全局 BodyLimit 已通过 `router.New` 挂载，正常请求不受影响；超过 1MB 的请求返回 4xx，且不会拖垮后续请求。
-
-## 五、JWT 签发与解析（pkg/token，2026-11-29）
-
-### 5.1 自动化测试
-
-执行：
-
-```bash
-go test -count=1 ./pkg/token -v
-```
-
-结果：
-
-```
-=== RUN   TestSignParseRoundTrip
---- PASS: TestSignParseRoundTrip (0.00s)
-=== RUN   TestParseRejectsInvalid
-=== RUN   TestParseRejectsInvalid/错误密钥
-=== RUN   TestParseRejectsInvalid/篡改_token
-=== RUN   TestParseRejectsInvalid/已过期
-=== RUN   TestParseRejectsInvalid/issuer_不符
-=== RUN   TestParseRejectsInvalid/缺少_exp
-=== RUN   TestParseRejectsInvalid/缺少_iat
-=== RUN   TestParseRejectsInvalid/user_id_为_0
-=== RUN   TestParseRejectsInvalid/alg_none
-=== RUN   TestParseRejectsInvalid/非法格式
---- PASS: TestParseRejectsInvalid (0.00s)
-    --- PASS: TestParseRejectsInvalid/错误密钥 (0.00s)
-    --- PASS: TestParseRejectsInvalid/篡改_token (0.00s)
-    --- PASS: TestParseRejectsInvalid/已过期 (0.00s)
-    --- PASS: TestParseRejectsInvalid/issuer_不符 (0.00s)
-    --- PASS: TestParseRejectsInvalid/缺少_exp (0.00s)
-    --- PASS: TestParseRejectsInvalid/缺少_iat (0.00s)
-    --- PASS: TestParseRejectsInvalid/user_id_为_0 (0.00s)
-    --- PASS: TestParseRejectsInvalid/alg_none (0.00s)
-    --- PASS: TestParseRejectsInvalid/非法格式 (0.00s)
-PASS
-ok  	blog/pkg/token	0.351s
-```
-
-| 用例 | 覆盖点 | 结果 |
-|---|---|---|
-| `TestSignParseRoundTrip` | 签发后解析，`user_id`/`username`/`ver`/`iss` 一致，`exp` 约 24 小时后 | PASS |
-| 错误密钥 | 换一把密钥验签失败 | PASS |
-| 篡改 token | 尾部追加字符，签名校验失败 | PASS |
-| 已过期 | `exp` 在过去，解析失败 | PASS |
-| issuer 不符 | `iss=other`，被 `WithIssuer("blog")` 拒绝 | PASS |
-| 缺少 exp | 无过期时间，被 `WithExpirationRequired()` 拒绝 | PASS |
-| 缺少 iat | 无签发时间，自定义检查拒绝 | PASS |
-| user_id 为 0 | 自定义检查拒绝 | PASS |
-| alg none | 无签名 token，被 `WithValidMethods` 拒绝 | PASS |
-| 非法格式 | `not-a-token`，解析失败 | PASS |
-
-### 5.2 结论
-
-`pkg/token` 的签发/解析契约符合设计：只接受 HS256、`issuer=blog`、带 `exp`/`iat` 且 `user_id != 0` 的 token；过期、篡改、换密钥、`alg=none` 均无法通过。测试只依赖字符串密钥，不连接数据库，也不需要 `TEST_DATABASE_URL`。
-
-## 六、登录 service（2026-11-29）
-
-### 6.1 自动化测试
-
-执行：
-
-```bash
-TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
-  go test -race -count=1 ./service
-```
-
-结果：
-
-```text
-ok  	blog/service	16.995s
-```
-
-覆盖率：
-
-```bash
-TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
-  go test -count=1 -cover ./service
-```
-
-```text
-ok  	blog/service	2.488s	coverage: 94.4% of statements
-```
-
-### 6.2 用例
-
-| 测试 | 覆盖点 | 结果 |
-|---|---|---|
-| `TestLoginSuccess` | username 登录成功、token 非空、用户信息正确、版本 0 → 1 | PASS |
-| `TestLoginFail` | 用户名存在密码错、邮箱存在密码错、用户名不存在、邮箱不存在，四种均返回 `ErrInvalidCredentials` 且无结果（4 个子用例） | PASS |
-| `TestLoginSuccessVariants` | username、email、带空格和大写、邮箱带空格和大写（4 个子用例） | PASS |
-| `TestLoginInvalidInput` | 空账号、空密码、73 字节密码均返回 `ErrInvalidInput`（3 个子用例） | PASS |
-| `TestLoginPassword72` | 正好 72 字节密码可注册并登录成功 | PASS |
-| `TestLoginVersionIncrement` | 注册版本 0、失败不变、连续两次成功 1 → 2 | PASS |
-| `TestLoginDatabaseError` | 关闭连接池后登录返回数据库错误，不误判为 401 | PASS |
-
-### 6.3 结论
-
-登录 service 覆盖成功、凭据失败、输入校验、版本递增和数据库故障五类路径；账号枚举的四种失败返回同一错误，未知账号也执行 dummy bcrypt。test 使用 `blog_test` 库并在每个用例前清表，不触碰开发库。
-
-## 七、登录 handler（2026-11-29）
-
-### 7.1 自动化测试
-
-执行：
-
-```bash
-TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
-  go test -race -count=1 ./handlers
-```
-
-结果：
-
-```text
-ok  	blog/handlers	7.946s
-```
-
-### 7.2 用例
-
-| 测试 | 覆盖点 | 结果 |
-|---|---|---|
-| `TestLoginHandlerSuccess` | 200、`code=0`、token 非空、user 仅 id/username/email/created_at、无 password、`Cache-Control: no-store`、account 带空格和大写仍能登录 | PASS |
-| `TestLoginHandlerIndistinguishableFailures` | 用户名存在密码错、邮箱存在密码错、用户名不存在、邮箱不存在，四种均 401/40100 且响应体逐字节相同（4 个子用例） | PASS |
-| `TestLoginHandlerBadRequest` | 非法 JSON、缺 account、缺 password、空 account、密码 73 字节（5 个子用例）→ 400/40000 | PASS |
-| `TestLoginHandlerInternalError` | 关闭连接池 → 500/50000，响应不含 `sql`/`closed` 等内部细节 | PASS |
-
-### 7.3 手工冒烟（任务 5.6）
-
-对运行中的服务用 curl 验证文档与实际响应一致：
-
-| 用例 | 请求 | 实际 | 结果 |
-|---|---|---|---|
-| username 登录 | `{"account":"curltest8479","password":"secret123"}` | 200，`Cache-Control: no-store`，返回 token + user | 通过 |
-| email 登录（大写+空格） | `{"account":"curltest8479@EXAMPLE.com ","password":"secret123"}` | 200 | 通过 |
-| 密码错误 | `{"account":"curltest8479","password":"wrong"}` | 401 `{"code":40100,"message":"用户名或密码错误"}` | 通过 |
-| 缺字段 | `{"account":"curltest8479"}` | 400 `{"code":40000,"message":"参数不合法"}` | 通过 |
-| 密码 73 字节 | 73 个 `a` | 400 `{"code":40000,"message":"参数不合法"}` | 通过 |
-
-### 7.4 结论
-
-登录接口的 HTTP 契约与 [api.md](api.md)、[errors.md](errors.md) 一致：成功响应带 token 与用户信息且不泄露密码，失败响应不区分账号是否存在，内部错误只记日志。handler 测试同样使用独立 schema（`handlers_test`），与 service 测试并行时不互相清表。
-
-## 八、鉴权中间件（RequireAuth，2026-11-29）
-
-### 8.1 自动化测试
-
-执行：
-
-```bash
-TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
-  go test -race -count=1 ./middleware
-```
-
-结果：
-
-```text
-ok  	blog/middleware	2.778s
-```
-
-| 测试 | 覆盖点 | 结果 |
-|---|---|---|
-| `TestRequireAuthPass` | 合法 token 放行，handler 拿到 `user_id`/`username` | PASS |
-| `TestRequireAuthRejects` | 缺头、非 Bearer、只有 Bearer、篡改、错密钥、过期、版本旧、用户已删，8 个子用例均 401/40100 且响应体逐字节相同 | PASS |
-| `TestRequireAuthDatabaseError` | 关闭连接池 → 503/50301，不误判为 401 | PASS |
-| `TestRequireAuthLatency` | 串行 1000 次，P99 < 5ms 的宽松阈值 | PASS |
-| `TestBodyLimit` | 原有请求体上限用例未受影响 | PASS |
-
-### 8.2 压力测试
-
-执行：
-
-```bash
-TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
-  go test -run '^$' -bench 'Benchmark(RequireAuth|NoAuth|VersionQuery)$' \
-  -benchtime=2s -cpu 1,4 ./middleware
-```
-
-| 基准 | 1 CPU | 4 CPU | 说明 |
-|---|---|---|---|
-| `BenchmarkRequireAuth` | 224 µs/op | 127 µs/op | 完整中间件 + 空 handler，并发 |
-| `BenchmarkNoAuth` | 2.4 µs/op | 1.1 µs/op | 基线：同样 handler 不挂中间件 |
-| `BenchmarkVersionQuery` | 234 µs/op | 245 µs/op | 只跑 `SELECT token_version WHERE id = ?` |
-
-串行延迟（`TestRequireAuthLatency`，1000 次）：
-
-```text
-P50=226.208µs P99=434.792µs max=841.958µs
-```
-
-解读：
-
-- 中间件附加开销基本等于那次版本查询（约 0.23ms），验签和上下文注入在微秒级
-- 串行 P99 0.43ms，低于设计目标 1ms；4 并发下吞吐翻倍，没有明显锁争用
-- 结论：**保持每请求查库**，不引入缓存；若后续受保护接口 QPS 增大，按 design 记录把 `token_version` 缓存列入迭代 3 的 Redis 项
-
-### 8.3 结论
-
-中间件行为符合 spec：身份注入正确，401 与 503 语义分开，数据库错误不会伪装成登录失效。性能数据支持当前“每请求一次主键查询”的方案。
-
-## 九、登录集成验收（第 7 阶段，2026-11-29）
-
-### 9.1 冒烟测试
-
-服务用 `go run .`（或 `air`）启动、连开发库；冒烟用 Go 测试直连真实 HTTP 与数据库：
-
-```bash
-SMOKE_BASE_URL=http://localhost:8080 \
-  go test -tags smoke -count=1 -v ./smoke
-```
-
-结果：
-
-```text
---- PASS: TestSmoke (0.28s)
-    --- PASS: TestSmoke/注册 (0.06s)
-    --- PASS: TestSmoke/重复注册 (0.00s)
-    --- PASS: TestSmoke/username_登录 (0.05s)
-    --- PASS: TestSmoke/邮箱登录 (0.06s)
-    --- PASS: TestSmoke/枚举防护 (0.10s)
-    --- PASS: TestSmoke/缺字段 (0.00s)
-    --- PASS: TestSmoke/超过_1MB (0.00s)
-PASS
-ok  	blog/smoke	0.725s
-```
-
-| # | 检查 | 期望 | 结果 |
-|---|---|---|---|
-| 1 | 注册（首尾空格 + 大写） | 201，用户名/邮箱归一化，响应无 password | 通过 |
-| 2 | 重复注册 | 409 / 40900，统一文案 | 通过 |
-| 3 | username 登录 | 200，`Cache-Control: no-store`，token 非空 | 通过 |
-| 4 | 邮箱登录（大写 + 空格） | 200 | 通过 |
-| 5 | 枚举防护 | 用户存在密码错、用户不存在，均 401/40100 且 body 逐字节相同 | 通过 |
-| 6 | 缺 password | 400 / 40000 | 通过 |
-| 7 | 2MB 请求体 | 400 / 40000 | 通过 |
-
-每次运行使用唯一用户名 `smoke_<UnixNano>`，不会和历史数据冲突；冒烟在开发库留下 `smoke_*` 用户，属预期。默认 `go test ./...` 不编译、不运行冒烟，必须显式 `-tags smoke` 并先启动服务。
-
-### 9.2 枚举时间采样（7.3）
-
-对运行中的服务，分别用「已存在账号 + 错密码」和「不存在账号 + 错密码」各请求 20 次，记录 `curl -o /dev/null -w '%{time_total}'`：
-
-| 场景 | 中位数 | 最小 | 最大 |
-|---|---|---|---|
-| 账号存在、密码错 | 51.134 ms | 50.844 ms | 52.912 ms |
-| 账号不存在 | 51.235 ms | 50.888 ms | 78.798 ms |
-
-中位数相差约 0.1 ms（0.2%），在噪声范围内。不存在账号也会执行 dummy bcrypt，耗时与真实密码比较基本一致，不构成稳定的账号枚举信号；单次最大值受调度影响，不能作为通道依据。
-
-### 9.3 token_version 校验（7.4）
-
-新注册用户后，每次操作再用 psql 查 `users.token_version`：
-
-```bash
-docker exec blog-db psql -U blog -d blog -tAc \
-  "SELECT token_version FROM users WHERE username='enum_1795961432'"
-```
-
-| 步骤 | token_version |
+| 项 | 值 |
 |---|---|
-| 注册后 | 0 |
-| 失败登录后（密码错） | 0 |
-| 第一次成功登录 | 1 |
-| 第二次成功登录 | 2 |
+| 运行时间 | 2026-12-08 15:31（UTC+8） |
+| 代码基线 | `98f5f96` + 工作区未提交改动（15 个文件：文档、测试与 `service/file.go`；含 4 个新增测试文件 `main_test.go`、`cmd/migrate/main_test.go`、`pkg/kafka/kafka_test.go`、`pkg/requestid/requestid_test.go`） |
+| 操作系统 | macOS 26.7.2（arm64） |
+| Go | 1.27.4 |
+| 数据库 | PostgreSQL 18.7，宿主端口 5433 |
+| 测试库 | `blog_test`，迁移版本 6；不使用开发库 `blog` |
+| 全量命令 | `TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' go test -race -count=1 -v ./...` |
+| 冒烟命令 | `SMOKE_BASE_URL=http://127.0.0.1:18080 go test -tags smoke -count=1 -v -run '^TestSmoke$' ./smoke` |
+| 全量日志 | `/tmp/h4-full-20261208-153123.log`（不提交） |
+| 失败复跑日志 | `/tmp/h4-repo-20261208-153244.log`（不提交） |
+| 冒烟日志 | `/tmp/h4-smoke-20261208-153302.log`（不提交） |
 
-只有成功登录才原子自增，失败登录不影响已有 token，与单端登录规格一致。
+第 2–4 节只使用上述三个日志作为执行证据。没有日志支撑的手工操作不写成 PASS。第 8 节的补充实测另有日志，逐项列在对应小节。
 
-### 9.4 结论
+## 2. 结果总览
 
-注册与登录链路在真实进程、真实数据库上通过：归一化、错误码、枚举防护、`no-store` 与 1MB 上限均符合 [api.md](api.md) 与 [errors.md](errors.md)。
+### 2.1 总数
 
-未覆盖：连续两次登录后旧 token 401、新 token 放行——需要中间件挂到业务路由，已在文章 CRUD 阶段补齐，见第十节。
+| 口径 | 数量 |
+|---|---:|
+| 顶层测试 `=== RUN` | 485 |
+| 子测试 `=== RUN` | 634 |
+| 合计 RUN | 1119 |
+| PASS | 1117 |
+| FAIL | 2 |
+| SKIP | 0 |
 
-## 十、文章 CRUD（2026-11-30）
+说明：
 
-### 10.1 自动化测试
+- FAIL 的 2 条是同一个用例的父测试与失败子测试：`TestFileRepositoryDeleteIfUnused` 和 `TestFileRepositoryDeleteIfUnused/rejected_不可删`。
+- 顶层用例 PASS 484、FAIL 1；子测试 PASS 633、FAIL 1。
+- 冒烟是单独一次运行：1 个顶层用例 `TestSmoke` + 12 个子测试，全部 PASS。
 
-```bash
-TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
-  go test -race -count=1 ./...
+### 2.2 包级结果
+
+| 包 | 顶层用例 | 结果 | 耗时 |
+|---|---:|---|---:|
+| `blog` | 1 | ok | 2.309s |
+| `blog/cmd/migrate` | 2 | ok | 2.755s |
+| `blog/cmd/outbox-relay` | 6 | ok | 9.348s |
+| `blog/cmd/transcode-worker` | 15 | ok | 7.619s |
+| `blog/config` | 17 | ok | 4.209s |
+| `blog/db` | 9 | ok | 5.903s |
+| `blog/handlers` | 94 | ok | 82.785s |
+| `blog/internal/app` | 25 | ok | 11.828s |
+| `blog/middleware` | 33 | ok | 6.600s |
+| `blog/migrations` | 5 | ok | 8.165s |
+| `blog/models` | 3 | ok | 3.722s |
+| `blog/pkg/bloom` | 4 | ok | 2.488s |
+| `blog/pkg/cache` | 3 | ok | 1.493s |
+| `blog/pkg/counter` | 8 | ok | 1.627s |
+| `blog/pkg/kafka` | 4 | ok | 1.833s |
+| `blog/pkg/kafka/kafkatest` | 4 | ok | 1.418s |
+| `blog/pkg/logger` | 10 | ok | 1.603s |
+| `blog/pkg/logqueue` | 5 | ok | 1.866s |
+| `blog/pkg/pagination` | 3 | ok | 1.942s |
+| `blog/pkg/requestid` | 3 | ok | 1.745s |
+| `blog/pkg/response` | 5 | ok | 2.138s |
+| `blog/pkg/storage` | 5 | ok | 2.204s |
+| `blog/pkg/token` | 2 | ok | 2.399s |
+| `blog/repository` | 67 | **FAIL** | 15.915s |
+| `blog/router` | 7 | ok | 4.928s |
+| `blog/service` | 145 | ok | 28.995s |
+| **合计** | **485** | 25 ok / 1 fail | — |
+
+本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，单独运行。`blog` 与 `blog/cmd/migrate` 是入口包，用子进程验证退出码（见 4.7、4.8）。
+
+## 3. 失败项
+
+### 3.1 原始输出
+
+```text
+=== RUN   TestFileRepositoryDeleteIfUnused/rejected_不可删
+    file_test.go:393: rejected 删除 rows = 1, 期望 0
+--- FAIL: TestFileRepositoryDeleteIfUnused (0.16s)
+    --- PASS: TestFileRepositoryDeleteIfUnused/pending_未绑定可删 (0.01s)
+    --- PASS: TestFileRepositoryDeleteIfUnused/已绑定不可删 (0.00s)
+    --- PASS: TestFileRepositoryDeleteIfUnused/转码中不可删_queued (0.00s)
+    --- PASS: TestFileRepositoryDeleteIfUnused/转码中不可删_processing (0.00s)
+    --- PASS: TestFileRepositoryDeleteIfUnused/转码已结束可删 (0.00s)
+    --- FAIL: TestFileRepositoryDeleteIfUnused/rejected_不可删 (0.00s)
 ```
 
-结果：`handlers`、`service`、`middleware`、`pkg/token` 全部 ok，无 DATA RACE。文章相关覆盖：
+### 3.2 根因
 
-| 层 | 覆盖 |
+`repository.DeleteIfUnused` 当前只过滤 `attached_at IS NULL` 和活动转码行，没有限制文件状态。3.7 要求只允许删除 `pending` / `ready`，实现缺少 `status IN ('pending','ready')` 条件，因此 `rejected` 行也能被软删。
+
+### 3.3 复跑确认
+
+单独复跑该用例，结果相同：
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  go test -race -count=1 -v -run '^TestFileRepositoryDeleteIfUnused$' ./repository
+```
+
+日志 `/tmp/h4-repo-20261208-153244.log` 中同样是 `rejected 删除 rows = 1, 期望 0`。不是包间并行导致的偶发失败。
+
+### 3.4 影响与处理
+
+- 影响：状态为 `rejected` 的文件记录可能被清理逻辑误删，违反文件生命周期约束。
+- 本次处理：未修复。没有为了全绿修改产品代码或删除测试。
+- 修复归属：3.7，产品代码由用户编写。
+
+## 4. 按功能场景的用例
+
+### 4.1 阅读约定
+
+- 用例 ID 格式 `TC-<域>-<三位序号>`。
+- 默认前置条件：`blog_test` 已迁移到版本 6；纯单元测试不依赖数据库。
+- “输入/步骤”只写额外命令；没有写命令的行表示“包含在全量运行中”，测试函数名就是自动化入口。
+- 每个顶层测试至少在本节出现一次，且只在用例清单中出现一次。
+- 失败用例保留实际值；其余写 PASS。
+
+### 4.2 注册与登录
+
+| 用例 ID | 场景 | 前置条件 | 输入/步骤 | 预期结果 | 自动化用例 | 本次实际 | 判定 |
+|---|---|---|---|---|---|---|---|
+| TC-REG-001 | 注册成功 | 用户名、邮箱未被占用 | `POST /api/v1/register`，合法字段 | 201；用户落库；响应不含密码 | `TestRegisterSuccess`、`TestRegisterHandlerSuccess` | PASS | PASS |
+| TC-REG-002 | 重复用户名或邮箱 | 已存在同名用户/同邮箱 | 相同 username、相同 email 各注册一次 | 409；不新增第二行 | `TestRegisterDuplicateUsername`、`TestRegisterDuplicateEmail`、`TestRegisterHandlerDuplicate` | PASS | PASS |
+| TC-REG-003 | 大小写与首尾空白归一化 | 已存在 `Alice` | 用 `alice`、` Alice ` 注册 | 视为重复，返回冲突 | `TestRegisterCaseInsensitive`、`TestRegisterTrimmedVariant` | PASS | PASS |
+| TC-REG-004 | 注册输入校验 | 无 | 短/长用户名、中文、空格、尖括号、错误邮箱、5/73 字节密码 | 400 或 `ErrInvalidInput`；不落库 | `TestRegisterInvalidInput`、`TestValidateRegisterInput`、`TestRegisterHandlerBadRequest` | PASS | PASS |
+| TC-REG-005 | 并发注册同一用户名 | 空表 | 多个 goroutine 同时注册 | 只有 1 个成功，其余冲突；无 500 | `TestRegisterConcurrent` | PASS | PASS |
+| TC-REG-006 | 唯一约束错误映射 | 注入 PG 23505 | 用户名冲突、邮箱冲突、未知约束、非 23505 | 前两者映射为重复；其余原样/不误判 | `TestMapUniqueViolation` | PASS | PASS |
+| TC-REG-007 | 注册查询错误 | 仓储返回错误 | 调用注册 | 错误上抛，handler 返回 500 信封 | `TestRegisterQueryError`、`TestRegisterHandlerInternalError` | PASS | PASS |
+| TC-LOGIN-001 | username/邮箱登录成功 | 用户已注册 | 正确账号密码；含大小写与空白变体 | 200；返回 token；`Cache-Control: no-store` | `TestLoginSuccess`、`TestLoginSuccessVariants`、`TestLoginHandlerSuccess` | PASS | PASS |
+| TC-LOGIN-002 | 登录失败不可区分 | 用户存在/不存在 | 错密码、不存在账号、邮箱变体 | 统一 401/同一错误码；不泄露账号是否存在 | `TestLoginFail`、`TestLoginHandlerIndistinguishableFailures` | PASS | PASS |
+| TC-LOGIN-003 | 登录输入校验 | 无 | 空账号、空密码、超 72 字节密码、非法 JSON | 400 或 `ErrInvalidInput` | `TestLoginInvalidInput`、`TestLoginHandlerBadRequest` | PASS | PASS |
+| TC-LOGIN-004 | 72 字节密码边界 | 密码恰为 72 字节 | 登录 | 允许登录，不因 bcrypt 上限报错 | `TestLoginPassword72` | PASS | PASS |
+| TC-LOGIN-005 | 登录使旧 token 失效 | 已有旧 token | 连续登录两次 | `token_version` 自增；旧 token 版本过旧 | `TestLoginVersionIncrement` | PASS | PASS |
+| TC-LOGIN-006 | 登录数据库错误 | 仓储返回错误 | 调用登录 | 错误上抛；handler 返回 500 | `TestLoginDatabaseError`、`TestLoginHandlerInternalError` | PASS | PASS |
+| TC-TOKEN-001 | token 签发与解析 | 固定密钥 | Sign 后 Parse | 往返得到同一 user_id/版本，未过期 | `TestSignParseRoundTrip` | PASS | PASS |
+| TC-TOKEN-002 | 非法 token 拒绝 | 固定密钥 | 错误密钥、篡改、过期、issuer 不符、缺 exp/iat、user_id=0、`alg=none`、非法格式 | 全部返回解析错误 | `TestParseRejectsInvalid` | PASS | PASS |
+| TC-USER-001 | 敏感字段不外泄 | 用户表含密码哈希 | JSON 序列化、公开列查询、文章/评论作者 Preload、公开响应 | 响应与查询都不含 `password` 等敏感列 | `TestUserJSONOmitsSensitiveFields`、`TestUserPublicTableName`、`TestDisplayModelsOnlyExposePublicAuthor`、`TestUserQueryOnlySelectsPublicColumns` | PASS | PASS |
+| TC-USER-002 | 按账号查询用户 | 用户已存在 | username、email、不存在、SQL 注入串、取消 context | 命中返回用户；不存在返回未找到；注入不生效 | `TestUserRepositoryFindByAccount`、`TestUserRepositoryFindByUsernameOrEmail` | PASS | PASS |
+| TC-USER-003 | 创建用户 | 空表 | 合法用户、唯一冲突、取消 context | 成功回填 ID；冲突原样返回；取消上抛 | `TestUserRepositoryCreate` | PASS | PASS |
+| TC-USER-004 | token_version 自增 | 用户已存在 | 连续自增；并发自增 | 每次 +1；并发无丢失；用户不存在返回未找到 | `TestUserRepositoryIncrementTokenVersion`、`TestUserRepositoryIncrementTokenVersionConcurrent` | PASS | PASS |
+| TC-USER-005 | 用户库不可用 | 关闭连接池 | 查询/创建/自增 | 返回数据库错误，不 panic | `TestUserRepositoryDatabaseUnavailable` | PASS | PASS |
+
+### 4.3 鉴权、请求治理与日志
+
+| 用例 ID | 场景 | 前置条件 | 输入/步骤 | 预期结果 | 自动化用例 | 本次实际 | 判定 |
+|---|---|---|---|---|---|---|---|
+| TC-MW-001 | 分页信封序列化 | 空结果 | 构造 PageResponse 并转 JSON | `items` 为 `[]` 而不是 `null`；字段名正确 | `TestNewPageResponseJSON` | PASS | PASS |
+| TC-MW-002 | 超时错误映射 | 请求 context 超时/取消 | 调用统一错误响应 | `DeadlineExceeded` 映射 504；普通错误保持 500 | `TestRespondInternalMapsDeadlineFromRequestContext`、`TestRespondInternalMapsDeadlineExceeded` | PASS | PASS |
+| TC-MW-003 | 公开读忽略坏 token | 公开路由带坏 `Authorization` | 请求公开列表/详情 | 正常 200，不因坏 token 401 | `TestPublicReadIgnoresBadToken` | PASS | PASS |
+| TC-MW-004 | 评论创建忽略伪造字段 | 请求体带 `user_id` 等字段 | 创建评论 | 只使用鉴权用户，忽略客户端伪造字段 | `TestCreateCommentIgnoresForgedFields` | PASS | PASS |
+| TC-MW-005 | 旧 token 访问写接口 | token 版本已过期 | 创建评论/文章 | 401，不写库 | `TestCommentHandlerOldToken` | PASS | PASS |
+| TC-MW-006 | handler 内部错误统一信封 | 仓储返回错误 | 评论列表、评论创建、文章写入 | 500 统一 JSON，不泄漏内部错误 | `TestCommentHandlerInternalError`、`TestListCommentsHandlerInternalError`、`TestPostWriteInternalError` | PASS | PASS |
+| TC-MW-007 | 访问日志级别 | 请求返回 200/404/500 | 经过访问日志中间件 | 200→Info，404→Warn，500→Error | `TestAccessLogLevels` | PASS | PASS |
+| TC-MW-008 | 访问日志异步入队 | 队列有空位 | 请求完成 | 日志异步入队，不阻塞响应 | `TestAccessLogAsyncEnqueued` | PASS | PASS |
+| TC-MW-009 | 队列满时丢弃低级别日志 | 队列容量已满 | 普通请求完成 | 丢弃并计数，不阻塞 | `TestAccessLogDroppedWhenQueueFull` | PASS | PASS |
+| TC-MW-010 | 队列满时 5xx 同步写 | 队列容量已满 | 请求返回 5xx | 服务端错误日志同步写出，不丢 | `TestAccessLogServerErrorSyncWhenQueueFull` | PASS | PASS |
+| TC-MW-011 | 访问日志复用请求 logger | 请求 context 带 logger | 写访问日志 | 使用同一 logger 实例 | `TestAccessLogHandlerUsesSameLogger` | PASS | PASS |
+| TC-MW-012 | 鉴权通过 | 有效 token，用户存在且版本一致 | 访问受保护路由 | 放行，context 注入用户 | `TestRequireAuthPass` | PASS | PASS |
+| TC-MW-013 | 鉴权拒绝 | 缺头、非 Bearer、空 token、篡改、错密钥、过期、版本旧、用户删除 | 访问受保护路由 | 全部 401；不进入业务 handler | `TestRequireAuthRejects` | PASS | PASS |
+| TC-MW-014 | 鉴权 SQL 日志带 request_id | 有效 token | 查询用户 | SQL 日志携带同一 request_id | `TestRequireAuthSQLLogCarriesRequestID` | PASS | PASS |
+| TC-MW-015 | 鉴权延迟 | 有效 token | 基准/多次请求 | 单次开销在既定阈值内 | `TestRequireAuthLatency` | PASS | PASS |
+| TC-MW-016 | 鉴权数据库错误 | 关闭连接池 | 访问受保护路由 | 500，不误判为 401 | `TestRequireAuthDatabaseError` | PASS | PASS |
+| TC-MW-017 | 请求体大小限制 | 1 MiB 上限 | 正常体、超限体、超限后恢复 | 正常放行；超限 413；后续请求仍正常 | `TestBodyLimit` | PASS | PASS |
+| TC-MW-018 | 限流器空闲回收与并发 | 多 key、并发 Allow | 并发调用并等待回收 | 无数据竞争；空闲桶被清理 | `TestRateLimiterCleanupRemovesIdle`、`TestRateLimiterConcurrentAllow` | PASS | PASS |
+| TC-MW-019 | 按用户维度限流 | 上传组使用 `user:<id>` | 不同用户、不同 IP、同一用户跨 IP | 用户间独立；同一用户跨 IP 共享；不影响 IP 限流器 | `TestRateLimiterMiddlewareWithKeyUsersIndependent`、`TestRateLimiterMiddlewareWithKeySharedAcrossIPs`、`TestRateLimiterMiddlewareWithKeyDoesNotAffectIPLimiter`、`TestRateLimiterMiddlewareWithKeyExactMatch` | PASS | PASS |
+| TC-MW-020 | 令牌桶限流行为 | 固定 RPS/桶容量 | 突发+1、不同 IP、重复 Close、并发突发、等待后恢复 | 超限 429；IP 独立；Close 幂等；恢复后放行 | `TestRateLimiterBurstPlusOne`、`TestRateLimiterDifferentIPsIndependent`、`TestRateLimiterCloseTwice`、`TestRateLimiterBurstPlusManyConcurrent`、`TestRateLimiterRecoversAfterRetryAfter` | PASS | PASS |
+| TC-MW-021 | panic 恢复 | handler panic | 经过 Recovery 中间件 | 500 统一 JSON；已写响应不重复写；后续 handler 不执行 | `TestRecoveryReturnsUnifiedJSON`、`TestRecoveryAfterResponseWritten`、`TestRecoveryAbortsFollowingHandlers` | PASS | PASS |
+| TC-MW-022 | Request ID 生成与校验 | 无/合法/非法/重复请求头 | 请求经过中间件 | 合法沿用；缺失生成；非法替换；重复取一个 | `TestRequestIDUsesValidHeader`、`TestRequestIDGeneratesWhenMissing`、`TestRequestIDReplacesInvalid`、`TestRequestIDReplacesDuplicateHeaders` | PASS | PASS |
+| TC-MW-023 | 请求超时中间件 | 慢/快 handler | 超过预算、先写响应、504 已写 | 慢请求 504；快请求不受影响；先写保留；不重复写 | `TestTimeoutSlowHandlerReturns504`、`TestTimeoutFastHandlerUnaffected`、`TestTimeoutKeepsHandlerFirstWrite`、`TestTimeoutHandlerWritten504NotDuplicated` | PASS | PASS |
+| TC-MW-024 | 日志级别与格式解析 | 无 | 解析大小写、非法值、空值 | 合法值归一化；非法/空走默认或报错 | `TestParseFormat`、`TestParseLevel` | PASS | PASS |
+| TC-MW-025 | 日志构造 | 无 | text/json、非法格式、级别过滤 | 输出格式正确；非法格式报错；低于级别不输出 | `TestNewText`、`TestNewJSON`、`TestNewInvalidFormat`、`TestNewLevelFilter` | PASS | PASS |
+| TC-MW-026 | logger 上下文 | 无/有 logger | 存取、缺失回退、Discard | 往返一致；缺失回退默认；Discard 不 panic | `TestContextRoundTrip`、`TestFromContextFallback`、`TestFromContextIfPresent`、`TestDiscard` | PASS | PASS |
+| TC-MW-027 | 日志队列投递与关闭 | 不同队列容量/消费者状态 | 全量投递、满队列、关闭排空、消费者卡住、并发入队 | 不丢已接收日志；满时丢弃；关闭有超时；并发安全 | `TestQueueDeliversAll`、`TestQueueDropsWhenFull`、`TestQueueCloseTimeoutDrains`、`TestQueueCloseTimeoutReturnsFalseWhenWorkerStuck`、`TestQueueConcurrentEnqueue` | PASS | PASS |
+| TC-MW-028 | 统一响应写出 | 无 | 超时、业务 400、重复写、429、Retry-After 边界 | 状态码/错误码正确；第二次写被忽略；Retry-After 被夹取 | `TestTimeoutWrites504`、`TestBusinessBadRequestWrites40001`、`TestWriteSkipsSecondWrite`、`TestTooManyRequestsWrites429`、`TestTooManyRequestsClampsRetryAfter` | PASS | PASS |
+| TC-MW-029 | 路由兜底与客户端 IP | 无 | 未知路由、错误方法、panic、伪造代理头 | 404/405/500 统一 JSON；忽略 `X-Forwarded-For`/`X-Real-IP` | `TestRouterNoRoute`、`TestRouterMethodNotAllowed`、`TestRouterPanicIsUnifiedJSON`、`TestRouterClientIPIgnoresForwardedHeaders` | PASS | PASS |
+| TC-MW-030 | 路由限流范围 | 限流开/关 | 公开路由、受保护路由 | 只对公开路由限流；关闭后不限流 | `TestRouterRateLimitOnlyPublic`、`TestRouterRateLimitDisabled` | PASS | PASS |
+| TC-MW-031 | 路由组超时预算 | 各组超时已配置 | 公开/受保护/上传/healthz 分别慢请求 | 公开 50ms、受保护 50ms、上传 300ms 超时；healthz 不受超时；上传组先鉴权 | `TestRouterGroupTimeouts` | PASS | PASS |
+| TC-MW-032 | Request-ID 上下文存取 | gin.Context | 写入后读取、未写入读取、覆盖写入 | 往返一致；缺失返回空串不 panic；覆盖以最后一次为准 | `TestSetGinThenFromGin`、`TestFromGinWithoutMiddleware`、`TestSetGinOverwrites` | PASS | PASS |
+
+### 4.4 文章 CRUD 与生命周期
+
+| 用例 ID | 场景 | 前置条件 | 输入/步骤 | 预期结果 | 自动化用例 | 本次实际 | 判定 |
+|---|---|---|---|---|---|---|---|
+| TC-POST-001 | 创建文章成功 | 已登录 | `POST /api/v1/posts` | 201；返回文章；作者为当前用户 | `TestCreatePostHandler` | PASS | PASS |
+| TC-POST-002 | 创建文章校验 | 已登录 | 非法 JSON、缺 title/content、空白、201 字符 title、未登录、旧 token | 400/401；不落库；错误码统一 | `TestCreatePostHandlerBadRequest`、`TestCreatePostHandlerStatus`、`TestCreatePostHandlerUnauthorized`、`TestCreatePostHandlerOldToken` | PASS | PASS |
+| TC-POST-003 | 公开列表、详情与搜索 | 已有 published/draft | 分页、搜索、非法参数、空列表 | 只返回 published；八字段且无 content；分页信封正确；非法参数不查库 | `TestListPostHandler`、`TestGetPostHandler`、`TestPublicDetailNineFields`、`TestPublicListEnvelopeAndPaging`、`TestPublicListSearch`、`TestPublicListInvalidParamsWithoutDB` | PASS | PASS |
+| TC-POST-004 | 更新文章 | 作者已登录 | `PUT /api/v1/posts/:id`，部分字段 | 200；只改传入字段；非作者 403/404 | `TestUpdatePostHandler` | PASS | PASS |
+| TC-POST-005 | 删除文章 | 作者已登录 | `DELETE /api/v1/posts/:id` | 204/200；软删除；重复删除幂等 | `TestDeletePostHandler` | PASS | PASS |
+| TC-POST-006 | 文章读写内部错误 | 仓储/鉴权库不可用 | 创建、更新、发布、作者列表/详情、创建评论 | 500 统一信封；不 panic；不误判为 401 | `TestPostHandlerReadInternalError`、`TestPostHandlerAuthDBUnavailable` | PASS | PASS |
+| TC-POST-007 | 发布文章 handler | 作者草稿 | `POST /api/v1/posts/:id/publish`；无/坏 token；非法 id | 200 并转 published；重复发布幂等；未授权 401；非法 id 不查库 | `TestPublishPostHandlerSuccess`、`TestPublishPostHandlerVisibility`、`TestPublishPostHandlerAuth`、`TestPublishPostHandlerInvalidIDNoQuery` | PASS | PASS |
+| TC-POST-008 | 作者列表与详情 | 作者有多篇草稿/已发布 | 作者列表、分页、非法参数、无/坏 token、作者详情 | 只返回本人文章；分页正确；未授权 401；他人文章 404 | `TestListMineHandler`、`TestListMineHandlerInvalidParams`、`TestListMineHandlerRequiresAuth`、`TestGetMineHandler`、`TestGetMineHandlerRequiresAuth` | PASS | PASS |
+| TC-POST-009 | 作者路由鉴权与 ID 校验 | 无/坏 token；id 为 0/-1/abc/超大数 | 作者详情、更新、删除、发布、公开详情 | 未授权 401；非法 id 直接 400，不查库 | `TestPostHandlerInvalidIDNoQuery`、`TestAuthorRoutesRequireAuth`、`TestPublicPostRoutesIgnoreBadToken` | PASS | PASS |
+| TC-POST-010 | 热门文章 | 已有不同浏览量文章 | 默认 limit、截断/上限、非法 limit、空表 | 按浏览量倒序；只返回 published；八字段无 content；非法 limit 400 | `TestHotPostsHandler`、`TestHotPostsHandlerInvalidLimit`、`TestHotPostsHandlerEmpty` | PASS | PASS |
+| TC-POST-011 | 仓储创建与读取 | 测试库 | 创建后查作者、标题含 SQL、查不存在、公开详情 | 作者正确；SQL 按文本处理；草稿/软删视为不存在 | `TestPostRepositoryCreateAndFindByID`、`TestPostRepositoryFindPublishedByID`、`TestPostRepositoryListPublished` | PASS | PASS |
+| TC-POST-012 | 仓储公开分页与搜索 | 多篇 published/draft | 第一页、第二页、末页、越界、搜索命中/大小写/特殊字符/注入 | 只返回 published；total 与分页条件一致；特殊字符按字面量 | `TestPostRepositoryListPublishedPaged`、`TestPostRepositoryListPublishedSearch` | PASS | PASS |
+| TC-POST-013 | 仓储作者查询 | 多作者、多状态 | 作者列表、作者详情、鉴权查询 | 只返回本人；他人/软删视为不存在；鉴权查询只取 id/user_id/status | `TestPostRepositoryListByAuthor`、`TestPostRepositoryFindByIDForAuthor`、`TestPostRepositoryFindForAuth` | PASS | PASS |
+| TC-POST-014 | 仓储更新与并发更新 | 文章已存在 | 只改传入字段；两个请求并发更新不同字段 | 不丢更新；非作者更新不到 | `TestPostRepositoryUpdateFields`、`TestPostRepositoryConcurrentUpdate` | PASS | PASS |
+| TC-POST-015 | 仓储发布与并发发布 | 草稿已存在 | 发布、重复发布、非作者、软删、并发发布 | 首次成功；重复幂等；并发只有一个生效；非法状态不发布 | `TestPostRepositoryPublish`、`TestPostRepositoryPublishConcurrent` | PASS | PASS |
+| TC-POST-016 | 仓储删除 | 文章已存在 | 作者删除、非作者、删除后更新、重复删除 | 软删除；非作者删不掉；删除后更新失败；重复删除幂等 | `TestPostRepositoryDelete` | PASS | PASS |
+| TC-POST-017 | 浏览量批量写回 | 多篇文章 | 三个 ID 各自增量、第二批累加、软删/不存在、空 map | 各自增加；累加不覆盖；软删不加；空 map 不发 SQL | `TestPostRepositoryBatchIncrementViewCount` | PASS | PASS |
+| TC-POST-018 | 仓储取消与库不可用 | 取消 context / 关闭连接池 | 查询、创建、更新、删除 | 取消/断库返回错误，不 panic | `TestPostRepositoryContextCanceled`、`TestPostRepositoryDatabaseUnavailable` | PASS | PASS |
+| TC-POST-019 | LIKE 转义 | 无 | 空串、普通文本、`%`、`_`、反斜杠、混合 | 特殊字符按字面量匹配，不扩大结果集 | `TestEscapeLikePattern` | PASS | PASS |
+| TC-POST-020 | 仓储热门列表 | 不同浏览量、草稿、软删 | 默认排序、limit 截断、空表 | 按浏览量倒序；排除草稿/软删；空表返回空列表 | `TestPostRepositoryListHot`、`TestPostRepositoryListHotEmpty` | PASS | PASS |
+| TC-POST-021 | 服务层创建文章 | 已登录 | 合法、非法标题/内容、状态缺省/显式/非法 | 合法落库；非法拒绝；状态只接受 draft/published | `TestCreatePost`、`TestCreatePostInvalid`、`TestCreatePostStatus` | PASS | PASS |
+| TC-POST-022 | 服务层列表与作者列表 | 多篇文章 | 公开列表、作者列表、作者分页 | 公开只返回 published；作者只返回本人；分页正确 | `TestListPosts`、`TestListMine`、`TestListMinePaged` | PASS | PASS |
+| TC-POST-023 | 服务层详情与作者详情 | 多状态文章 | 公开详情、作者详情、他人/不存在 | 公开只见 published；作者可见本人草稿；他人 404 | `TestGetMine`、`TestGetPost` | PASS | PASS |
+| TC-POST-024 | 服务层更新 | 作者/非作者 | 部分更新、非法输入、并发更新、可见性 | 只改传入字段；非法拒绝；并发不丢更新；非作者按可见性 403/404 | `TestUpdatePostPartial`、`TestUpdatePostConcurrent`、`TestUpdatePostInvalid`、`TestUpdatePostForbidden`、`TestUpdatePostNotFound`、`TestUpdatePostVisibility` | PASS | PASS |
+| TC-POST-025 | 服务层删除 | 作者/非作者 | 删除、可见性、并发删除 | 软删除；非作者 403/404；并发只删一次 | `TestDeletePost`、`TestDeletePostVisibility`、`TestDeletePostConcurrentDelete` | PASS | PASS |
+| TC-POST-026 | 服务层错误路径 | 注入仓储错误 | 创建后重查失败/不存在、更新保存失败、删除失败、库不可用 | 错误上抛；不返回成功；不写半成品 | `TestCreatePostRequeryError`、`TestCreatePostRequeryNotFound`、`TestUpdatePostSaveError`、`TestDeletePostDeleteError`、`TestPostDatabaseError` | PASS | PASS |
+| TC-POST-027 | 服务层发布 | 草稿/已发布/不存在/软删 | 发布、重复发布、并发发布、取消 context | 首次转为 published；重复幂等；并发只有一个生效 | `TestPublishPost`、`TestPublishPostConcurrent` | PASS | PASS |
+| TC-POST-028 | 发布/删除交叉并发 | 同一草稿/文章 | 50 轮并发发布、删除、更新与删除 | 每轮状态自洽；不出现已删又发布；无数据竞争 | `TestConcurrentPublishSameDraft50Rounds`、`TestConcurrentDeleteSamePost50Rounds`、`TestPublishAndDeleteConcurrent50Rounds`、`TestUpdateAndDeleteConcurrent50Rounds` | PASS | PASS |
+| TC-POST-029 | 布隆过滤器联动 | 过滤器已加载 | 缺失 ID、陈旧正例、发布、创建 published、创建 draft | 缺失 ID 直接 404；陈旧正例回源；发布/创建 published 加入；draft 不加入 | `TestGetFilterRejectsMissingID`、`TestGetFilterStalePositiveFallsThrough`、`TestPublishAddsToFilter`、`TestCreatePublishedAddsToFilter`、`TestDraftCreateDoesNotAddToFilter` | PASS | PASS |
+| TC-POST-030 | 服务层分页与搜索 | 多篇 published/draft | 空表、第一页、末页、越界、搜索 trim/无结果/非法词 | 分页正确；搜索排除草稿；非法搜索词返回 `ErrInvalidInput` | `TestListPagedAndSearch` | PASS | PASS |
+| TC-POST-031 | 分页与写入并发 | 同时分页和写入 | 并发请求 | 分页结果稳定；无数据竞争；total 不因写入错乱 | `TestConcurrentPaginationAndWrites` | PASS | PASS |
+| TC-POST-032 | 浏览量计数与 flush | 计数器有 pending | 公开读计数、100 并发、未找到、无计数器、flush 各种路径 | 每次公开读 +1；不存在不计；flush 写回/失败重排/批量/跳过软删/取消重排 | `TestPublicGetCountsViewAndIncludesPending`、`TestPublicGetConcurrent100CountsExactly`、`TestPublicGetNotFoundDoesNotCount`、`TestPublicGetWithoutCounterDoesNotPanic`、`TestFlushViewsWritesPendingToDB`、`TestFlushViewsNoPending`、`TestFlushViewsFailureRequeuesBatch`、`TestFlushViewsBatchLimit`、`TestFlushAllViewsDrainsEverything`、`TestFlushViewsSkipsDeletedPosts`、`TestFlushViewsContextCanceledRequeues` | PASS | PASS |
+| TC-POST-033 | Preload 只取公开列 | 文章/评论带作者 | 查询后检查 SQL | 只 SELECT 公开作者列，不含密码 | `TestPreloadUserSelectsPublicColumns` | PASS | PASS |
+| TC-POST-034 | 搜索词校验 | 无 | 空串、空白、单字符、200/201 字符、NUL、非法 UTF-8 | 空/空白不过滤；200 可搜索；201/NUL/非法 UTF-8 拒绝 | `TestValidateSearchQuery` | PASS | PASS |
+
+### 4.5 评论
+
+| 用例 ID | 场景 | 前置条件 | 输入/步骤 | 预期结果 | 自动化用例 | 本次实际 | 判定 |
+|---|---|---|---|---|---|---|---|
+| TC-CMT-001 | 创建评论成功 | 已登录，文章 published | `POST /api/v1/posts/:id/comments` | 201；评论落库；作者为当前用户 | `TestCreateCommentHandler` | PASS | PASS |
+| TC-CMT-002 | 创建评论失败路径 | 未登录/文章不存在 | 非法 id、缺 content、空白、超 1000 字、非法 JSON、空体、草稿/软删/不存在文章 | 统一 400/401/404；不落库 | `TestCreateCommentHandlerBadRequest`、`TestCreateCommentHandlerUnauthorized`、`TestCreateCommentHandlerPostNotFound` | PASS | PASS |
+| TC-CMT-003 | 评论列表与分页 | 文章有 approved 评论 | 默认列表、分页、空列表 | 只返回 approved；分页信封正确；空列表 `items=[]` | `TestListCommentsHandler`、`TestListCommentsHandlerPaged`、`TestListCommentsEmptyHandler` | PASS | PASS |
+| TC-CMT-004 | 评论列表参数与文章状态 | 文章草稿/软删/不存在 | page/size 非整数、越界、非法 id | 400；不查库；文章不可见返回 404 | `TestListCommentsHandlerBadRequest`、`TestListCommentsHandlerInvalidParams`、`TestListCommentsHandlerPostNotFound` | PASS | PASS |
+| TC-CMT-005 | 删除评论 | 作者/非作者 | `DELETE /api/v1/comments/:id` | 作者软删除；非作者 404/403；重复删除幂等 | `TestDeleteCommentHandler` | PASS | PASS |
+| TC-CMT-006 | 仓储创建、鉴权查询与列表 | 文章/评论已存在 | 创建后查作者、SQL 文本、不存在、作者鉴权查询、approved 列表 | 作者正确；SQL 不执行；列表只返回 approved 且 count 同条件 | `TestCommentRepositoryCreateAndFindByID`、`TestCommentRepositoryFindForAuth`、`TestCommentRepositoryListApprovedByPost` | PASS | PASS |
+| TC-CMT-007 | 仓储删除、并发与故障 | 评论已存在 | 作者/非作者删除、并发删除、取消 context、断库 | 软删除；非作者删不掉；并发只删一次；错误上抛 | `TestCommentRepositoryDelete`、`TestCommentRepositoryConcurrentDelete`、`TestCommentRepositoryContextCanceled`、`TestCommentRepositoryDatabaseUnavailable` | PASS | PASS |
+| TC-CMT-008 | 评论外键错误映射 | 注入 PG 外键错误 | post 外键、约束名含 post_id、user 外键、唯一约束、非 PG、包装错误 | 只把文章外键映射为文章不存在；其余不误判 | `TestMapCommentCreateError`、`TestMapCommentCreateErrorWithRealForeignKey`、`TestCreateCommentMapsForeignKeyRace` | PASS | PASS |
+| TC-CMT-009 | 服务层创建评论 | published 文章 | 合法内容 | 落库并返回评论 | `TestCreateComment` | PASS | PASS |
+| TC-CMT-010 | 评论内容校验 | 无 | 空串、空格、换行/制表符、1000/1001 字符 | 空白拒绝；1000 允许；超长拒绝 | `TestCreateCommentInvalidContent`、`TestCreateCommentLengthBoundary` | PASS | PASS |
+| TC-CMT-011 | 评论文章不可见 | 文章草稿/软删/不存在 | 创建评论 | 返回文章不存在；不落库 | `TestCreateCommentPostNotFound` | PASS | PASS |
+| TC-CMT-012 | 服务层评论列表 | 多评论 | 按文章列表、排序、相同创建时间、空、分页、文章不可见 | 只返回 approved；时间/id 排序稳定；空列表；分页正确；文章不可见 404 | `TestListCommentsByPost`、`TestListCommentsOrder`、`TestListCommentsSameCreatedAtOrder`、`TestListCommentsEmpty`、`TestListCommentsPaged`、`TestListCommentsPostNotFound` | PASS | PASS |
+| TC-CMT-013 | 评论文章查询失败 | 注入文章查询错误 | 创建/列表评论 | 错误上抛，不写库 | `TestCommentPostQueryDatabaseError` | PASS | PASS |
+| TC-CMT-014 | 服务层删除评论 | 作者/非作者 | 删除、并发删除 | 作者软删；非作者删不掉；并发只删一次 | `TestDeleteComment`、`TestDeleteCommentConcurrent` | PASS | PASS |
+| TC-CMT-015 | 删除文章级联评论 | 文章有评论 | 删除文章 | 评论随之软删除，不再出现在列表 | `TestDeletePostCascadesComments` | PASS | PASS |
+| TC-CMT-016 | 检查后文章状态变化 | 文章在检查后被软删/删除 | 创建评论 | 返回文章不存在；不落库 | `TestCreateCommentPostSoftDeletedAfterCheck`、`TestCreateCommentPostGoneBeforeInsert` | PASS | PASS |
+
+### 4.6 缓存、分页、布隆与计数
+
+| 用例 ID | 场景 | 前置条件 | 输入/步骤 | 预期结果 | 自动化用例 | 本次实际 | 判定 |
+|---|---|---|---|---|---|---|---|
+| TC-CACHE-001 | 布隆过滤器基本行为 | 已构建过滤器 | 已加入/未加入 ID、并发 Test、空过滤器 | 无假阴性；误判率在阈值内；并发安全；空过滤器不 panic | `TestBloomNoFalseNegative`、`TestBloomFalsePositiveRate`、`TestBloomConcurrent`、`TestBloomEmpty` | PASS | PASS |
+| TC-CACHE-002 | 缓存接口与 key | 无 | Noop 读写、文章 key 生成 | 不 panic；key 含文章/列表维度且稳定 | `TestNoop`、`TestPostKeys` | PASS | PASS |
+| TC-CACHE-003 | Redis 不可用降级 | Redis 未启动 | 连接/读写 | 返回错误并由上层降级，不 panic | `TestRedisUnavailable` | PASS | PASS |
+| TC-CACHE-004 | 计数器基本增减 | 无 | Inc/Pending、并发 Inc | 计数准确；并发无丢失 | `TestCounterIncAndPending`、`TestCounterConcurrentInc` | PASS | PASS |
+| TC-CACHE-005 | 批量取走与归还 | 有 pending | TakeBatch、limit 边界、非正 limit、Add 归还、非正 Add、并发取走 | 取走量正确；归还恢复；非正值不生效；并发不丢不重 | `TestCounterTakeBatch`、`TestCounterTakeBatchLimit`、`TestCounterTakeBatchNonPositiveLimit`、`TestCounterAddRestoresTakenBatch`、`TestCounterAddIgnoresNonPositive`、`TestCounterConcurrentTakeBatchNoLoss` | PASS | PASS |
+| TC-CACHE-006 | 分页参数解析 | 无 | 空参数、合法、非整数、小数、溢出 | 空/非法走默认或拒绝；合法值生效 | `TestParse` | PASS | PASS |
+| TC-CACHE-007 | 分页总数计算 | 不同总数/页大小 | 空、不足一页、刚好、多一条、第二页、越界、整十页 | `has_next` 与 `total` 正确；越界页为空 | `TestPageTotals` | PASS | PASS |
+| TC-CACHE-008 | 分页参数归一化 | 无 | 0、负数、超上限 | 归一化到默认/上下界 | `TestNormalize` | PASS | PASS |
+| TC-CACHE-009 | 缓存与更新并发 | 缓存预热 | 并发读与更新 | 无数据竞争；不返回半个对象 | `TestCacheConcurrentReadsAndUpdate` | PASS | PASS |
+| TC-CACHE-010 | 缓存故障降级 | 缓存返回错误/坏 JSON/连接失败 | Get/Set/Del | 回源数据库；更新不因 Del 失败而失败；warn 不含正文 | `TestCacheErrorNotFoundStillNotFound`、`TestCacheDelErrorDoesNotFailUpdate`、`TestCacheDownDegradesToDatabase`、`TestCacheWarnHasNoContent`、`TestCacheErrorDegradesToDatabase`、`TestCacheCorruptJSONFallsBackToDatabase` | PASS | PASS |
+| TC-CACHE-011 | 缓存失效与 TTL | 缓存已写入 | 更新/删除/发布、负缓存、详情 TTL、双 key 失效、创建 | 更新/删除/发布后旧值不可见；负缓存和详情会过期；创建不碰缓存 | `TestCacheStaleAfterUpdate`、`TestCacheMissKeyBlocksPublish`、`TestNegativeCacheExpires`、`TestDetailCacheExpires`、`TestInvalidationDeletesBothKeys`、`TestCreateDoesNotTouchCache`、`TestDetailTTLRange`、`TestWithCacheTTL` | PASS | PASS |
+| TC-CACHE-012 | 穿透与布隆联动 | 缓存空、布隆已加载 | 顺序穿透、1000 个不同 ID、同 ID 并发、带布隆的不同 ID | 同 ID 并发只回源一次；布隆拦截已知不存在；不同 ID 仍穿透 | `TestCachePenetration`、`TestCachePenetrationManyDistinctIDs`、`TestCachePenetrationManyDistinctIDsWithFilter`、`TestCachePenetrationConcurrentSameID`、`TestPostCacheMissThenHit`、`TestGetMineBypassesCache`、`TestCacheHitDeletedPostReturnsNotFound` | PASS | PASS |
+
+### 4.7 健康检查、启动装配与优雅关闭
+
+| 用例 ID | 场景 | 前置条件 | 输入/步骤 | 预期结果 | 自动化用例 | 本次实际 | 判定 |
+|---|---|---|---|---|---|---|---|
+| TC-HEALTH-001 | 健康检查 | 数据库正常/关闭 | `GET /healthz`，带/不带 Authorization | 正常 200；库关闭 503；不要求鉴权 | `TestHealthHandlerOK`、`TestHealthHandlerDatabaseDown`、`TestHealthHandlerIgnoresAuthorization` | PASS | PASS |
+| TC-HEALTH-002 | 启动配置与 logger | 配置缺失/非法 | 调用 `Run`、构造 logger | 配置错误返回；非法 logger 设置被拒绝 | `TestRunReturnsConfigError`、`TestNewLoggerRejectsBadSettings` | PASS | PASS |
+| TC-HEALTH-003 | 缓存装配降级 | 无 Redis 地址/Ping 失败 | 构建依赖 | 缓存关闭并降级；不影响启动 | `TestBuildCacheDisabledWithoutAddr`、`TestBuildCacheDisabledWhenPingFails` | PASS | PASS |
+| TC-HEALTH-004 | 缓存关闭 | 缓存已构建/关闭报错 | `Deps.Close` | 关闭缓存；关闭错误被记录；重复关闭不 panic | `TestDepsCloseClosesCache`、`TestDepsCloseLogsCacheError`、`TestDepsCloseTwiceNoPanic` | PASS | PASS |
+| TC-HEALTH-005 | 限流装配 | 限流开/关 | 构建依赖 | 开启时挂中间件；关闭时不挂 | `TestBuildRateLimitEnabled`、`TestBuildRateLimitDisabled` | PASS | PASS |
+| TC-HEALTH-006 | 依赖装配与退出 | 完整配置/缺表 | 构建依赖、关闭、检查后台 goroutine | 依赖齐全；关闭后后台 goroutine 停止；缺表启动失败 | `TestBuildWiresDependencies`、`TestDepsCloseStopsBackgroundGoroutines`、`TestBuildFailsWhenSchemaMissing` | PASS | PASS |
+| TC-HEALTH-007 | schema 检查 | 表/列齐全或缺失 | 检查 users/posts/files/video_transcodes/outbox、posts.status/view_count/deleted_at | 齐全通过；缺任一表/列报错并指出名称 | `TestCheckSchemaOK`、`TestCheckSchemaMissingTables`、`TestCheckSchemaMissingUploadTables`、`TestCheckSchemaMissingPostColumn` | PASS | PASS |
+| TC-HEALTH-008 | janitor 与日志丢弃上报 | 有 janitor/无 janitor、有/无日志队列 | 启动 janitor、收到 SIGTERM、上报丢弃数 | 信号后停止；nil 立即返回；丢弃数正确上报，nil 队列不 panic | `TestRunFileJanitorStopsOnSignal`、`TestRunFileJanitorNilReturnsImmediately`、`TestReportDroppedLogs`、`TestReportDroppedLogsNilQueue` | PASS | PASS |
+| TC-HEALTH-009 | HTTP 服务生命周期 | 端口可用/不可用、有在途请求 | 启动、关闭、监听失败、在途请求 | 超时保留；SIGTERM 优雅关闭；等待在途请求；`ErrServerClosed` 视为正常；监听错误返回 | `TestNewServerPreservesTimeouts`、`TestServeGracefulShutdown`、`TestServeWaitsForInFlightRequest`、`TestServeErrServerClosedIsNormal`、`TestServeReturnsListenerError` | PASS | PASS |
+| TC-HEALTH-010 | 入口启动失败退出码 | 配置环境名不存在 | 子进程执行 `run()` | 打印「启动失败」并以退出码 1 结束 | `TestRunExitsOneOnStartupFailure` | PASS | PASS |
+
+### 4.8 配置、数据库与迁移
+
+| 用例 ID | 场景 | 前置条件 | 输入/步骤 | 预期结果 | 自动化用例 | 本次实际 | 判定 |
+|---|---|---|---|---|---|---|---|
+| TC-INFRA-001 | 配置整体校验 | 无/合法/非法配置 | 合法 dev/test/prod、非法环境、端口 0/超界、空 DSN、prod 默认密钥、连接池/超时/批量/队列/TTL/限流边界 | 合法配置通过；每类非法值都报对应错误；prod 不允许默认密钥 | `TestLoadValidation` | PASS | PASS |
+| TC-INFRA-002 | 配置文件缺失 | 文件不存在 | 加载配置 | 返回明确错误，不 panic | `TestLoadMissingConfigFile` | PASS | PASS |
+| TC-INFRA-003 | 连接池配置 | 默认值/环境变量 | 加载配置 | 默认值正确；环境变量覆盖生效 | `TestLoadPoolDefaults`、`TestLoadPoolEnvOverride` | PASS | PASS |
+| TC-INFRA-004 | 后台任务配置 | 默认值/环境变量 | 加载配置 | 浏览量 flush 等默认值正确；覆盖生效 | `TestLoadTaskDefaults`、`TestLoadTaskEnvOverride` | PASS | PASS |
+| TC-INFRA-005 | 缓存配置 | 默认值/环境变量 | 加载配置 | 默认地址/TTL 正确；覆盖生效 | `TestLoadCacheDefaults`、`TestLoadCacheEnvOverride` | PASS | PASS |
+| TC-INFRA-006 | 限流配置 | 默认值/环境变量 | 加载配置 | RPS/桶容量/空闲回收默认值正确；覆盖生效 | `TestLoadRateLimitDefaults`、`TestLoadRateLimitEnvOverride` | PASS | PASS |
+| TC-INFRA-007 | 上传配置 | 默认值/环境变量/非法组合 | 加载配置；TTL、大小上限、配额、限流、公开桶域名非法 | 默认值与覆盖正确；一次报告全部错误；非法组合拒绝 | `TestLoadUploadDefaults`、`TestLoadUploadEnvOverride`、`TestLoadUploadValidation`、`TestLoadUploadReportsAllErrors` | PASS | PASS |
+| TC-INFRA-008 | 转码配置 | 默认值/环境变量/非法组合 | 加载配置；worker 数、重试、超时、宽限、时长、高度、线程、路径、group、退避、stale lock | 默认值与覆盖正确；越界/交叉校验拒绝 | `TestLoadTranscodeDefaults`、`TestLoadTranscodeEnvOverride`、`TestLoadTranscodeValidation` | PASS | PASS |
+| TC-INFRA-009 | SQL 日志 | 慢查询/错误/参数化 SQL | 执行查询 | 参数化 SQL 不拼接明文；慢查询和错误带耗时/错误；不泄漏敏感值 | `TestWithSlogLoggerParameterizedSQL`、`TestWithSlogLoggerSlowQuery`、`TestWithSlogLoggerError` | PASS | PASS |
+| TC-INFRA-010 | SQL logger 绑定 | 有/无请求 logger | 执行查询 | 有则复用请求 logger；无则回退默认 logger | `TestSQLLogUsesRequestLogger`、`TestSQLLogFallsBackWithoutRequestLogger` | PASS | PASS |
+| TC-INFRA-011 | 查询取消与连接池 | 取消/超时/并发查询 | 取消 context；设置上限；并发查询；读取池统计 | 取消/超时映射正确；池上限生效；并发排队不超限；统计可读 | `TestQueryCanceledByContext`、`TestWithPoolSetsLimit`、`TestWithPoolStatsTrace`、`TestWithPoolQueuesConcurrentQueries` | PASS | PASS |
+| TC-INFRA-012 | 迁移升降级 | 空库/已有数据 | up→down→up、000004 回填、status CHECK、000005 down | 升降级可重复；回填正确；非法 status 被拒绝；000004 down 有损、000005 down 保留数据 | `TestMigrationUpDownUp`、`TestMigration000004Backfill`、`TestPostsStatusCheck`、`TestMigration000004DownIsLossy`、`TestMigration000005DownKeepsData` | PASS | PASS |
+| TC-INFRA-013 | 迁移 CLI 参数与退出码 | 无参数/未知命令 | 子进程执行 `migrate` | 打印用法并以退出码 2 结束 | `TestMainUsageExitCode`、`TestUnknownCommandExitCode` | PASS | PASS |
+
+### 4.9 文件上传、存储与清理
+
+| 用例 ID | 场景 | 前置条件 | 输入/步骤 | 预期结果 | 自动化用例 | 本次实际 | 判定 |
+|---|---|---|---|---|---|---|---|
+| TC-UPL-001 | presign 正常申请 | 已登录；存储可用 | 头像、图片附件、视频附件、文档附件 | 200；返回上传 URL、key、过期时间；key 按用户隔离 | `TestUploadHandlerPresignValid` | PASS | PASS |
+| TC-UPL-002 | presign 失败路径 | 已登录/未登录 | 空 JSON、缺字段、size=0、未知 purpose、类型不支持、超限、配额满、存储关闭、无用户、内部错误 | 400/401/429/503/500 对应错误码；不创建 pending | `TestUploadHandlerPresignBadRequest`、`TestUploadHandlerPresignUnsupportedType`、`TestUploadHandlerPresignTooLarge`、`TestUploadHandlerPresignQuota`、`TestUploadHandlerPresignStorageDisabled`、`TestUploadHandlerPresignMissingUser`、`TestUploadHandlerPresignInternalError` | PASS | PASS |
+| TC-UPL-003 | 图片、视频完成上传 | 已 presign；对象已上传 | `POST /api/v1/files/:id/complete` | 200；文件转 ready；视频创建转码工单并入 outbox | `TestUploadHandlerCompleteImage`、`TestUploadHandlerCompleteVideo` | PASS | PASS |
+| TC-UPL-004 | 重复 complete | 文件已 ready | 再次 complete | 幂等，不重复建工单 | `TestUploadHandlerCompleteIdempotent` | PASS | PASS |
+| TC-UPL-005 | complete 失败路径 | 不同文件状态/对象 | 非法 id、非本人、过期、对象不存在、超限、类型不符、魔法字节不符、存储不可用、数据库错误、无用户 | 对应 400/404/409/500；不误转 ready | `TestUploadHandlerCompleteErrors`、`TestUploadHandlerCompleteMissingUser` | PASS | PASS |
+| TC-UPL-006 | 删除文件 | 文件 ready/pending/video | 删除附件、pending 用 incoming key、视频删 HLS 前缀 | 204；对象与记录清理；视频 HLS 前缀删除 | `TestUploadHandlerDeleteReadyAttachment`、`TestUploadHandlerDeletePendingUsesIncomingKey`、`TestUploadHandlerDeleteVideoDeletesHLSPrefix` | PASS | PASS |
+| TC-UPL-007 | 重复删除 | 文件已删除 | 再次删除 | 幂等成功 | `TestUploadHandlerDeleteIdempotent` | PASS | PASS |
+| TC-UPL-008 | 删除失败路径 | 不同文件状态 | 非法 id、他人文件、不存在、已绑定头像、转码中、数据库错误、无用户 | 400/403/404/409/500；不误删 | `TestUploadHandlerDeleteErrors`、`TestUploadHandlerDeleteMissingUser` | PASS | PASS |
+| TC-UPL-009 | 下载与在线播放 | 文件 ready | 文档下载、视频 stream、pending、他人、不存在、无用户 | 文档附件下载；视频 206/流式；pending 不可下载/播放；越权 404 | `TestUploadHandlerDownloadDocument`、`TestUploadHandlerStreamVideo`、`TestUploadHandlerDownloadStreamErrors`、`TestUploadHandlerDownloadStreamMissingUser` | PASS | PASS |
+| TC-UPL-010 | HLS manifest | 视频 ready 且有 HLS | 获取 manifest；queued/processing/failed/无工单；恶意行 | ready 返回改写后的签名 URL；转码中/失败 409；非法行拒绝 | `TestUploadHandlerHLSManifest`、`TestUploadHandlerHLSManifestErrors`、`TestUploadHandlerHLSManifestIllegalLine` | PASS | PASS |
+| TC-UPL-011 | 文件元信息 | 头像/附件/视频/pending | `GET /api/v1/files/:id` | 返回状态、URL 或 HLS；pending 无 URL；非视频不建转码；错误路径正确 | `TestUploadHandlerMetaAvatar`、`TestUploadHandlerMetaAttachment`、`TestUploadHandlerMetaVideoHLS`、`TestUploadHandlerMetaPendingHasNoURL`、`TestUploadHandlerMetaNonVideoSkipsTranscode`、`TestUploadHandlerMetaErrors`、`TestUploadHandlerMetaMissingUser` | PASS | PASS |
+| TC-UPL-012 | R2 presign 与对象操作 | 配置完整/关闭 | 预签名、Put/Head/Get/Delete、工厂校验 | 预签名可验证；对象操作成功；关闭返回 `ErrDisabled`；配置缺失明确报错 | `TestR2Presign`、`TestR2Operations`、`TestDisabledReturnsErrDisabled`、`TestNewFactory`、`TestNewR2Validation` | PASS | PASS |
+| TC-UPL-013 | 头像绑定/解绑 | 文件 ready 且为头像 | 绑定、重复绑定、非本人、非头像、未 ready、已删除、解绑 | 绑定成功；重复幂等；非法状态拒绝；解绑后可删除 | `TestFileRepositoryAttachAvatar`、`TestFileRepositoryDetachAvatar` | PASS | PASS |
+| TC-UPL-014 | 仓储删除文件 | 文件不同状态 | 删除附件/视频、他人、不存在、已绑定、转码中、重复、并发 | 可删的软删；视频清转码行；不可删返回 `ErrFileInUse`；重复/并发只删一次 | `TestFileRepositoryDeleteFile` | PASS | PASS |
+| TC-UPL-015 | 配额内创建 pending | 用户在配额边界 | 数量上限、字节配额边界、50 并发 | 不超配额；并发下仍原子，不超卖 | `TestFileRepositoryCreatePendingWithinQuota`、`TestFileRepositoryPresignQuotaConcurrent` | PASS | PASS |
+| TC-UPL-016 | pending 创建、查询与完成 | 测试库 | 创建后查询、complete 条件更新、并发 complete | 创建成功；complete 只成功一次；并发只有一个赢家 | `TestFileRepositoryCreatePendingAndFind`、`TestFileRepositoryCompleteIfPending`、`TestFileRepositoryCompleteIfPendingConcurrent` | PASS | PASS |
+| TC-UPL-017 | 未使用文件删除 | pending/已绑定/转码中/rejected | 调用 `DeleteIfUnused` | pending 未绑定可删；已绑定/转码中不可删；rejected 不可删 | `TestFileRepositoryDeleteIfUnused` | **FAIL**：`rejected` 子测试 `rows = 1`，期望 0 | **FAIL** |
+| TC-UPL-018 | 配额统计与过期领取 | pending 过期/未过期 | 统计、`ClaimExpiredPending`（1 万条）、`RejectIfPending` | 统计准确；领取只取过期且 batch 固定；reject 只影响 pending | `TestFileRepositoryQuotaAndPendingCount`、`TestFileRepositoryClaimExpiredPending`、`TestFileRepositoryClaimExpiredPendingTenThousand`、`TestFileRepositoryRejectIfPending` | PASS | PASS |
+| TC-UPL-019 | outbox 与视频完成事务 | 视频文件 pending | 创建 outbox、视频 complete、回滚、竞态、查转码行 | outbox 与状态同事务；回滚不留半成品；竞态按赢家结果补偿 | `TestFileRepositoryCreateOutbox`、`TestFileRepositoryCompleteVideoIfPending`、`TestFileRepositoryCompleteVideoRollback`、`TestFileRepositoryCompleteVideoRaceLost`、`TestFileRepositoryFindTranscodeByFileID` | PASS | PASS |
+| TC-UPL-020 | presign 头像与类型矩阵 | 已登录 | avatar jpeg/png/webp、图片、mp4/webm、pdf、zip | 支持类型返回 URL；key 前缀正确 | `TestFileServicePresignAvatar`、`TestFileServicePresignContentTypes` | PASS | PASS |
+| TC-UPL-021 | presign 非法输入 | 已登录 | 未知 purpose、头像视频、text/plain、大小写/参数、size 0/负、空文件名/`..`、超限 | 全部拒绝并给出 `ErrInvalidInput` | `TestFileServicePresignRejectsInvalidInput` | PASS | PASS |
+| TC-UPL-022 | 文件名清洗 | 已登录 | 路径、反斜杠、控制字符、`..`、空、空白、超长 ASCII/中文 | 取 basename、去控制符、截断到 255 字节且不截断 rune | `TestFileServicePresignSanitizesFilename` | PASS | PASS |
+| TC-UPL-023 | presign 配额 | 用户有 pending | 数量上限前/后、字节恰好/超 1 字节 | 边界内成功；超限 `ErrQuotaExceeded` | `TestFileServicePresignQuota` | PASS | PASS |
+| TC-UPL-024 | presign 依赖失败 | 注入仓储/存储错误 | Count/Sum/Create/Presign 失败、key 条件更新 0 行 | 错误上抛；不留下无效 pending | `TestFileServicePresignFailures`、`TestFileServicePresignScopesKeysPerUser` | PASS | PASS |
+| TC-UPL-025 | 图片 complete | 对象已上传 | 合法图片、重复 complete | 转 ready；重复幂等 | `TestFileServiceCompleteImage`、`TestFileServiceCompleteIdempotent` | PASS | PASS |
+| TC-UPL-026 | complete 状态与对象校验 | 文件 rejected/deleted/过期/对象不存在 | 调用 complete | 对应 `ErrInvalidStatus`/`ErrExpired`/对象不存在；不转 ready | `TestFileServiceCompleteInvalidStatus`、`TestFileServiceCompleteExpired`、`TestFileServiceCompleteObjectMissing` | PASS | PASS |
+| TC-UPL-027 | complete 大小校验 | 声明/实际大小不同 | 实际 0、超类型上限、超声明值 | 拒绝，不转 ready | `TestFileServiceCompleteSize` | PASS | PASS |
+| TC-UPL-028 | complete 类型校验 | Content-Type/魔法字节不符 | 调用 complete | 拒绝并返回类型错误 | `TestFileServiceCompleteContentTypeMismatch`、`TestFileServiceCompleteMagicMismatch` | PASS | PASS |
+| TC-UPL-029 | 图片尺寸上限 | 头像 2048×2048、图片 9000×1 | 调用 complete | 超限拒绝 | `TestFileServiceCompleteImageDimension` | PASS | PASS |
+| TC-UPL-030 | complete 复制/数据库失败 | 注入存储/数据库错误 | 复制失败、数据库失败 | 回滚；源对象清理；不转 ready | `TestFileServiceCompleteCopyFailure`、`TestFileServiceCompleteDBFailureRollback` | PASS | PASS |
+| TC-UPL-031 | complete 竞态 | 并发 complete/delete/janitor | 三个竞态场景 | 按赢家结果保留或补偿；不留下孤儿 final | `TestFileServiceCompleteRaceLostToComplete`、`TestFileServiceCompleteRaceLostToDelete`、`TestFileServiceCompleteRaceLostToJanitor` | PASS | PASS |
+| TC-UPL-032 | complete 非本人 | 他人文件 | 调用 complete | 返回不存在/无权，不转 ready | `TestFileServiceCompleteNotOwner` | PASS | PASS |
+| TC-UPL-033 | MIME 检测 | 各类文件头 | jpeg/png/webp/mp4/webm/pdf/zip/空 zip/分卷 zip/html/svg | 识别正确；html/svg 不当作图片 | `TestDetectMIME` | PASS | PASS |
+| TC-UPL-034 | 视频 complete 入队 | 视频对象已上传 | 调用 complete | 同事务写 `video_transcodes` 与 outbox；数据库失败回滚 | `TestFileServiceCompleteVideoEnqueues`、`TestFileServiceCompleteVideoDBFailure`、`TestFileServiceCompleteVideoRaceLostToDelete` | PASS | PASS |
+| TC-UPL-035 | HLS manifest 读取与改写 | 视频 ready 且有 manifest | 正常 manifest、各状态、非法行、读取/签名失败 | 只改写 `seg_NNNNN.ts`；拒绝绝对 URL/`../`/`URI=`；失败明确报错 | `TestFileServiceHLSManifest`、`TestFileServiceHLSManifestStatus`、`TestFileServiceHLSManifestRejectsIllegalLines`、`TestFileServiceHLSManifestFailures` | PASS | PASS |
+| TC-UPL-036 | HEAD 重试 | 对象暂时 404/5xx/取消 | 调用 `headWithRetry` | 404 重试后成功；5xx 立即返回；取消中止 | `TestHeadWithRetry` | PASS | PASS |
+| TC-UPL-037 | janitor 基本运行 | 有过期 pending | 默认 batch、RunOnce 清理、batch 限制 | 默认 batch 正确；过期 pending 被 reject；不超 batch | `TestNewFileJanitorDefaultBatch`、`TestFileJanitorRunOnceCleansExpiredPending`、`TestFileJanitorRunOnceRespectsBatchLimit` | PASS | PASS |
+| TC-UPL-038 | janitor 失败处理 | 注入删除/领取/reject 错误 | 删除失败、claim 失败、reject 失败 | 删除失败仍 reject；claim 失败返回错误；reject 失败不计数 | `TestFileJanitorDeleteFailureStillRejects`、`TestFileJanitorClaimFailureReturnsError`、`TestFileJanitorRejectFailureDoesNotCount` | PASS | PASS |
+| TC-UPL-039 | 头像服务绑定/解绑 | 文件 ready 且为头像 | 绑定、重复、非本人、非头像、未 ready、解绑、库错误 | 成功返回公开 URL；重复幂等；非法状态拒绝；解绑幂等；错误上抛 | `TestFileServiceBindAvatar`、`TestFileServiceUnbindAvatar` | PASS | PASS |
+
+### 4.10 转码 worker
+
+| 用例 ID | 场景 | 前置条件 | 输入/步骤 | 预期结果 | 自动化用例 | 本次实际 | 判定 |
+|---|---|---|---|---|---|---|---|
+| TC-TRANS-001 | 转码成功写回 | fake ffmpeg/storage/仓储 | 处理一条视频任务 | 生成 HLS；`MarkReady` 写回；attempt/状态正确 | `TestWorkerTranscodesAndMarksReady` | PASS | PASS |
+| TC-TRANS-002 | 写库超时不被转码耗时吃掉 | 慢转码 | 转码超过持久化超时 | 写库使用转码后的新 context，仍能写回 | `TestProcessPersistOutlivesTranscode` | PASS | PASS |
+| TC-TRANS-003 | H.264/AAC 重封装 | 已编码源 | 处理任务 | 走 copy 模式重封装，不重新编码 | `TestWorkerRemuxesH264AAC` | PASS | PASS |
+| TC-TRANS-004 | 重复/毒消息 | 同一消息重复、非法 JSON | 消费 | 重复消息跳过；毒消息不阻塞后续 | `TestWorkerSkipsDuplicateMessage`、`TestWorkerSkipsPoisonMessage` | PASS | PASS |
+| TC-TRANS-005 | 非视频/超长视频 | 非视频文件、超时长视频 | 处理任务 | 标记永久失败，不重试 | `TestWorkerRejectsNonVideoFile`、`TestWorkerRejectsTooLongVideo` | PASS | PASS |
+| TC-TRANS-006 | ffmpeg 失败重试 | ffmpeg 返回失败 | 处理任务 | 记录失败并按退避重试 | `TestWorkerRetriesFFmpegFailure` | PASS | PASS |
+| TC-TRANS-007 | 无视频流 | 文件无视频流 | 处理任务 | 标记永久失败，不重试 | `TestWorkerMarksNoVideoStreamPermanent` | PASS | PASS |
+| TC-TRANS-008 | HLS 上传失败清理 | 存储写失败 | 处理任务 | 清理已写 HLS，按可重试失败处理 | `TestWorkerCleansHLSWhenUploadFails` | PASS | PASS |
+| TC-TRANS-009 | 停机时不误标失败 | 收到停机信号 | 处理中任务 | 不把停机当成任务失败 | `TestWorkerDoesNotFailJobDuringShutdown` | PASS | PASS |
+| TC-TRANS-010 | ffmpeg 参数构造 | 不同源尺寸/模式 | copy、缩放、窄源 | copy 只重封装；缩放指定 HLS；窄源不放大 | `TestFFmpegArgs` | PASS | PASS |
+| TC-TRANS-011 | 输出尺寸 | 不同源宽高 | 计算输出 | 保持比例，不超过目标高度/宽度 | `TestOutputDimensions` | PASS | PASS |
+| TC-TRANS-012 | 磁盘空间检查 | 充足/不足/Statfs 失败 | 调用 `ensureDiskSpace` | 充足放行；不足拒绝；Statfs 失败放行 | `TestEnsureDiskSpace` | PASS | PASS |
+| TC-TRANS-013 | ffmpeg 超时杀进程 | 假 ffmpeg 挂起 | 超时后 cancel | 杀死进程组；无残留进程；返回超时错误 | `TestProcessKillsTimedOutFFmpeg` | PASS | PASS |
+| TC-TRANS-014 | stale 任务回收 | queued/processing 超时、重试耗尽 | `RecoverStale` | 未耗尽回 queued；耗尽 failed；新鲜/其他状态不动 | `TestTranscodeRepositoryRecoverStaleRequeues`、`TestTranscodeRepositoryRecoverStaleFailsExhausted`、`TestTranscodeRepositoryRecoverStaleIgnoresFreshAndOtherStates` | PASS | PASS |
+| TC-TRANS-015 | stale 回收边界 | limit/非法参数 | 调用 `RecoverStale` | 遵守 limit；limit<=0 报错 | `TestTranscodeRepositoryRecoverStaleRespectsLimit`、`TestTranscodeRepositoryRecoverStaleRejectsBadArgs` | PASS | PASS |
+| TC-TRANS-016 | 领取任务 | queued、退避未到、次数耗尽、非法参数 | `ClaimJob` | 只领取可执行任务；重复消息不重复领取 | `TestTranscodeRepositoryClaimJob` | PASS | PASS |
+| TC-TRANS-017 | 写回结果 | 持有者/非持有者 | `MarkReady` | 持有者可写回；非持有者不能写回 | `TestTranscodeRepositoryMarkReady` | PASS | PASS |
+| TC-TRANS-018 | 失败处理 | 可重试/次数耗尽/不可重试/已被接管 | `FailJob` | 可重试回 queued 并写退避 outbox；耗尽/不可重试写 failed+DLQ；被接管静默跳过 | `TestTranscodeRepositoryFailJob` | PASS | PASS |
+
+### 4.11 outbox 与 Kafka
+
+| 用例 ID | 场景 | 前置条件 | 输入/步骤 | 预期结果 | 自动化用例 | 本次实际 | 判定 |
+|---|---|---|---|---|---|---|---|
+| TC-OUTBOX-001 | 发布到期 outbox | fake producer | 一次 relay tick | 按分区 key 发布；`published_at` 写回 | `TestRelayTickPublishesWithPartitionKey` | PASS | PASS |
+| TC-OUTBOX-002 | 发布失败记录并重试 | producer 返回错误 | relay tick | 记录 attempts/last_error；下轮重试 | `TestRelayTickRecordsFailureThenRetries` | PASS | PASS |
+| TC-OUTBOX-003 | 单批上限 | 多行到期 | relay tick | 只处理 batch 条，其余留待下轮 | `TestRelayTickProcessesAtMostBatch` | PASS | PASS |
+| TC-OUTBOX-004 | 清理旧已发布行 | 有 7 天前/新行 | cleanup | 只删除旧的已发布行 | `TestRelayCleanupDeletesOldPublishedRows` | PASS | PASS |
+| TC-OUTBOX-005 | 取消 context 不计失败 | 取消 context | relay tick | 不增加 attempts，不误记失败 | `TestRelayTickCanceledContextDoesNotCountFailure` | PASS | PASS |
+| TC-OUTBOX-006 | 单条发布超时 | producer 卡住 | relay tick | 超时记 attempts+1；同批后续仍发布 | `TestRelayTickProduceTimeout` | PASS | PASS |
+| TC-OUTBOX-007 | Kafka fake 行为 | 内存 fake | Produce/Poll/Commit/未提交重投/错误注入 | 生产后可消费；提交后不再投；未提交重投；错误可注入 | `TestProduceThenPoll`、`TestCommitRemovesFromPoll`、`TestUncommittedRedelivered`、`TestErrorInjection` | PASS | PASS |
+| TC-OUTBOX-008 | 仓储领取到期行 | 到期/未到期/已发布 | `ProcessPending` | 只返回到期未发布行；已发布跳过；batch=0 报错 | `TestOutboxRepositoryProcessPendingPublishesDueRows`、`TestOutboxRepositoryProcessPendingSkipsPublished`、`TestOutboxRepositoryProcessPendingRejectsZeroBatch` | PASS | PASS |
+| TC-OUTBOX-009 | 仓储记录失败 | 发布返回错误 | `ProcessPending` | attempts+1；写 last_error；不标记 published | `TestOutboxRepositoryProcessPendingRecordsFailure` | PASS | PASS |
+| TC-OUTBOX-010 | 清理边界 | 有/无旧行、batch、非法参数 | `DeletePublishedBefore` | 只删旧已发布行；遵守 batch；无行返回 0；非法参数报错 | `TestOutboxRepositoryDeletePublishedBefore`、`TestOutboxRepositoryDeletePublishedBeforeRespectsBatch`、`TestOutboxRepositoryDeletePublishedBeforeNoRows`、`TestOutboxRepositoryDeletePublishedBeforeRejectsBadArgs` | PASS | PASS |
+| TC-OUTBOX-011 | Kafka 客户端封装 | broker 不可达、canceled context、fake 记录 | 构造 producer/consumer、发送、提交、拉取 | 构造不连网；发送错误带 topic/key 且不带消息体；无原始句柄拒绝提交；canceled context 的 Poll 返回错误 | `TestNewProducerClose`、`TestProduceReportsTopicAndKey`、`TestConsumerCommitRejectsRecordWithoutRaw`、`TestConsumerPollStopsOnCanceledContext` | PASS | PASS |
+
+### 4.12 冒烟（独立运行）
+
+冒烟用例使用 `//go:build smoke`，不在上面的全量 `./...` 统计中。本次单独执行 `TestSmoke`，12 个子测试全部 PASS。
+
+| 用例 ID | 场景 | 前置条件 | 输入/步骤 | 预期结果 | 自动化用例 | 本次实际 | 判定 |
+|---|---|---|---|---|---|---|---|
+| TC-SMOKE-001 | 注册 | 真实服务 `127.0.0.1:18080` | 合法注册 | 201 | `TestSmoke/注册` | PASS | PASS |
+| TC-SMOKE-002 | 重复注册 | 同名用户已存在 | 再次注册 | 409 | `TestSmoke/重复注册` | PASS | PASS |
+| TC-SMOKE-003 | username 登录 | 用户已存在 | 正确密码 | 200，返回 token | `TestSmoke/username_登录` | PASS | PASS |
+| TC-SMOKE-004 | 邮箱登录 | 用户已存在 | 正确密码 | 200，返回 token | `TestSmoke/邮箱登录` | PASS | PASS |
+| TC-SMOKE-005 | 枚举防护 | 存在/不存在账号 | 错误密码、不存在账号 | 统一 401 | `TestSmoke/枚举防护` | PASS | PASS |
+| TC-SMOKE-006 | 缺字段 | 无 | 空注册体 | 400 | `TestSmoke/缺字段` | PASS | PASS |
+| TC-SMOKE-007 | 超过 1 MiB | 无 | 超大请求体 | 413 | `TestSmoke/超过_1MB` | PASS | PASS |
+| TC-SMOKE-008 | 文章流程 | 已登录 | 创建、列表、详情、更新、删除 | 各步状态码与数据正确 | `TestSmoke/文章流程` | PASS | PASS |
+| TC-SMOKE-009 | 评论流程 | 已登录、文章存在 | 创建、列表、删除 | 各步状态码与数据正确 | `TestSmoke/评论流程` | PASS | PASS |
+| TC-SMOKE-010 | 健康检查 | 数据库正常 | `GET /healthz` | 200 | `TestSmoke/健康检查` | PASS | PASS |
+| TC-SMOKE-011 | 未知路由 | 无 | 请求不存在的路径 | 统一 404 JSON | `TestSmoke/未知路由统一_404` | PASS | PASS |
+| TC-SMOKE-012 | 错误方法 | 无 | 用不支持的方法请求已知路径 | 统一 405 JSON | `TestSmoke/错误方法统一_405` | PASS | PASS |
+
+## 5. 未覆盖与未执行
+
+### 5.1 本轮到底测了什么
+
+已执行，全部有日志（详见第 2、3、8 节）：
+
+| 项目 | 结果 |
 |---|---|
-| service | `post.go` 五个方法 100%；标题 trim/长度、内容原文、空列表、404/403、重复删除、并发删除、数据库故障 |
-| handler | 创建 201（7 字段、username、伪造 user_id 被忽略）、400 矩阵、列表 `[]` 与倒序、详情 404/非法 id 400、局部更新、删除与重复删除、401/403/404/500、受保护接口数据库故障 503 |
+| 全量 `go test -race ./...` | 485 顶层 + 634 子测试；1117 PASS / 2 FAIL / 0 SKIP |
+| 冒烟 `TestSmoke` | 1 顶层 + 12 子测试全 PASS |
+| 覆盖率 `go test -cover ./...` | 26 个包有数字；`repository` 84.1%（仍含红项），`blog` 71.4%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
+| `/healthz` 降级 | PASS：停库后 503 / `50301` / 无泄漏，起回恢复 200 |
+| SIGTERM 生命周期 | PASS：relay/worker `exit=0`、`0s` 退出 |
+| 容量 10 万 / 20 万 | PASS：4 个接口 200，15–45 ms |
+| 真 R2 + Kafka 转码 | PASS：presign → PUT → complete → outbox → Kafka → worker → HLS manifest |
+| 多实例限流 | PASS：两实例同配置，A 1×200 + 4×429，B 200 |
+| 并发压测（本机 curl） | PASS：2000 列表请求 / 20 并发 6.25 s，500 热门 0.94 s，全部 200 |
+| R2 返回 5xx | PASS：complete 返回 500 / `50000`，文件留在 `pending`，响应无泄漏 |
+| ffmpeg 失败重试 → 死信 | PASS：3 次尝试后 `failed` / `ffmpeg_failed`，DLQ 消息可读 |
+| Kafka 不可用 | PASS：complete 仍 `code=0` / `ready`，Kafka 恢复后 outbox 补发 |
 
-### 10.2 冒烟测试
+未执行，不判定通过：
 
-服务用 `go run .` 启动、连开发库：
+- 多实例的布隆过滤与 consumer 竞争：8.6 只验证限流器各算各的。
+- 其他故障注入：Redis 不可用降级、对象存储超时（8.8 只注入立即 503）。
+- 压测深度：8.7 是本机 `curl` 并发，没有用压测工具，没有 p95/p99，也没有长时间稳定性运行。
+
+### 5.2 没有独立测试文件的包
+
+`./...` 下的每个包现在都有 `_test.go`，不存在 0.0% 的包：
+
+- `blog`：`main_test.go` 用子进程跑 `run()` 的启动失败分支，覆盖率 71.4%。
+- `blog/cmd/migrate`：`cmd/migrate/main_test.go` 用子进程传入无参数/未知命令，验证用法与退出码 2，覆盖率 29.0%。
+- `blog/pkg/kafka`：`kafka_test.go` 用不可达 broker `127.0.0.1:1` 和短超时验证 producer/consumer 的错误路径，不依赖真实 Kafka，覆盖率 62.1%。
+- `blog/pkg/requestid`：`requestid_test.go` 验证 gin.Context 读写，覆盖率 100.0%。
+
+唯一的例外是 `blog/smoke`：它只有 `//go:build smoke` 的冒烟用例，普通 `go test ./...` 会显示 `[no test files]`；冒烟单独用 `-tags smoke` 执行（见 7.3）。`blog/cmd/outbox-relay` 与 `blog/cmd/transcode-worker` 的 `main` 由包内其它文件的测试覆盖入口装配逻辑，入口本身没有单独的进程级用例。
+
+### 5.3 代码缺口（不是测试项）
+
+以下任务在 `openspec/changes/add-file-upload/tasks.md` 中仍未勾选。它们属于产品代码没实现，和「测没测」无关；跑测试不会让它们消失，本报告不把它们判定为通过。
+
+- 3.7：`DeleteIfUnused` 缺 `status IN ('pending','ready')`，对应本次唯一红项。complete 发现行已删/被 janitor 处理后删除自己复制的最终对象（`service/file.go` 工作区改动），但这不修复仓储条件。
+- 3.8：janitor 的 `ClaimExpiredPending` 未把 `FOR UPDATE SKIP LOCKED` 放进事务，多副本会重复领取。
+- 5.8：预签名 PUT 未约束实际字节数，绕过 complete 可超配额上传。
+- 5.9：MP4 探测只看 `ftyp`，分不出 m4a/HEIC/AVIF 等无视频流容器。
+- 5.11：`GetObject` 未走 `mapS3Error`，`r2_test.go` 缺 404/5xx/超时用例。
+- 6.6：`respondInternal` 未记录 `request_id`/`user_id`，访问日志也没有 `user_id`。
+- 8.4：janitor 的在途轮次不随停机取消，SIGTERM 后要等一轮结束。
+- 9.7：outbox 清理/领取缺索引，1M 行时 `ORDER BY id` 走 pkey 过滤 90 万行（实测 280 ms）。
+- 10.11：manifest 没有切片数上限，超大 manifest 会无界占用内存与签名调用。
+
+### 5.4 口径限制
+
+- 本报告主体（第 1–4、7 节）覆盖 2026-12-08 15:31 的全量运行；第 8 节的补充实测执行于 15:09–15:27。换代码、换数据库版本、换机器后都需要重新执行。
+- 日志在 `/tmp`，不随仓库提交；复现命令见第 7、8 节。
+- 全量运行使用 `-race`；第 8 节的补充实测未开 `-race`。容量与压测都是本机单机、同一台机器上发请求，不能替代真实压测、故障注入和多实例验证；多实例只验证了限流器独立计数。
+
+## 6. 门禁与静态检查
+
+以下命令在本次报告写入后执行，输出如下。
+
+```text
+$ make check-matrix ALL=1
+OK: openspec/changes/add-file-upload/tasks.md 测试矩阵 7/7
+OK: openspec/changes/add-user-system/tasks.md 测试矩阵 7/7
+```
+
+```text
+$ openspec validate add-file-upload --strict
+Change 'add-file-upload' is valid
+
+$ openspec validate add-user-system --strict
+Change 'add-user-system' is valid
+```
+
+```text
+$ go vet ./...
+# 无输出，退出码 0
+
+$ gofmt -l .
+# 无输出，退出码 0
+
+$ git diff --check
+# 无输出，退出码 0
+```
+
+说明：`Makefile` 中没有 `make check` 目标；迁移验收使用 `go test ./migrations` 或启动时的 `checkSchema`。
+
+## 7. 复现方式与本次实测证据
+
+本节每条命令都对应第 1 节列出的日志。「本次实测」是执行后的真实结果，「核对」命令供读者自己对日志复核；两处对不上时，以日志为准并重新跑。
+
+### 7.1 全量
 
 ```bash
-SMOKE_BASE_URL=http://localhost:8080 \
-  go test -tags smoke -count=1 -v ./smoke
+cd /Volumes/MySSD/work/study/backend/go/homework4
+TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  go test -race -count=1 -v ./... \
+  > /tmp/h4-full-$(date +%Y%m%d-%H%M%S).log 2>&1
 ```
 
-结果：
+退出码：`1`（存在失败用例时 `go test` 整体非 0，属预期）。
 
-```text
---- PASS: TestSmoke (0.46s)
-    --- PASS: TestSmoke/注册 (0.08s)
-    --- PASS: TestSmoke/重复注册 (0.00s)
-    --- PASS: TestSmoke/username_登录 (0.05s)
-    --- PASS: TestSmoke/邮箱登录 (0.05s)
-    --- PASS: TestSmoke/枚举防护 (0.10s)
-    --- PASS: TestSmoke/缺字段 (0.00s)
-    --- PASS: TestSmoke/超过_1MB (0.00s)
-    --- PASS: TestSmoke/文章流程 (0.17s)
-PASS
-ok  	blog/smoke	0.918s
-```
+本次实测（`/tmp/h4-full-20261208-153123.log`，15:31:23 启动，15:32:50 写完）：
 
-第 8 条「文章流程」检查项：
+- 485 个顶层用例 + 634 个子测试，共 1119 次 `=== RUN`；1117 PASS、2 FAIL、0 SKIP。
+- 26 个有测试的包：25 个 `ok`，`blog/repository` 为 `FAIL`。
+- 失败仅 `TestFileRepositoryDeleteIfUnused`（父测试）与其子测试 `rejected_不可删`，原文见 3.1，根因见 3.2。
 
-| # | 检查 | 期望 | 结果 |
-|---|---|---|---|
-| 1 | 无 token 创建 | 401 / 40100 | 通过 |
-| 2 | 旧 token（第 3 条登录后已被挤掉）创建 | 401 / 40100 | 通过 |
-| 3 | 新 token 创建，请求体伪造 `user_id` | 201，`user_id`/`username` 均为作者，title trim、content 原文 | 通过 |
-| 4 | 公开列表 | 200，包含刚创建的文章 | 通过 |
-| 5 | 公开详情 | 200 | 通过 |
-| 6 | 非作者更新 / 删除 | 403 / 40300 | 通过 |
-| 7 | 作者局部更新 title | 200，title 更新、content 不变 | 通过 |
-| 8 | 2MB 请求体创建 | 400 / 40000 | 通过 |
-| 9 | 作者删除 | 200；再查 404；重复删除 404 | 通过 |
-
-### 10.3 结论
-
-文章 CRUD 在真实进程与真实数据库上通过：作者只取自 token（伪造 `user_id` 无效）、公开读不要求登录、404 先于 403、局部更新语义、删除后重复操作 404，均符合 [api.md](api.md) 与文章错误矩阵。冒烟会在开发库留下 `smoke_*` 用户与文章数据，属预期。
-
-## 十一、未覆盖说明
-
-- 500 分支没有放进 curl 冒烟：需要停掉数据库才能触发，属于破坏性操作；由 `TestRegisterHandlerInternalError`、`TestPostHandlerReadInternalError`、`TestCommentHandlerInternalError`、`TestListCommentsHandlerInternalError`、`TestPostWriteInternalError` 自动化覆盖。
-- 注册限流不在迭代 0 范围（见 `openspec/changes/add-user-registration/proposal.md` 的 Non-Goals）；请求体上限已在登录迭代落地，见第四节。
-- 受保护文章接口在数据库故障时返回 503（中间件行为），由 `TestPostHandlerAuthDBUnavailable` 覆盖；公开读接口的 500 由 `TestPostHandlerReadInternalError` 覆盖。
-
-## 十二、错误处理与日志记录（2026-12-01）
-
-### 12.1 自动化测试
+核对：
 
 ```bash
-cd go/homework4
-TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
-  go test -race -count=1 -p 1 ./...
+LOG=/tmp/h4-full-20261208-153123.log
+grep -cE '^=== RUN   Test[^/]+$'   "$LOG"   # 485  顶层用例
+grep -cE '^=== RUN   Test[^/]+/.+$' "$LOG"  # 634  子测试
+grep -cE '^(    )?--- PASS:' "$LOG"        # 1117
+grep -cE '^(    )?--- FAIL:' "$LOG"        # 2    父测试 + failed 子测试
+grep -cE '^(    )?--- SKIP:' "$LOG"        # 0
+grep -cE '^ok  ' "$LOG"                    # 25
+grep -cE '^FAIL[[:space:]]+blog/' "$LOG"   # 1
 ```
 
-结果：
+上面的计数若与本报告不一致，说明代码或环境已经变化，不能继续引用本报告的数字，需要重跑并更新。
 
-```text
-ok  	blog/db	1.661s
-ok  	blog/handlers	35.167s
-ok  	blog/middleware	2.292s
-ok  	blog/migrations	1.564s
-ok  	blog/pkg/logger	1.446s
-ok  	blog/pkg/token	1.449s
-ok  	blog/router	1.624s
-ok  	blog/service	18.373s
-```
-
-无 `DATA RACE`。业务表测试建表统一走 `migrations.Up`：service 的 auth/post/comment helper 清空 `comments, posts, users`；handler 每次重建 `handlers_test` schema 后跑迁移；middleware 只依赖 `users`，仍在独立 schema 中用 `AutoMigrate`。
-
-本轮新增覆盖：
-
-| 层 | 测试 | 覆盖点 | 结果 |
-|---|---|---|---|
-| `pkg/logger` | `TestParseFormat` / `TestParseLevel` | text/json、debug/info/warn/error，非法值返回错误 | PASS |
-| `pkg/logger` | `TestNewText` / `TestNewJSON` / `TestNewInvalidFormat` | 两种 handler 输出格式、非法格式报错 | PASS |
-| `pkg/logger` | `TestNewLevelFilter` | 低于级别的日志被丢弃 | PASS |
-| `pkg/logger` | `TestContextRoundTrip` / `TestFromContextFallback` / `TestDiscard` | context 往返、无 logger 回退 `slog.Default()`、Discard 静默 | PASS |
-| `middleware` | `TestRequestIDUsesValidHeader` | 合法 `X-Request-ID` 原样沿用 | PASS |
-| `middleware` | `TestRequestIDGeneratesWhenMissing` | 缺失时生成 32 位 hex，两次不同 | PASS |
-| `middleware` | `TestRequestIDReplacesInvalid` | 空格、尖括号、65 字符、空值都替换 | PASS |
-| `middleware` | `TestRequestIDReplacesDuplicateHeaders` | 重复头视为非法，只回一个值 | PASS |
-| `middleware` | `TestAccessLogLevels` | 200 Info、404 Warn、500 Error，字段齐全 | PASS |
-| `middleware` | `TestAccessLogHandlerUsesSameLogger` | handler 从 context 取到的 logger 带同一 `request_id` | PASS |
-| `middleware` | `TestRecoveryReturnsUnifiedJSON` | panic → 500/`50000`，日志含 panic 与 stack，请求 ID 三处一致 | PASS |
-| `middleware` | `TestRecoveryAfterResponseWritten` | 已写响应不重复写 body，访问日志记 500 | PASS |
-| `middleware` | `TestRecoveryAbortsFollowingHandlers` | panic 后的 handler 执行 0 次（`Abort` 生效） | PASS |
-| `router` | `TestRouterNoRoute` | 未知路由 404/`40400`，带 `request_id` | PASS |
-| `router` | `TestRouterMethodNotAllowed` | 路径存在、方法错误 405/`40500` | PASS |
-| `router` | `TestRouterPanicIsUnifiedJSON` | panic 500/`50000` | PASS |
-| `db` | `TestWithSlogLoggerParameterizedSQL` | 日志含 `component=gorm` 与 `$1`，不含真实参数值 | PASS |
-| `db` | `TestWithSlogLoggerSlowQuery` | Warn 级别快查询静默，`pg_sleep(0.25)` 记 WARN | PASS |
-| `db` | `TestWithSlogLoggerError` | SQL 错误记 ERROR | PASS |
-| `service` | `TestMapCommentCreateError` | 文章外键 → `ErrPostNotFound`；用户外键、23505、非 PG 错误原样返回；包装错误可识别（6 个子用例） | PASS |
-| `service` | `TestMapCommentCreateErrorWithRealForeignKey` | 真实约束名验证文章/用户外键区分 | PASS |
-| `service` | `TestCreateCommentMapsForeignKeyRace` | GORM 回调模拟「查完文章后被删」，返回 `ErrPostNotFound` | PASS |
-| `migrations` | `TestMigrationUpDownUp` | 独立 schema `migrations_test`：表、级联外键、4 个索引、2 个 CHECK、`status` 默认值；up → down 1 → up | PASS |
-
-### 12.2 手工验证
-
-未知路由与错误方法：
+### 7.2 失败包单独复跑
 
 ```bash
-curl -si -H 'X-Request-ID: trace-404' localhost:8080/api/v1/nope
-curl -si -H 'X-Request-ID: trace-405' -X DELETE localhost:8080/api/v1/login
+TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  go test -race -count=1 -v -run '^TestFileRepositoryDeleteIfUnused$' ./repository
 ```
 
-```http
-HTTP/1.1 404 Not Found
-X-Request-Id: trace-404
-{"code":40400,"message":"资源不存在","request_id":"trace-404"}
+退出码：`1`。
 
-HTTP/1.1 405 Method Not Allowed
-Allow: POST
-X-Request-Id: trace-405
-{"code":40500,"message":"方法不允许","request_id":"trace-405"}
-```
+本次实测（`/tmp/h4-repo-20261208-153244.log`）：包耗时 0.692s，`TestFileRepositoryDeleteIfUnused` 0.22s，仍停在 `file_test.go:393: rejected 删除 rows = 1, 期望 0`；其余 5 个子测试 PASS。故障包在全量运行里单独失败，因此这是可稳定复现的失败，不是偶发。
 
-对应访问日志（同一个请求 ID）：
-
-```text
-level=WARN msg=http_request request_id=trace-404 component=http method=GET path=/api/v1/nope status=404 ...
-level=WARN msg=http_request request_id=trace-405 component=http method=DELETE path=/api/v1/login status=405 ...
-```
-
-GORM 同 logger：
-
-```text
-level=INFO msg="SQL executed" component=gorm trace.duration=1.121ms trace.sql="SELECT * FROM \"users\" WHERE \"users\".\"id\" = $1$" trace.rows=1
-```
-
-慢查询超过 200ms 记 WARN；dev 为 text/info，prod 为 JSON/warn，可通过 `LOG_LEVEL`/`LOG_FORMAT` 覆盖。
-
-### 12.3 冒烟测试
+核对：
 
 ```bash
-SMOKE_BASE_URL=http://localhost:8080 go test -tags smoke -count=1 -v ./smoke
+grep -n '期望 0' /tmp/h4-repo-20261208-153244.log
 ```
 
-结果：
+若这一行变成 PASS，说明 3.7 已修复，本报告的失败项与判定需要同步更新。
 
-```text
---- PASS: TestSmoke (0.49s)
-    --- PASS: TestSmoke/未知路由统一_404 (0.00s)
-    --- PASS: TestSmoke/错误方法统一_405 (0.00s)
-```
+### 7.3 冒烟
 
-冒烟所有请求现在固定携带 `X-Request-ID: smoke-request-id`，新增两条断言：404/405 的响应头 `X-Request-Id` 与响应体 `request_id` 均等于入站值。
-
-### 12.4 已知边界
-
-- SQL 日志暂不带 `request_id`：service 尚未接收 `context.Context`，列为迭代 2。
-- prod `LOG_LEVEL=warn` 会隐藏 2xx 访问日志；需要全量访问日志时临时设 `LOG_LEVEL=info`。
-- panic 的 HTTP 路径未放进 curl 冒烟（需要专门路由），由 `router`/`middleware` 自动化测试覆盖。
-- 评论、`/healthz`、优雅关闭的测试结果见第十三、十四节；`/readyz` 留到迭代 6。
-
-## 十三、评论 CRUD（2026-12-01）
-
-### 13.1 自动化测试
+终端 A，启动服务（只连测试库；`LOG_FORMAT=json` 只为方便看日志，不影响断言）：
 
 ```bash
-cd go/homework4
-TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
-  go test -race -count=1 -p 1 ./...
+DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  PORT=18080 LOG_FORMAT=json go run .
 ```
 
-本轮相关包结果（全量包均 ok，无 `DATA RACE`）：
-
-```text
-ok  	blog/handlers	44.674s
-ok  	blog/service	18.234s
-```
-
-service 层（`service/comment_test.go`，11 个）：
-
-| 测试 | 覆盖点 | 结果 |
-|---|---|---|
-| `TestCreateComment` | 内容 trim、状态固定 `approved`、ID/CreatedAt 回填、落库一致 | PASS |
-| `TestCreateCommentInvalidContent` | 空串、纯空白、换行制表符、1001 字符 → `ErrInvalidInput`，均不落库 | PASS |
-| `TestCreateCommentLengthBoundary` | 1000 个汉字（rune 计数）允许 | PASS |
-| `TestCreateCommentPostNotFound` | 文章不存在 → `ErrPostNotFound`，不落库 | PASS |
-| `TestListCommentsByPost` | 只返回 `approved` 且未软删除；按文章隔离；`Preload("User")` 带回 username | PASS |
-| `TestListCommentsOrder` | 按 `created_at ASC` 返回 | PASS |
-| `TestListCommentsEmpty` | 空结果是 `[]` 而非 `null` | PASS |
-| `TestListCommentsPostNotFound` | 文章不存在 → `ErrPostNotFound` | PASS |
-| `TestDeleteComment` | 非作者 403；作者软删除且 `deleted_at` 写入；重复删除/不存在 404 | PASS |
-| `TestDeleteCommentConcurrent` | 两个 goroutine 同时删除，恰好一个成功、一个 404 | PASS |
-| `TestDeletePostCascadesComments` | 硬删除文章后评论被 `ON DELETE CASCADE` 带走 | PASS |
-
-handler 层（`handlers/comment_test.go` + `handlers/handler_edge_test.go`，15 个）：
-
-| 测试 | 覆盖点 | 结果 |
-|---|---|---|
-| `TestCreateCommentHandler` | 201、六字段响应、trim、作者取自 token、不暴露 `status` | PASS |
-| `TestCreateCommentHandlerBadRequest` | 路径 id 非数字/0/负数、缺 content、空白、1001 字符、非法 JSON、空体、内容校验先于文章存在性（10 个子用例） | PASS |
-| `TestCreateCommentHandlerUnauthorized` | 无 token → 401/`40100` | PASS |
-| `TestCreateCommentHandlerPostNotFound` | 文章不存在 → 404/`40400` | PASS |
-| `TestListCommentsHandler` | 公开可读、只含 approved、按时间排序、username 正确、每条不带 `status` | PASS |
-| `TestListCommentsEmptyHandler` | `data` 为 `[]` | PASS |
-| `TestListCommentsHandlerBadRequest` | 路径 id 非法 → 400/`40000` | PASS |
-| `TestListCommentsHandlerPostNotFound` | 文章不存在 → 404/`40400` | PASS |
-| `TestDeleteCommentHandler` | 未登录 401、id 非法 400、非作者 403、作者 200 且无 `data`、库内为软删除 | PASS |
-| `TestPublicReadIgnoresBadToken` | 文章/评论公开读带坏 token 仍 200 | PASS |
-| `TestCreateCommentIgnoresForgedFields` | 请求体伪造 `user_id`/`post_id`/`status`/`username` 全部忽略，作者与状态由服务端决定 | PASS |
-| `TestCommentHandlerOldToken` | 二次登录后旧 token 因 `token_version` 递增返回 401，新 token 201 | PASS |
-| `TestCommentHandlerInternalError` | 重命名 comments 表制造 DB 故障：创建/删除 → 500 且文案为「服务器内部错误」 | PASS |
-| `TestListCommentsHandlerInternalError` | 关闭连接池后公开列表 → 500 | PASS |
-| `TestPostWriteInternalError` | 重命名 posts 表：文章创建/更新/删除 → 500 | PASS |
-
-### 13.2 冒烟测试
+等 `/healthz` 返回 200 后再在终端 B 执行：
 
 ```bash
-SMOKE_BASE_URL=http://localhost:18081 go test -tags smoke -count=1 -v ./smoke
+SMOKE_BASE_URL=http://127.0.0.1:18080 \
+  go test -tags smoke -count=1 -v -run '^TestSmoke$' ./smoke
 ```
 
-结果：
+退出码：`0`。
 
-```text
---- PASS: TestSmoke (0.64s)
-    --- PASS: TestSmoke/评论流程 (0.18s)
-    --- PASS: TestSmoke/健康检查 (0.00s)
-    ...（全部 12 个子用例 PASS）
+本次实测（`/tmp/h4-smoke-20261208-153302.log`）：`TestSmoke` 3.74s，12 个子测试全部 PASS，包耗时 4.209s；服务日志 `/tmp/h4-smoke-server-1533.log` 记录 67 条 `http_request`。冒烟结束后服务收到 SIGTERM 并优雅退出（日志中「收到退出信号，开始优雅关闭」→「server 已退出」）。
+
+核对：
+
+```bash
+grep -cE '^--- PASS:'    /tmp/h4-smoke-20261208-153302.log   # 1   顶层
+grep -cE '^    --- PASS:' /tmp/h4-smoke-20261208-153302.log  # 12  子测试
 ```
 
-评论冒烟覆盖：无 token 401、空白内容 400、1001 字符 400、文章不存在 404、两条评论按发表顺序返回、伪造 `user_id`/`status` 被忽略、非作者删除 403、作者删除 200、删除后列表不可见、重复删除 404、删除带评论文章 200 且评论级联消失。
+### 7.4 环境前提与核验
 
-### 13.3 结论
+前提：PostgreSQL 18.7 监听 5433；`blog_test` 已迁移到版本 6；`TEST_DATABASE_URL` 必须指向 `blog_test`，不能指向开发库 `blog`——全量测试会清理/重建各包 schema，指向开发库会清数据。
 
-评论三个接口的成功与失败矩阵全部有自动化覆盖；service 并发删除、外键竞态和 handler DB 故障路径均已验证。已知边界：`status` 审核流未开放（40900 预留），评论列表暂不分页，均按 roadmap 留到后续迭代。
+跑之前先核验（本次执行时的输出相同）：
 
-## 十四、生产基线：健康检查与优雅关闭（2026-12-02）
+```bash
+psql 'postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  -Atc 'select current_database()'
+# blog_test
 
-### 14.1 健康检查自动化
+DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  go run ./cmd/migrate version
+# version=6 dirty=false
+```
 
-`handlers/health_test.go`（3 个）：
+## 8. 补充实测（15:09–15:27）
 
-| 测试 | 覆盖点 | 结果 |
-|---|---|---|
-| `TestHealthHandlerOK` | DB 正常 → 200、`code=0`、`data.status=ok` | PASS |
-| `TestHealthHandlerDatabaseDown` | 关闭连接池 → 503/`50301`、无 `data`、响应不含内部错误 | PASS |
-| `TestHealthHandlerIgnoresAuthorization` | 带伪造 Bearer → 仍 200（healthz 不挂鉴权） | PASS |
+第 2–4 节只收 15:31 的 `go test ./...` 与 `TestSmoke` 两次运行（其中新增的四个包测试也在全量运行内）。本节补跑第 5.1 节列为未执行的项目：覆盖率、`/healthz` 降级、SIGTERM 生命周期、容量、真实 R2 + Kafka 转码链路、多实例限流、并发压测、R2 5xx、ffmpeg 重试进入死信、Kafka 不可用。全部在 `blog_test` 上执行；结束后测试数据已清零，`blog-transcode-worker` 已恢复运行，18080–18082 端口已释放。
 
-### 14.2 健康检查冒烟
+### 8.1 覆盖率
 
-正常路径随 `TestSmoke/健康检查` 一起跑：200、`request_id` 响应头与响应体一致、伪造 token 仍 200、`POST /healthz` → 405/`40500`、带查询参数仍 200。
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  go test -count=1 -cover ./...
+```
 
-故障路径（与正常冒烟互斥，停库单跑）：
+日志 `/tmp/h4-cover-20261208-153310.log`。
+
+| 包 | 覆盖率 | 包 | 覆盖率 |
+|---|---:|---|---:|
+| `blog` | 71.4% | `blog/pkg/kafka` | 62.1% |
+| `blog/cmd/migrate` | 29.0% | `blog/pkg/kafka/kafkatest` | 86.3% |
+| `blog/cmd/outbox-relay` | 22.6% | `blog/pkg/logger` | 100.0% |
+| `blog/cmd/transcode-worker` | 52.9% | `blog/pkg/logqueue` | 100.0% |
+| `blog/config` | 96.2% | `blog/pkg/pagination` | 96.2% |
+| `blog/db` | 76.2% | `blog/pkg/requestid` | 100.0% |
+| `blog/handlers` | 92.6% | `blog/pkg/response` | 52.4% |
+| `blog/internal/app` | 61.2% | `blog/pkg/storage` | 75.9% |
+| `blog/middleware` | 92.6% | `blog/pkg/token` | 90.0% |
+| `blog/migrations` | 56.2% | `blog/repository` | 84.1%（仍含那条 FAIL） |
+| `blog/models` | 25.0% | `blog/router` | 73.5% |
+| `blog/pkg/bloom` | 85.7% | `blog/service` | 85.9% |
+| `blog/pkg/cache` | 93.3% | `blog/pkg/counter` | 100.0% |
+
+26 个包全部有数字，没有 0.0% 的包；`blog/smoke` 只有 `smoke` 构建标签，`go test ./...` 下显示 `[no test files]`，不计入上表。覆盖率按语句统计，`blog/repository` 虽然有一条失败用例，仍统计出 84.1%。
+
+### 8.2 `/healthz` 降级（503）
+
+先启动服务（连 `blog_test`），再停库、跑用例、立刻起回：
 
 ```bash
 docker compose stop db
-SMOKE_BASE_URL=http://localhost:18081 SMOKE_HEALTHZ_DOWN=1 \
-  go test -tags smoke -count=1 -run TestHealthzDatabaseDown -v ./smoke
+SMOKE_HEALTHZ_DOWN=1 SMOKE_BASE_URL=http://127.0.0.1:18080 \
+  go test -tags smoke -count=1 -v -run '^TestHealthzDatabaseDown$' ./smoke
 docker compose start db
 ```
 
-结果：
+日志 `/tmp/h4-healthz-20261208-151019.log`，服务日志 `/tmp/h4-healthz-server.log`。
 
-```text
---- PASS: TestHealthzDatabaseDown (0.00s)
-```
+实际结果：
 
-断言 503/`50301`、`message=服务器不可用`、无 `data`、响应中不含 `sql`/`dial`/`connection`/`refused`/`postgres`/`gorm`/`password`；恢复数据库后 `/healthz` 回到 200。
+- `--- PASS: TestHealthzDatabaseDown (0.00s)`，`ok blog/smoke 0.468s`，退出码 0。
+- 用例断言了 503、错误码 `50301`、统一文案、无 `data`、响应体不出现 `sql`/`postgres`/`password` 等泄漏词。
+- 停库约 1 秒后重新启动，`blog-db` 恢复 `healthy`；服务 `/healthz` 从 503 回到 200，无需重启。
 
-### 14.3 优雅关闭复现
-
-用同一份慢上传请求（900KB）在请求进行中发送 `SIGTERM`，对比改前（8.1 之前）与改后：
-
-| 观察点 | 改前（普通 `ListenAndServe`） | 改后（`http.Server` + `Shutdown`） |
-|---|---|---|
-| 在途请求 | `curl` 退出码 55（Broken pipe），HTTP 000 | `curl` 退出码 0，HTTP 201 |
-| 进程退出码 | 143（128+15，被信号直接杀掉） | 0 |
-| 日志 | 无关闭记录 | 「收到退出信号，开始优雅关闭」→「server 已退出」 |
-
-改后实际输出（节选）：
-
-```text
-[new] curl 退出码=0
-[new] curl=201
-[new] app 退出码=0
-time=... level=INFO msg=收到退出信号，开始优雅关闭
-time=... level=INFO msg="server 已退出"
-```
-
-验证顺序符合设计：停止接收新连接 → 等在途请求完成 → 最多 10 秒 → 关闭数据库连接池 → 正常退出。演示用的二进制和脚本放在 `/tmp`，不入库。
-
-### 14.4 结论
-
-`/healthz` 的 200/503 两条路径、免鉴权与不泄露内部细节均有自动化与冒烟双重覆盖；优雅关闭从「请求被切断、退出码 143」变为「在途请求完成、退出码 0」。
-
-已知边界：`/readyz` 留到迭代 6；8.2 的 `serve(ctx, srv)` 抽取为可选任务，未做。
-
-## 十五、迭代 2 回归与对抗性验收（2026-12-04）
-
-- 测试对象：文章生命周期（`draft`/`published`、软删除、浏览量）、`/users/me/posts`、文章与评论的可见性、观测链路、进程生命周期
-- 环境：macOS (arm64) / Go 1.27.4 / PostgreSQL 18.7（Docker，宿主端口 5433）/ 服务连独立测试库 `blog_test`（schema version 4）
-- 数据隔离：`TEST_DATABASE_URL` 与探针的 `DATABASE_URL` 都只指向 `blog_test`；probe 脚本与输出放 `/tmp`，不入库
-
-### 15.1 全量自动化回归（6.1、6.7、6.12）
-
-```text
-$ TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' make verify
-ok  	blog/config	1.481s
-ok  	blog/db	3.077s
-ok  	blog/handlers	62.409s
-ok  	blog/internal/app	3.210s
-ok  	blog/middleware	4.686s
-ok  	blog/migrations	3.703s
-ok  	blog/models	3.871s
-ok  	blog/pkg/counter	4.258s
-ok  	blog/pkg/logger	3.924s
-ok  	blog/pkg/logqueue	2.658s
-ok  	blog/pkg/response	2.394s
-ok  	blog/pkg/token	2.292s
-ok  	blog/repository	7.053s
-ok  	blog/router	2.660s
-ok  	blog/service	22.997s
-```
-
-- **6.1 并发计数与发布**：`TestPublicGetConcurrent100CountsExactly`（100 并发详情 → pending=100，flush 后 DB=100）、`TestPublishPostConcurrent`（20 并发只迁移一次）、`TestUpdatePostConcurrent`（50 轮不丢字段），`-race` 通过。
-- **6.7 依赖故障**：`service.TestPostDatabaseError` 扩到 Create/List/Get/Update/Delete/Publish/GetMine/ListMine，关池后不误判 404/403/400；`handlers.TestPostHandlerAuthDBUnavailable` 对六条受保护路径断言 503/50301 且不泄露 SQL；`TestPostWriteInternalError` 含 publish 的 500/50000；`TestFlushViewsFailureRequeuesBatch` 验证 flush 失败整批回加、下轮不丢不重。
-- **6.12 并发交叉**：`service/post_crossover_test.go` 四个用例各 50 轮屏障同步，publish/delete、update/delete 只允许 nil 或 `ErrPostNotFound`；delete 成功后 `deleted_at` 非空、公开读 404，写操作不让文章复活。
-
-### 15.2 进程生命周期（6.4）
-
-`/tmp/termprobe/probe64.sh` 真实进程探针（数据来自输出摘要）：
-
-```text
-db_after_first_flush=10
-db_after_kill=10
-lost=5
-exit_kill9=137
-restart_detail_view=11
-exit_restart=0
-slow_request_code=201
-exit_term=0
-```
-
-- flush 周期内 `kill -9`：最后一次落库为 10，再 5 次浏览未落库即被杀，丢失 5（≤ 一个 5s 周期），库中计数不为负；重启通过启动 schema 检查，详情返回 11（DB 10 + 本次 1）。
-- 慢 INSERT 在途时 `kill -TERM`：请求正常完成（201），进程退出码 0，日志出现「收到退出信号，开始优雅关闭」→「server 已退出」。
-
-### 15.3 可见性、坏输入与安全复验（6.5、6.6、6.13）
-
-`/tmp/secprobe/probe656613.sh` 共 73 项检查，`PASS=73 FAIL=0`。
-
-| 项目 | 实测结论 |
-|---|---|
-| IDOR | B 改/删/发布 A 的草稿均 404/40400；A 的已发布均 403/40300；B 走 `/users/me/posts/:id` 读 A 的文章 404；B 给 A 的草稿发评论 404 |
-| 可见性控制组 | A 读自己草稿 200；匿名/带 A token 读已发布 200；草稿对外 404 |
-| 信息泄露 | 所有 403/404 响应 grep 不到草稿标题/内容标记 |
-| 坏输入 | `status` 为 `archived`/空串 → 400/40001；`status` 类型错误、超长 title、空 content、非 JSON → 400/40000；缺失或 `null` → 201 `draft` |
-| 坏 id | 0/-1/abc/21 位超大数 × 五条路径共 20 次请求 → 全部 400/40000 |
-| token 攻击 | 无 token、`alg=none`、签名篡改、已过期、首次登录旧 token 对三个新接口共 15 次 → 全部 401/40100；有效 token 控制组 200 |
-| SQL 注入 | `'; DROP TABLE posts; --` 作 title 原样存储（201）、作 status → 400/40001、作 id → 400/40000；`' OR 1=1 --` 登录 → 401；探测后 `posts` 表仍存在 |
-
-### 15.4 观测链路（6.8）
-
-`/tmp/obsprobe/probe68.sh`，`LOG_FORMAT=json`、`LOG_QUEUE_SIZE=1`，`PASS=16 FAIL=0`：
-
-- 固定 `X-Request-ID` 同时出现在响应头、响应体 `request_id`、访问日志 `http_request`、SQL 日志 `SQL executed`。
-- 事务锁 `posts` 5s 制造慢请求：3s 超时返回 504/50400，访问日志 `status=504` 且 request_id 一致。
-- 400 并发打满容量 1 的队列：出现 `access_log_dropped_total`，最后一次 `total=4`。
-- 日志中没有密码值、token 值或 `Authorization` 头；`password|token` 关键词只命中 SQL 列名。
-
-本轮探针发现并修复一个真实 bug：pgx 的超时错误不满足 `errors.Is(err, context.DeadlineExceeded)`，慢请求被映射成 500。`respondInternal` 增加「请求 ctx 已超时」判断，新增 `TestRespondInternalMapsDeadlineFromRequestContext`，详见 `docs/bugs.md`。
-
-### 15.5 端到端冒烟（6.9）
-
-服务连 `blog_test` 监听 18088，执行：
-
-```text
-$ SMOKE_BASE_URL=http://127.0.0.1:18088 go test -tags smoke -count=1 -v ./smoke
---- PASS: TestSmoke (0.64s)
-    --- PASS: TestSmoke/文章流程 (0.18s)
-    --- PASS: TestSmoke/评论流程 (0.17s)
-    ...（注册、登录、枚举防护、错误路由等共 11 个子用例全 PASS）
-ok  	blog/smoke	1.085s
-```
-
-覆盖：草稿默认不可见（公开列表不含、公开详情 404）、发布后公开可见、作者列表/详情、非作者对草稿 404 / 对已发布 403、软删后文章 404、软删后评论接口 404（评论行保留由 `service.TestDeletePostCascadesComments` 断言）、公开列表与详情带无效 token 仍正常返回。`TestHealthzDatabaseDown` 按设计 SKIP，需停库后单独运行。
-
-### 15.6 数据量（6.2）
-
-基线：先清空上一轮种子并 `VACUUM (FULL, ANALYZE)`，再插入 100 个用户、每用户 1000 篇，共 10 万篇，其中 2 万篇 `published`、8 万篇 `draft`。
-
-公开列表：
-
-```text
-Sort  (actual time=5.578..6.083 rows=20000)
-  ->  Bitmap Heap Scan on posts (actual time=0.699..3.494 rows=20000)
-        ->  Bitmap Index Scan on idx_posts_status_created_at_id
-              (actual time=0.602..0.602 rows=20000)
-Execution Time: 6.813 ms
-```
-
-作者列表（现状：接口没有 `LIMIT`，全量返回）：
-
-```text
-Sort  (actual time=1.259..1.283 rows=1000)
-  ->  Bitmap Heap Scan on posts (actual time=0.165..1.128 rows=1000)
-        ->  Bitmap Index Scan on idx_posts_user_id
-              (actual time=0.085..0.085 rows=1000)
-Execution Time: 1.342 ms
-```
-
-对照：给作者列表加 `LIMIT 20`（模拟迭代 3 的分页形态）：
-
-```text
-Limit  (actual time=0.018..0.038 rows=20)
-  ->  Index Scan using idx_posts_user_id_created_at_id
-        (actual time=0.017..0.036 rows=20)
-Execution Time: 0.056 ms
-```
-
-结论：两条列表查询都没有 `Seq Scan`；公开列表使用 `idx_posts_status_created_at_id`。作者列表现状没有 `LIMIT`，规划器认为「`idx_posts_user_id` 位图扫描 + 排序 1000 行」比按复合索引顺序随机回表更便宜，因此没有选 `idx_posts_user_id_created_at_id`；分页形态下复合索引被选中并省掉 Sort（0.056ms）。该差异登记为迭代 3 分页落地时复核的项，不把当前计划写成「已命中复合索引」。
-
-### 15.7 分页现状（6.3）
-
-```text
-公开列表总数（DB）= 10
-GET /posts                    -> data 条数 = 10
-GET /posts?limit=2            -> data 条数 = 10
-GET /posts?limit=2&offset=1   -> data 条数 = 10
-FAIL limit=2 未生效（返回 10 条，等于全量 10）
-```
-
-结论：**未修复，遗留到迭代 3**。本变更不宣称支持分页，`limit`/`offset` 当前被忽略。
-
-### 15.8 已知边界
-
-| 边界 | 说明 |
-|---|---|
-| 浏览量是近似值 | 内存计数每 5s 落库一次；`SIGKILL` 最多丢一个周期（实测丢 5）；响应 `view_count` = DB 值 + 内存 pending，重启后可能回退到上次 flush 值 |
-| 未做分页 | 公开列表返回全部已发布文章，`limit`/`offset` 被忽略（6.3），迭代 3 处理 |
-| 作者复合索引 | 无 `LIMIT` 的当前查询不选 `idx_posts_user_id_created_at_id`，改用 `idx_posts_user_id` + 排序（6.2），分页落地后复核 |
-| down 有损 | `000004` 回滚会物理删除已软删文章，并丢弃 `status`/`view_count`/`deleted_at` 三列的数据 |
-| healthz 故障态 | `TestHealthzDatabaseDown` 需要停库后单独执行，冒烟主流程中 SKIP 属预期 |
-
-### 15.9 不适用项（6.11）
-
-| 项 | 不适用原因 |
-|---|---|
-| 死锁 | 本变更没有多行或多表的加锁顺序：写路径都是单行 `UPDATE`/软删，发布是单行状态迁移；并发交叉已由 6.12 的 50 轮屏障用例覆盖 |
-| 外部服务超时/重试 | 系统没有外部 HTTP/RPC 依赖，唯一的依赖是 PostgreSQL；数据库超时由 504 与 6.7 覆盖 |
-| 缓存降级 | 未引入缓存；浏览量计数是进程内聚合后批量落库，不是缓存层 |
-| SSRF / 命令注入 | 没有 URL 抓取、shell 调用、文件路径拼接等入口 |
-| SQL 注入 | **适用**，由 6.13 覆盖：注入 payload 作 title/status/id 均按业务错误处理，表结构不变，不列入不适用清单 |
-
-## 十六、迭代 3：singleflight 合并前后对比（2026-12-05）
-
-目的：在接入 6.10 之前先固定「没有 singleflight」的基线，再用隔离 demo 验证「有 singleflight」的效果，形成可复测的对照。
-
-- 环境：macOS (arm64) / Go 1.27.4 / PostgreSQL 18.7（Docker，宿主端口 5433）
-- 测试库：独立 `blog_test`，不触碰开发库
-- 场景：50 个并发请求同一个不存在的 ID（`999999`），统计 `posts` 表查询次数
-
-### 16.1 基线：当前 service 未接入 singleflight
+### 8.3 SIGTERM 生命周期
 
 ```bash
-TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
-  go test ./service -run '^TestCachePenetrationConcurrentSameID$' -v -count=1
+./scripts/check-graceful-shutdown.sh
 ```
+
+日志 `/tmp/h4-lifecycle-20261208-151010.log`。脚本起两个一次性容器（不碰正在运行的 `blog-outbox-relay` / `blog-transcode-worker`），分别发 SIGTERM。
+
+实际结果，退出码 0：
 
 ```text
-=== RUN   TestCachePenetrationConcurrentSameID
-    post_cache_penetration_burst_test.go:105: 同 ID 并发穿透：50 个请求，数据库 posts 查询 50 次
-    post_cache_penetration_burst_test.go:107: 数据库查询 50 次，期望合并为 1 次（singleflight）
---- FAIL: TestCachePenetrationConcurrentSameID (0.08s)
-FAIL
+OK: h4-lifecycle-relay-13821 exit=0 elapsed=0s
+OK: h4-lifecycle-worker-13821 exit=0 elapsed=0s
+全部通过：relay/worker 收到 SIGTERM 后退出码 0、10s 内退出、日志符合预期
 ```
 
-| 指标 | 实测 | 期望 | 结果 |
-|---|---|---|---|
-| 数据库查询次数 | 50 | 1 | FAIL（符合当前未接入的现状） |
-
-### 16.2 隔离 demo：接入 `x/sync/singleflight` 后
-
-demo 位于 `/tmp/sfdemo2`，不入库；50 并发，每次回源模拟 50ms。
-
-```text
-不用 singleflight：50 个并发 -> 查库 50 次，耗时 51ms
-同 key 合并：      50 个并发 -> 查库 1 次（50 个等待者共享结果），耗时 51ms
-不同 key：        50 个并发 -> 查库 50 次，耗时 51ms
-```
-
-| 场景 | 数据库查询次数 | 耗时 | 说明 |
-|---|---|---|---|
-| 不用 singleflight | 50 | 51ms | 基线 |
-| 同 key + singleflight | 1 | 51ms | 合并生效 |
-| 不同 key + singleflight | 50 | 51ms | key 不同，合并不发生 |
-
-### 16.3 接入 service 后实测（6.10 完成后）
+### 8.4 容量：10 万文章 / 20 万评论
 
 ```bash
-TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
-  go test ./service -run 'TestCachePenetrationConcurrentSameID' -race -v -count=1
+SEED_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  bash scripts/seed-large.sh
 ```
 
-```text
-=== RUN   TestCachePenetrationConcurrentSameID
-    post_cache_penetration_burst_test.go:105: 同 ID 并发穿透：50 个请求，数据库 posts 查询 1 次
---- PASS: TestCachePenetrationConcurrentSameID (0.05s)
-```
+日志 `/tmp/h4-seed-20261208-151034.log`：4.4 秒造出 100 000 posts / 200 000 comments。服务连 `blog_test` 单实例运行，每个接口顺序请求 3 次（间隔 0.6 秒），日志 `/tmp/h4-volume-20261208-151048.log`：
 
-| 指标 | 接入前 | 接入后 | 期望 |
-|---|---|---|---|
-| 数据库查询次数 | 50 | **1** | 1 |
+| 请求 | 3 次耗时（秒） | 响应大小 |
+|---|---|---:|
+| `GET /api/v1/posts?page=1&size=10` | 0.0198 / 0.0174 / 0.0148 | 2 153 B |
+| `GET /api/v1/posts?page=5000&size=10` | 0.0243 / 0.0222 / 0.0241 | 2 253 B |
+| `GET /api/v1/posts?page=1&size=10&q=seed` | 0.0475 / 0.0452 / 0.0450 | 2 153 B |
+| `GET /api/v1/posts/hot?limit=10` | 0.0047 / 0.0024 / 0.0037 | 2 193 B |
 
-全量 service `-race` 通过（`ok blog/service 24.8s`）。
+全部 200。深分页（第 5000 页，OFFSET 49 990）与首页同量级，搜索走 `pg_trgm` 索引约 45 ms，热门查询约 3 ms。这是单机、无并发、数据刚写入的顺序请求结果，不能当作压测结论（并发压测见 8.7）；数据在测完后已用 `seed_large` 用户级联删除，复查 `posts/comments/users/video_transcodes` 均为 0。
 
-### 16.4 对比结论
+### 8.5 真实 R2 + Kafka 转码链路
 
-- 同一个 ID：**50 次 → 1 次**，数据库负载降下来。
-- 耗时仍是 51ms：singleflight 不减少等待时间（请求本来就并行），只减少回源次数。
-- 不同 ID：仍是 **50 次**，singleflight 挡不住随机 ID；那部分要靠布隆过滤器（6.11）和限流（7.x）。
+用 `.env` 里的真实 R2 凭据（只注入进程环境，未打印密钥与签名 URL），`blog_test` 上完整走一遍：
 
-## 十七、迭代 3：布隆过滤器前后对比（2026-12-05）
+1. 注册用户 → `POST /api/v1/uploads/presign`（`attachment` / `video/mp4` / 10 990 B）返回 `code=0`，拿到 `file_id=1`。
+2. `PUT` 预签名地址：200。
+3. `POST /api/v1/uploads/1/complete`：`code=0`，文件状态 `ready`。
+4. 一次性 `outbox-relay`（连 `blog_test`）把 outbox 行发布到 Kafka：`published_at` 已写入，`attempts=0`；`video_transcodes` 出现 `queued` 行。
+5. 暂停原 `blog-transcode-worker`（它连开发库，避免抢任务或写错库），用一次性容器连 `blog_test`、独立 consumer group 消费：
 
-目的：用同一批「1000 个不同的不存在 ID」对比开/关布隆过滤器的数据库访问次数。测试用 `fakeFilter` 隔离 service 逻辑；真实布隆的位数组行为另由 `pkg/bloom` 的 4 个用例覆盖。
+   ```bash
+   docker run -d --name h4-e2e-worker --network homework4_default --env-file .env \
+     -e DATABASE_URL='postgres://blog:blog@db:5432/blog_test?sslmode=disable' \
+     -e KAFKA_BROKERS=kafka:9092 -e KAFKA_CONSUMER_GROUP=h4-e2e-1512 \
+     -e CONFIG_ENV=dev homework4-transcode-worker
+   ```
 
-- 环境与测试库同第十六节
-- 场景：1000 个并发请求，每个请求一个不同的、不存在的 ID（`9_000_000` 起）
+6. 转码完成，`video_transcodes` 变为 `ready`：
 
-### 17.1 没有布隆：1000 个不同 ID
+   ```text
+   status=ready attempts=1 duration_ms=2000 width=320 height=240
+   output_bytes=13304 playlist_key=hls/2/1/index.m3u8
+   ```
+
+7. `GET /api/v1/files/1/hls/index.m3u8`：200，525 B，`#EXT-X-VERSION:3`，1 个 `#EXTINF` 切片，切片地址带短时签名（未记录）。
+
+服务日志 `/tmp/h4-e2e-server.log`，relay 日志 `/tmp/h4-e2e-relay.log`。收尾：`DELETE /api/v1/files/1` 返回 200；删除一次性 worker；`blog-transcode-worker` 重新启动并处于 `running`；`blog_test` 中 `files` / `outbox` / `video_transcodes` / 测试用户清零。R2 桶内对象是否随 DELETE 立即移除，本次没有单独核验。
+
+### 8.6 多实例限流各自计数
+
+两个进程连同一个 `blog_test`，都显式设置 `RATE_LIMIT_RPS=1`、`RATE_LIMIT_BURST=1`、`RATE_LIMIT_ENABLED=true`：
 
 ```bash
-TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
-  go test ./service -run '^TestCachePenetrationManyDistinctIDs$' -v -count=1
+CONFIG_ENV=dev DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  KAFKA_BROKERS=127.0.0.1:19092 RATE_LIMIT_RPS=1 RATE_LIMIT_BURST=1 RATE_LIMIT_ENABLED=true \
+  PORT=18081 /tmp/h4-app >/tmp/h4-mi2-18081.log 2>&1 &
+# 同样参数换 PORT=18082，日志 /tmp/h4-mi2-18082.log
 ```
+
+对 A（18081）连续发 5 次 `GET /api/v1/posts`，对 B（18082）发 1 次。实际状态码：
 
 ```text
-=== RUN   TestCachePenetrationManyDistinctIDs
-    post_cache_penetration_burst_test.go:64: 不同 ID 并发穿透：1000 个请求，数据库 posts 查询 1000 次
---- PASS: TestCachePenetrationManyDistinctIDs (0.17s)
+A: 200 429 429 429 429
+B: 200
 ```
 
-这是缓存的结构性边界：每个 ID 都是首次 miss，负缓存挡不住。
+按日志计数（含启动探活各 1 次 `healthz` 200）：A `200=2 / 429=4`，B `200=2 / 429=0`。说明两个进程的令牌桶互不影响：A 的配额耗尽后，B 仍然放行。这正是迭代 3 已登记的单实例边界——多实例部署时实际阈值是「单实例阈值 × 实例数」。本项只验证限流；布隆过滤只认本实例、consumer 竞争这两项没有在本次执行。
 
-### 17.2 有布隆：同样的 1000 个不同 ID
+### 8.7 并发压测（本机 curl）
+
+单实例（18080，连 `blog_test`），客户端与服务在同一台机器，用 `xargs -P 20` 并发发请求：
 
 ```bash
-TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
-  go test ./service -run '^TestCachePenetrationManyDistinctIDsWithFilter$' -v -count=1
+seq 1 2000 | xargs -P 20 -I{} curl -s -o /dev/null -w '%{http_code}\n' \
+  'http://127.0.0.1:18080/api/v1/posts' | sort | uniq -c
+seq 1 500  | xargs -P 20 -I{} curl -s -o /dev/null -w '%{http_code}\n' \
+  'http://127.0.0.1:18080/api/v1/posts/hot?limit=10' | sort | uniq -c
 ```
 
-```text
-=== RUN   TestCachePenetrationManyDistinctIDsWithFilter
-    post_cache_penetration_burst_test.go:147: 不同 ID + 布隆：1000 个请求，数据库查询 0 次，缓存 gets=0 sets=0 dels=0
---- PASS: TestCachePenetrationManyDistinctIDsWithFilter (0.04s)
-```
+日志 `/tmp/h4-load-20261208-151923.log`，服务日志 `/tmp/h4-load-server.log`。实测：
 
-### 17.3 对比
+| 请求 | 并发 | 总耗时 | 吞吐（按总耗时折算） | 状态码 |
+|---|---:|---:|---:|---|
+| `GET /api/v1/posts` × 2000 | 20 | 6.248 s | 约 320 请求/s | 2000 个全部 200 |
+| `GET /api/v1/posts/hot?limit=10` × 500 | 20 | 0.938 s | 约 533 请求/s | 500 个全部 200 |
 
-| 场景 | 请求数 | 数据库查询 | 缓存访问（get/set/del） | 结果 |
-|---|---|---|---|---|
-| 无布隆，1000 个不同 ID | 1000 | 1000 | 0 / 0 / 0 | 基线 |
-| 有布隆，1000 个不同 ID | 1000 | **0** | 0 / 0 / 0 | 全部在 service 层被拒 |
-| 有布隆，误判放行（`TestGetFilterStalePositiveFallsThrough`） | 1 | 1 | 走缓存后回源 | 结果仍为 404，正确 |
-| 有布隆，单 ID 拒绝（`TestGetFilterRejectsMissingID`） | 1 | 0 | 0 / 0 / 0 | 404 |
+注意口径：这是 `curl` + `xargs` 的本机并发，不是专业压测工具；没有采样延迟分位数，也没有持续负载下的内存/连接池观测，不能当成容量结论。
 
-补充数据：`pkg/bloom` 在 1 万 ID、1% 目标误判率下实测误判 99/10000 = 0.99%，无假阴性；并发 `Add`/`Test` 在 `-race` 下通过。
+### 8.8 R2 返回 5xx
 
-结论：布隆把「1000 个不同 ID → 1000 次查库」压到 **0 次**，且不碰缓存。代价是启动时全量加载 ID、新建/发布后补 `Add`；它只适用于单实例，多实例会因看不到其他实例的发布而误拒。
-
-## 十八、迭代 3 不适用项（9.10）
-
-以下项目在迭代 3 的代码与部署形态下不适用；**没有运行对应的容量或故障 probe**，只记录原因与留待的迭代，避免把「未实现」写成「已验证」。
-
-| 项 | 不适用原因 | 留待 |
-|---|---|---|
-| 分布式锁 | 当前是单实例部署。同一 ID 的并发回源由进程内 `singleflight` 合并；写路径的正确性由数据库唯一约束、条件更新与事务保证，不依赖跨进程锁。多实例时 `singleflight` 只能合并本实例请求，需要 Redis 锁或 `SET NX` 才能避免跨实例重复回源。 | 多实例部署时（迭代 4 及以后）引入 |
-| 消息队列 | 系统没有跨服务的异步事件：缓存失效在写请求内同步 `DEL`；浏览量是进程内计数 + 每 5s 批量落库；评论审核（迭代 4）也只需单库事务。引入 MQ 会增加投递、幂等、积压与运维成本，当前没有消费者。 | 出现异步通知、审核回调或跨服务事件时 |
-| 跨实例缓存一致性 | 迭代 3 只运行一个应用实例，写后 `DEL` 能覆盖本实例的读路径；多实例下别的实例仍可能读到旧缓存，直到 TTL（60s + 0–15s 抖动）过期。当前不实现 Redis Pub/Sub 失效广播或版本号。 | 多实例部署时 |
-| 多机房 | 本地/单区域部署，PostgreSQL 与 Redis 都是单点；没有跨机房复制、就近读或冲突合并的需求。跨机房会引入复制延迟与「读己之写」问题，超出本迭代范围。 | 多区域部署时 |
-| 缓存预热 | 详情缓存采用 cache-aside，首次请求回源并回填即可；热门列表直接查库（`idx_posts_hot`，10 万行实测 2ms），没有必须在启动时预热的强热点。预热需要额外维护「哪些 key 值得预热」和启动失败降级，当前收益不足。 | 出现稳定热点或冷启动 SLA 时 |
-| UV 去重 | `view_count` 统计的是浏览量（PV）：同一用户/同一 IP 重复访问都会累加，没有按用户或 IP 去重。去重需要 Redis `HyperLogLog`/集合或布隆过滤器，并处理跨天窗口与内存上限，属于独立功能。 | 产品需要 UV 指标时（迭代 4 及以后） |
-
-以上均不进入七行测试矩阵的「覆盖」；对应能力未实现，因此也不存在可复现的 probe 数字。
-
-## 十九、迭代 3 集成验收（9.1–9.11，2026-12-05）
-
-环境：macOS (arm64) / Go 1.27.4 / PostgreSQL 18.7（Docker，宿主端口 5433）/ Redis 7（Docker，宿主端口 6380）。所有数据库用例只连独立 `blog_test`；容量与迁移演练使用一次性库 `blog_mig005`、`blog_mig_empty`；probe 使用一次性 `JWT_SECRET`，不读取 `.env` 中的真实密钥。
-
-### 19.1 全量自动化回归
+用一个本地 HTTP 服务模拟 S3 端点，对所有方法返回 503（`/tmp/fake_s3.py`，监听 19099），把应用的 `R2_ENDPOINT` 指向它：
 
 ```bash
-# 只传 TEST_DATABASE_URL，不要把 .env 整个 source 进测试进程
-# （CONFIG_ENV 等变量会覆盖 config 测试的期望）
-TEST_DATABASE_URL='postgres://blog:<password>@localhost:5433/blog_test?sslmode=disable' \
-  make test
+python3 -I /tmp/fake_s3.py 19099 &
+CONFIG_ENV=dev DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  R2_ENDPOINT='http://127.0.0.1:19099' PORT=18080 /tmp/h4-app
 ```
+
+流程：注册 → presign（1024 B，`video/mp4`，HTTP 201，上传地址指向 `http://127.0.0.1:19099`）→ `PUT` 模拟端点（503）→ `POST /api/v1/uploads/8/complete`。实测：
 
 ```text
-ok  blog/config 1.484s
-ok  blog/db 3.156s
-ok  blog/handlers 84.687s
-ok  blog/internal/app 7.242s
-ok  blog/middleware 7.399s
-ok  blog/migrations 4.943s
-ok  blog/models 3.809s
-ok  blog/pkg/bloom 4.242s
-ok  blog/pkg/cache 4.379s
-ok  blog/pkg/counter 3.118s
-ok  blog/pkg/logger 1.373s
-ok  blog/pkg/logqueue 1.412s
-ok  blog/pkg/pagination 1.301s
-ok  blog/pkg/response 1.423s
-ok  blog/pkg/token 1.620s
-ok  blog/repository 11.295s
-ok  blog/router 1.800s
-ok  blog/service 33.820s
+put_http=503
+complete_http=500
+{"code":50000,"message":"服务器内部错误","request_id":"ccd49b368a995f696765b34655133ec1"}
+files: 8|pending|
 ```
 
-`go build ./...`、`go vet ./...` 均无输出（通过）。
+证据文件：`/tmp/h4-r2down2-put.txt`、`/tmp/h4-r2down2-complete-http.txt`、`/tmp/h4-r2down2-complete.json`、`/tmp/h4-r2down2-status.txt`、应用日志 `/tmp/h4-r2down2-server.log`（presign 201、complete 500）。`files` 行保持 `pending`，没有推进到 `ready`；响应体不包含 bucket、endpoint、密钥或签名 URL。这验证了对象存储失败时接口返回统一 500、状态不前进、错误不外泄；没有验证真实 R2 的 5xx 重试节奏与超时边界。
 
-### 19.2 并发分页/写入与并发详情
+### 8.9 ffmpeg 失败：重试与死信
 
-| 用例 | 场景 | 实测 |
-|---|---|---|
-| `TestConcurrentPaginationAndWrites` | 10 读协程 × 20 轮翻页 + 100 写协程（34 创建/33 发布/33 删除）同屏障起跑 | PASS（1.74s，`-race`）；收尾公开 `total=53`、作者 `total=87`，无丢写、无复活 |
-| `TestCacheConcurrentReadsAndUpdate` | 50 读协程 × 20 次读 + 1 次更新 | PASS（0.26s，`-race`）；只读到旧/新标题，`view_count` 不回退 |
+准备一个 6 000 B 的截断 MP4（能通过 complete 的 `ftyp` 探测，但无法解码），走真实 R2 上传。一次性 worker 连 `blog_test`，consumer group `h4-dlq2-1523`，`TRANSCODE_RETRY_BACKOFF=1s`，`max_attempts` 用默认 3：
 
-### 19.3 10 万数据容量与接口耗时（9.3）
+```bash
+docker run -d --name h4-dlq2-worker --network homework4_default --env-file .env \
+  -e DATABASE_URL='postgres://blog:blog@db:5432/blog_test?sslmode=disable' \
+  -e KAFKA_BROKERS=kafka:9092 -e KAFKA_CONSUMER_GROUP=h4-dlq2-1523 \
+  -e CONFIG_ENV=dev -e TRANSCODE_RETRY_BACKOFF=1s homework4-transcode-worker
+```
 
-数据：`100000 posts / 200000 comments`（`scripts/seed-large.sh`），`ANALYZE` 后执行 `EXPLAIN (ANALYZE, BUFFERS)`。
+worker 日志 `/tmp/h4-dlq2-worker.log`（已从容器导出）：
 
-| 查询 | 实际计划/索引 | 耗时 |
-|---|---|---|
-| 热门 `ORDER BY view_count DESC, id DESC LIMIT 20` | `idx_posts_hot` | 0.096ms |
-| 标题搜索 `ILIKE '%...%'` | `Bitmap Index Scan on idx_posts_title_trgm` + 10 行 Sort | 5.856ms |
-| 评论基线（每篇 2 条） | `idx_comments_post_id` + 小 Sort | 0.082ms |
-| 公开列表（10% published 分布探针） | `idx_posts_status_created_at_id` | 0.045ms |
-| 作者列表（5000 篇归属临时作者） | `idx_posts_user_id_created_at_id` | 0.024ms |
-| 评论列表（2 万条集中到一篇） | `idx_comments_post_status_created_id` | 0.018ms |
+```text
+msg=开始转码任务 job_id=4 file_id=6 attempt=1
+msg=转码失败，安排重试 job_id=4 file_id=6 attempt=1 error_code=ffmpeg_failed backoff=1s
+msg=开始转码任务 job_id=4 file_id=6 attempt=2
+msg=转码失败，安排重试 job_id=4 file_id=6 attempt=2 error_code=ffmpeg_failed backoff=1s
+msg=开始转码任务 job_id=4 file_id=6 attempt=3
+msg=转码失败，进入终态 job_id=4 file_id=6 attempt=3 error_code=ffmpeg_failed
+```
 
-基线分布（90% published、单一作者拥有全部文章）下，规划器选择更便宜的 `idx_posts_created_at_id` 有序扫描，不是索引失效；分布探针在事务内改数据并 `ANALYZE` 后 `ROLLBACK`，证明三份复合/部分索引在选择性足够时生效。
+数据库与 outbox（`/tmp/h4-dlq2-outbox.txt`）：
 
-接口实测（字节 / 耗时）：公开列表 2173B/13ms、深页 `page=5000` 2273B/17ms、`page=9000` 2274B/30ms、搜索 2263B/9ms、热门 2213B/2ms、作者列表 2171B/9ms、评论 423B/21ms。响应体只含列表列，不随 `total` 线性增长。
+```text
+video_transcodes: status=failed attempts=3 max_attempts=3 error_code=ffmpeg_failed
+outbox 13: topic=video.transcode.dlq attempts=0 已发布
+payload: {"job_id": 4, "reason": "ffmpeg_failed", "attempt": 3, "file_id": 6}
+```
 
-无 N+1：一次 `size=50` 公开列表只产生 3 条 SQL（posts count、1 条 users、posts 列表），没有逐条查作者。
+从 `video.transcode.dlq` 读到的消息（`/tmp/h4-dlq2-message.txt`）：
 
-### 19.4 搜索、缓存、限流对抗（9.4–9.6）
+```text
+{"job_id": 2, "reason": "ffmpeg_failed", "attempt": 3, "file_id": 3}
+{"job_id": 3, "reason": "ffmpeg_failed", "attempt": 3, "file_id": 4}
+{"job_id": 4, "reason": "ffmpeg_failed", "attempt": 3, "file_id": 6}
+```
 
-- 搜索：`%`、`_`、`\` 按字面量匹配；`' OR 1=1 --` 不改变表；大小写不敏感；草稿/软删排除；空 `q` 不过滤；200 rune 可搜、201 拒绝；NUL 与非法 UTF-8 在查库前返回 400/`40000`。
-- 缓存：首次 miss/二次 hit、写后失效、负缓存后发布、Redis 故障降级、损坏 JSON 按 miss 回库、50×20 并发读全部 PASS；地址为空或 Ping 失败时启动降级。
-- 限流：同 IP burst+1 → 429/`42900` + `Retry-After`；55 并发恰好 5 个 200、50 个 429；等待 `Retry-After` 后恢复 200；IP 间独立；受保护写、OPTIONS、`/healthz` 不受限；开关关闭后无 429。
+前两条是早先两次故障注入留下的死信；job 3 对应 8.10 中 Kafka 恢复后被 worker 消费的积压任务，也说明恢复后的消息能被正常消费。重试期间每次失败都会再写一条 `video.transcode.jobs` outbox（本次 outbox 共 4 行：首次任务 + 2 次重试 + 1 条死信）。
 
-### 19.5 进程生命周期（9.7）
+### 8.10 Kafka 不可用
 
-真实进程 probe：锁住 `posts` 让列表请求阻塞 → 发 SIGTERM → 进程仍存活且新连接被拒绝（监听已关闭，`Shutdown` 等待在途请求）→ 释放锁后请求返回 **200**，退出码 0，端口释放，无 panic，日志顺序为「收到退出信号，开始优雅关闭」→「server 已退出」。
+停掉 Kafka 后仍走真实 R2 上传：
 
-关闭路径覆盖：HTTP Shutdown → 排空访问日志 → 停浏览量 ticker 并 `FlushAllViews` → limiter `Close` → Redis `Close` → `sqlDB.Close`。`TestDepsCloseStopsBackgroundGoroutines` 断言 build 后 goroutine 增加，`close` 后 3s 内回落到基线；`TestDepsCloseTwiceNoPanic` 验证重复 `Close()`。
+```bash
+docker compose stop kafka
+# 注册 → presign → PUT → complete（日志 /tmp/h4-kdown2-complete.json）
+```
 
-### 19.6 迁移生命周期（9.8）
+complete 返回 HTTP 200、`code=0`，文件 `status=ready`、`hls_status=queued`：
 
-| 场景 | 结果 |
-|---|---|
-| 空库全量 up（`blog_mig_empty`） | 238ms，`version=5 dirty=false`，三索引 `indisvalid=true` |
-| 10 万行 4→5（`blog_mig005`） | 676ms，三索引 `indisvalid=true` |
-| down 1 | `version=4 dirty=false`，`pg_trgm=1`（扩展保留），三索引 0 份，行数仍 `100300/200000` |
-| 再 up | `version=5 dirty=false`，三索引 `true`，行数不变 |
-| 100ms 语句超时中断 `CONCURRENTLY` | 迁移失败，状态 `5\|t`，`idx_posts_title_trgm=f` |
-| 按 runbook 3.2 恢复 | `DROP INDEX CONCURRENTLY` + `migrate force 4` + `up` → `5\|f`，三索引 `true`，行数不变 |
+```json
+{"code":0,"message":"ok","data":{"file_id":7,"status":"ready","hls_status":"queued", ...}}
+```
 
-### 19.7 观测链路（9.9）
+此时 outbox 行（`/tmp/h4-kdown2-outbox-down.txt`）未发布，relay 已重试：
 
-固定 `X-Request-ID` 打四类请求，响应头、响应体、访问日志、SQL/错误日志使用同一个 ID：
+```text
+id=14 attempts=1 published=f
+last_error=发布 kafka 消息 topic=video.transcode.jobs key=7: unable to dial: dial tcp 127.0.0.1:19092: connect: connection refused
+```
 
-| 场景 | 结果 |
-|---|---|
-| 正常分页 `obs-normal-1` | 200；头/体一致；`http_request` INFO |
-| 缓存故障 `obs-cache-1`（真停 Redis） | 200 降级查库；`WARN 缓存操作失败` 带 `request_id`、`op`、`post_id`、`err`；无正文 |
-| 非法分页 `obs-400-1`（`page=abc`） | 400/`40000`；头/体一致；访问日志 WARN |
-| 触发限流 `obs-429-1` | 429/`42900`，`Retry-After=1000`；头/体一致；访问日志 WARN |
+`docker compose start kafka` 后，同一行在 relay 下一次轮询时发出（`/tmp/h4-kdown2-outbox-up.txt`）：
 
-`sensitive_hits=0`（无 password/`JWT_SECRET`/正文标题）。缓存告警原先不带 `request_id`，本轮改为优先使用 context 中的请求级 logger，并由 `TestCacheWarnHasNoContent` 回归。
+```text
+id=14 attempts=3 published=t
+```
 
-### 19.8 不适用项
-
-分布式锁、MQ、跨实例缓存一致性、多机房、缓存预热、UV 去重均未实现，原因与留待迭代见第十八节；没有对应的 probe 数字。
-
-### 19.9 已知边界
-
-| 边界 | 说明 |
-|---|---|
-| OFFSET 深分页 | `page/size` 底层仍是 `OFFSET`；10 万行 `page=9000` 实测 30ms，数据再大或页更深会线性变慢。游标分页留待后续迭代。 |
-| 热门近似排序 | `/posts/hot` 直接按 `view_count` 排序；浏览量每 5s 批量落库，最多 5s 延迟，且不是实时 UV。 |
-| 限流单实例 | 令牌桶在进程内存，多实例各算各的；按 IP 限流对 NAT/代理后的共享出口 IP 不精确。 |
-| 布隆单实例 | 启动全量载入已发布 ID；多实例看不到其他实例新发布的文章，会误拒，多实例部署需关闭或跨实例同步。 |
-| 缓存为加速层 | Redis 故障时全部请求回源；详情缓存 TTL 60s + 0–15s 抖动，写后 `DEL` 只覆盖本实例。 |
-| 迁移 down 有损 | `000004` down 会物理删除已软删文章并丢三列数据；`000005` down 只删索引、保留扩展。 |
-
-### 19.10 结论
-
-迭代 3 的分页、索引、缓存、限流、布隆与观测链路均通过自动化与真实进程/真实数据库 probe；并发、10 万数据、进程被 SIGTERM、迁移中断恢复四类场景有可复现输出。剩余边界已登记，不把未实现能力写成已验证。
+`last_error` 仍保留最后一次失败原因（成功发布后不清空），排查时需结合 `published_at` 判断。relay 日志 `/tmp/h4-dlq2-relay.log` 第 75/78/81 行是三次 `attempts+1`，第 84 行是 `published_at=now()`。结论：API 路径不依赖 Kafka，Kafka 故障只影响异步转码的启动时间，恢复后 outbox 自动补发。

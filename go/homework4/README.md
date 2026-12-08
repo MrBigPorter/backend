@@ -22,7 +22,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 | [docs/errors.md](docs/errors.md) | 全局错误码、401 两种语义、登录/鉴权错误矩阵 |
 | [docs/testing.md](docs/testing.md) | 测试分层与每轮测试用例 |
 | [docs/adversarial-checklist.md](docs/adversarial-checklist.md) | 新功能反面/暴力场景反查清单（并发、数据量、生命周期、权限、坏输入、依赖故障） |
-| [docs/test-report.md](docs/test-report.md) | 迭代 0–3 的测试报告；迭代 3.5 的验收证据在第 13 组 tasks 里 |
+| [docs/test-report.md](docs/test-report.md) | 最近一次全量自动化测试报告（2026-12-08） |
 | [docs/request-chain.html](docs/request-chain.html) | 公开请求全链路图（限流 → 布隆 → 缓存 → 数据库，含数据轨迹与边界） |
 | [docs/bugs.md](docs/bugs.md) | 项目踩坑记录与排查模板（现象 / 原因 / 解法） |
 | [docs/roadmap.md](docs/roadmap.md) | 迭代路线与交付节点 |

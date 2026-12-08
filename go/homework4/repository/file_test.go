@@ -379,6 +379,23 @@ func TestFileRepositoryDeleteIfUnused(t *testing.T) {
 			t.Fatalf("转码结束删除 rows = %d, 期望 1", rows)
 		}
 	})
+
+	// 3.7：只允许删除 pending / ready 两种正常状态。
+	// rejected 是 janitor 标出的终态，用户删除入口不能把它再改一遍。
+	t.Run("rejected 不可删", func(t *testing.T) {
+		file := mustCreateFile(t, conn, owner.ID, withFileStatus(models.FileStatusRejected))
+
+		rows, err := repo.DeleteIfUnused(context.Background(), file.ID, owner.ID)
+		if err != nil {
+			t.Fatalf("删除失败: %v", err)
+		}
+		if rows != 0 {
+			t.Fatalf("rejected 删除 rows = %d, 期望 0", rows)
+		}
+		if got, err := repo.FindByIDAndUser(context.Background(), file.ID, owner.ID); err != nil || got.Status != models.FileStatusRejected {
+			t.Fatalf("rejected 文件不应被删除: file=%+v err=%v", got, err)
+		}
+	})
 }
 
 func TestFileRepositoryQuotaAndPendingCount(t *testing.T) {

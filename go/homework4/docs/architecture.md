@@ -425,7 +425,7 @@ homework4/
 - 单端登录：登录成功使 `users.token_version + 1`，token 带 `ver`；中间件只查该列与 `ver` 比对，旧 token 立即失效
 - 数据库只存版本号，不存 token；无登出接口，退出登录靠再次登录或等待过期
 - 中间件已挂到文章与评论的写路由：`POST/PUT/DELETE /api/v1/posts`、`POST /api/v1/posts/:id/comments`、`DELETE /api/v1/comments/:id`；公开读接口不经过鉴权
-- 压测（2026-11-29）：中间件附加开销约 0.23ms（一次主键查询），串行 P99 0.43ms，低于 1ms 目标；暂不加缓存，详见 [test-report.md](test-report.md) 第八节
+- 压测（2026-11-29）：中间件附加开销约 0.23ms（一次主键查询），串行 P99 0.43ms，低于 1ms 目标；暂不加缓存
 - `role` 不加入 claims；迭代 4 起鉴权时从数据库读取当前角色，旧 token 无需变更
 
 ## 八、并发设计

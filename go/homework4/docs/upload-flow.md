@@ -188,7 +188,8 @@ stateDiagram-v2
 | 实际大小/类型不符 | complete 校验 | 标 `rejected` + 删暂存，返回 413/415 |
 | Copy 到最终 key 失败 | complete | 不改库，行仍 pending，用户可重试 complete |
 | Copy 成功但 DB 更新失败 | complete | 删刚复制出的最终对象，行仍 pending |
-| 并发 complete（两条同时到） | 条件 UPDATE 0 行 | 输的一方重查，ready 就幂等返回；**绝不删最终对象** |
+| 并发 complete（两条同时到） | 条件 UPDATE 0 行 | 输的一方重查：对方已 ready 就幂等返回，**保留最终对象** |
+| complete 输给 delete/janitor | 条件 UPDATE 0 行且重查非 ready | 删除自己刚复制的最终对象，避免无主残留（3.7） |
 | relay 发 Kafka 失败 | relay | outbox 行保留，`attempts+1`，下轮重试；complete 早已成功 |
 | worker ffmpeg 失败 | worker | `attempts+1`，改回 `queued` + 插延迟 outbox（1m/5m/15m） |
 | worker 重试 3 次仍失败 | worker | 标 `failed`，插一条 DLQ outbox，原文件仍可 stream |

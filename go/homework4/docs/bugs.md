@@ -23,6 +23,56 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-08 complete 与 delete 竞态，R2 留下无主正式文件（跨系统无补偿）
+
+- **现象**：同一个 pending 文件，`complete` 和 `DELETE /files/:id` 并发。两边都不报错，但数据库行被删了，R2 里却多出一个正式文件，永远没人清理。
+
+  ```text
+  文件 42：incoming/1/42（临时）、files/1/42（正式）；数据库第 42 行 status=pending
+
+  complete：校验通过 → Copy incoming/1/42 → files/1/42   （R2 有正式文件，DB 仍 pending）
+  delete  ：读快照 status=pending → UPDATE 第 42 行为 deleted → 删 incoming/1/42
+  complete：UPDATE ... WHERE status='pending' → 命中 0 行 → 重查 ErrNotFound → 返回失败
+
+  最终：DB 无第 42 行；R2 仍有 files/1/42        ← 残留
+  ```
+
+  `complete` 对用户返回冲突/失败，`delete` 返回成功；日志里只有一次正常的 complete 失败，看不出有对象泄漏。
+
+- **影响**：R2 存储只增不减，按量计费；这个对象既不在数据库里，也不计入用户配额，成为黑账。头像的正式对象在**公开桶**，key 规则固定为 `avatars/{userID}/{fileID}`、ID 可猜，数据库删了记录后仍可能被直接访问（取决于桶策略）；私有桶的附件只是空间浪费。每次「上传完成与删除恰好重叠」漏一个，长期累积。
+
+- **原因**：`complete` 的最后一步是条件更新：
+
+  ```go
+  // repository/file.go
+  UPDATE files SET status='ready', ... WHERE id=? AND user_id=? AND status='pending'
+  ```
+
+  并发 delete 已把行改成 `deleted`（GORM 软删还会再过滤 `deleted_at IS NULL`），所以命中 0 行。此时 [service/file.go](../service/file.go) 的 `rows != 1` 分支只做一件事——重查是不是已经 `ready`（另一个 complete 赢了）；不是就返回失败，**不会删掉自己刚复制的正式文件**。代码默认「输给的是另一个 complete，final key 属于赢家，不能删」，但无法区分对手其实是 delete；delete 侧读到快照仍是 pending，也只删临时文件。根因是 `Copy`（改 R2）和 `UPDATE`（改数据库）跨两个系统，没有事务能包住，中间的失败没人补偿。
+
+  为什么不直接禁止删除 pending：pending 是用户取消/失败重试的唯一清理入口，也是 janitor 过期回收的对象；禁止后竞态只是换成「janitor vs complete」，而进程在复制后、改库前崩溃时根本没有任何对手，正式文件照样残留。问题不在某个入口，而在缺失补偿。
+
+- **解法**（3.7，待实现）：`rows != 1` 分支重查后按结果处理——`ready` 说明对手是另一个 complete，保留；其余（`ErrNotFound` 记录被删、或被 janitor 标成终态）没有记录会指向这个 key，删掉自己刚复制的 `FinalBucket/FinalKey`：
+
+  ```go
+  if rows != 1 {
+      if f2, e2 := s.files.FindByIDAndUser(ctx, file.ID, userID); e2 == nil &&
+          f2.Status == models.FileStatusReady {
+          return completeResult(f2), nil
+      }
+      _ = s.store.Delete(ctx, file.FinalBucket, file.FinalKey) // 清理无主正式对象
+      return nil, ErrInvalidStatus
+  }
+  ```
+
+  同时 `repository.DeleteIfUnused` 增加 `status IN ('pending','ready')` 条件，删除只作用于这两种正常状态。不变量：**数据库里没有的行，R2 里不能留下对应的 `files/`/`avatars/` 对象**。`err != nil` 分支已有同样的补偿，本次只补 0 行分支。
+
+  进程在复制后、改库前崩溃仍会残留，属于看门狗/生命周期清理范畴（R2 前缀过期规则或定期对账），不在 3.7 验收内。
+
+- **怎么提前发现**：单线程测试永远发现不了，必须真库并发交替跑 complete/delete（task 3.7 验收：`TestFileServiceCompleteDeleteRace` 或等价用例），断言「DB 无行时桶里没有 `files/`/`avatars/` 残留」。检查思路：凡是「改数据库 + 改 R2/Kafka/文件」的多步操作，问一句「中间失败或被杀，谁来收尾」；没有答案就按补偿处理。
+
+- **关联**：[service/file.go](../service/file.go) 的 `Complete`/`Delete`；[repository/file.go](../repository/file.go) 的 `CompleteIfPending`、`DeleteIfUnused`；`openspec/changes/add-file-upload/tasks.md` 的 3.7；上文「2026-12-08 并发 presign 绕过上传配额」中的跨系统/收尾讨论。
+
 ## 2026-12-08 并发 presign 绕过上传配额（check-then-act）
 
 - **现象**：同一个用户并发发起 presign，每个请求都读到相同的旧计数，都判断「没超」，然后全部插入。没有报错，接口全部返回成功并各给一个预签名 URL。
@@ -512,7 +562,7 @@ docker compose stop redis                                                       
 
 - **怎么提前发现**：按 [adversarial-checklist.md](adversarial-checklist.md) 的「生命周期」项做 probe：发一个限速的慢请求，在请求进行中 `kill -TERM`，断言在途请求完成且退出码为 0。普通单元测试覆盖不到，必须真起进程。演示脚本与二进制放在 `/tmp`，不入库；现已抽成 `internal/app/server.go` 的 `serve(ctx, srv, ln, ...)`，由 `internal/app/server_test.go` 覆盖取消与在途请求。
 
-- **关联**：[internal/app/server.go](../internal/app/server.go)、[internal/app/app.go](../internal/app/app.go)；[test-report.md](test-report.md) 第十四节 14.3；`openspec/changes/archive/2026-12-02-add-comments-and-production-baseline/` 任务 8.1。
+- **关联**：[internal/app/server.go](../internal/app/server.go)、[internal/app/app.go](../internal/app/app.go)；`TestDepsCloseStopsBackgroundGoroutines`、`TestDepsCloseTwiceNoPanic`（`internal/app`）；`openspec/changes/archive/2026-12-02-add-comments-and-production-baseline/` 任务 8.1。
 
 ## 2026-12-01 并发更新丢字段（lost update）
 

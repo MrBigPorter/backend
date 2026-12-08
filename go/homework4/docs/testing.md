@@ -310,7 +310,7 @@ head -c 1024 /tmp/sample-h264.mp4 > /tmp/truncated.mp4
 **并发**
 
 - 重复投递：`TestWorkerSkipsDuplicateMessage`；`ClaimJob` 0 行只提交 offset
-- 同时 complete：`TestFileServiceCompleteRaceLost`、`TestFileServiceCompleteVideoRaceLost`；0 行不删最终对象
+- 同时 complete：`TestFileServiceCompleteRaceLostToComplete`（对方已 ready，保留 final）、`...LostToDelete`（行被删，删掉自己复制的 final）、`...LostToJanitor`（行变 rejected，删除 final）、`TestFileServiceCompleteVideoRaceLostToDelete`（视频事务分支同样补偿）；真实 R2 复现记录见 `openspec/changes/add-file-upload/tasks.md` 第 13 组
 - 多 consumer：11 组 compose 起 2 个 worker，观察两个分区并行、同一 `file_id` 不被同时处理（`ClaimJob` 条件更新兜底）
 - 删除与转码竞争：转码中 `DELETE` 返回 409；ready 后删除清理原文件、`hls/` 前缀与转码行
 
