@@ -1,5 +1,5 @@
-// channel 七练：按 docs/concurrency-exercises.md 的题目自己实现。
-// 运行：go run ./chanlab 1（1~7 选一题）
+// channel 七练 + 1 个附加题：按 docs/concurrency-exercises.md 的题目自己实现。
+// 运行：go run ./chanlab 1（1~8 选一题）
 package main
 
 import (
@@ -10,7 +10,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Println("用法: go run ./chanlab <1-7>")
+		fmt.Println("用法: go run ./chanlab <1-8>")
 		return
 	}
 
@@ -29,8 +29,10 @@ func main() {
 		ex6()
 	case "7":
 		ex7()
+	case "8":
+		ex8()
 	default:
-		fmt.Println("题目编号只能是 1-7")
+		fmt.Println("题目编号只能是 1-8")
 	}
 }
 
@@ -248,4 +250,11 @@ func (q *Queue) Close(timeout time.Duration) bool {
 	//close(ch) 只说明「不会再送新任务」，不说明「任务都处理完了」
 	close(q.ch)
 	return waitDone(q.done, timeout)
+}
+
+// 第 8 题（附加）：可取消的定时清理循环（回看 homework4 的 runFileJanitor）。
+// 要求：见 docs/concurrency-exercises.md「第 8 题」。
+// 提示：需要 import "context"；骨架留给你自己写，不要照抄 homework4。
+func ex8() {
+	fmt.Println("第 8 题还没写：先看 docs/concurrency-exercises.md，再动手")
 }

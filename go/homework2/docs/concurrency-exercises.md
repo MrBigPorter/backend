@@ -1,12 +1,13 @@
-# channel 七练
+# channel 七练（+ 1 个附加题）
 
 目标：把 `pkg/logqueue` 用到的 channel 行为拆成 7 个最小实验，一次只验证一件事。
 做完这 7 题，logqueue 里不会有陌生的写法；第 6、7 题直接对应「关闭排空 + 超时」。
+第 8 题是附加题：把 homework4 的 `runFileJanitor` 循环（goroutine + ticker + ctx + select）默写一遍，不参与前 7 题。
 
 ## 规则
 
 - 代码写在 `chanlab/main.go`，每题一个 `exN()` 函数，替换掉里面的 `TODO(你)`。
-- 运行：`go run ./chanlab N`（N 是 1–7）。
+- 运行：`go run ./chanlab N`（N 是 1–8）。
 - 一次只做一题，跑出输出、确认现象后，再做下一题。
 - 做完把输出贴给助手，助手只 review 不代写。
 - 提示只给方向，不给完整代码；卡住了先描述「哪一行停住了」。
@@ -126,6 +127,32 @@
 
 **和 logqueue 的关系**：这就是 `pkg/logqueue` 的 `Queue` 去掉日志格式化后的最小版本；第 6 题的超时正好补进 `Close`。
 
+## 第 8 题（附加）：可取消的定时清理循环
+
+对应 homework4 任务 8.4 的 `runFileJanitor`。不抄源码，按下面的要求自己写 `ex8()`；写完再和 homework4 的版本对照。
+
+**要求**
+
+1. 建 `ctx, cancel := context.WithCancel(context.Background())`（记得 import `context`）。
+2. 起一个 goroutine 跑循环：
+   - `ticker := time.NewTicker(200 * time.Millisecond)`，`defer ticker.Stop()`；
+   - `for` 里 `select`：`<-ctx.Done()` 就打印「循环退出」并 `return`；`<-ticker.C` 就调用一次 `work(ctx)`。
+3. `work(ctx)` 模拟「一轮很慢的清理」：`select` 等 `time.After(2 * time.Second)` 打印「一轮完成」，或等 `<-ctx.Done()` 打印「本轮被取消」并返回 `ctx.Err()`。
+4. 主 goroutine 先 `time.Sleep(300 * time.Millisecond)`，再 `cancel()`，然后计时等循环 goroutine 退出（用 `done chan struct{}` 或 `sync.WaitGroup`），打印退出耗时。
+
+**观察**
+
+- 正常写对时：取消后应在毫秒级打印「本轮被取消」+「循环退出」，**不会**出现「一轮完成」；退出耗时远小于 2s。
+- 把 `work` 里等 `ctx.Done()` 的分支删掉（只留 `time.After`）再跑：退出耗时会变成约 2s——这就是 homework4 修复前的问题。
+- 把父 ctx 去掉、每轮用 `context.Background()` 再生一个：`cancel()` 将完全不起作用，循环永远不退出（记得手动 Ctrl+C）。
+
+**验收**
+
+- 能说出修复前后退出耗时分别是多少。
+- 能回答：`cancel()` 之后，是哪个 channel 让 `work` 提前返回的？
+
+**和 homework4 的关系**：`runFileJanitor` + `FileJanitor.RunOnce` 就是本题的正式版；区别只是正式版的 `work` 会查库和删除对象存储。
+
 ## 记录
 
 做完每題把运行输出和一句「我观察到了什么」贴到下面（或直接发给助手）。
@@ -143,3 +170,5 @@
 ### 第 6 题
 
 ### 第 7 题
+
+### 第 8 题（附加）
