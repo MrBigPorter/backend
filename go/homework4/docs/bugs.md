@@ -52,7 +52,7 @@
 
   为什么不直接禁止删除 pending：pending 是用户取消/失败重试的唯一清理入口，也是 janitor 过期回收的对象；禁止后竞态只是换成「janitor vs complete」，而进程在复制后、改库前崩溃时根本没有任何对手，正式文件照样残留。问题不在某个入口，而在缺失补偿。
 
-- **解法**（3.7，待实现）：`rows != 1` 分支重查后按结果处理——`ready` 说明对手是另一个 complete，保留；其余（`ErrNotFound` 记录被删、或被 janitor 标成终态）没有记录会指向这个 key，删掉自己刚复制的 `FinalBucket/FinalKey`：
+- **解法**（3.7，已实现，提交 `3c14957`）：`rows != 1` 分支重查后按结果处理——`ready` 说明对手是另一个 complete，保留；其余（`ErrNotFound` 记录被删、或被 janitor 标成终态）没有记录会指向这个 key，删掉自己刚复制的 `FinalBucket/FinalKey`：
 
   ```go
   if rows != 1 {
@@ -67,11 +67,57 @@
 
   同时 `repository.DeleteIfUnused` 增加 `status IN ('pending','ready')` 条件，删除只作用于这两种正常状态。不变量：**数据库里没有的行，R2 里不能留下对应的 `files/`/`avatars/` 对象**。`err != nil` 分支已有同样的补偿，本次只补 0 行分支。
 
+  2026-12-08 落地：`DeleteIfUnused` 条件已加，原失败用例 `TestFileRepositoryDeleteIfUnused/rejected_不可删` 转 PASS；迟到 complete 的三条分支（被删、被 janitor 置 rejected、对方已 ready）全部通过。
+
   进程在复制后、改库前崩溃仍会残留，属于看门狗/生命周期清理范畴（R2 前缀过期规则或定期对账），不在 3.7 验收内。
 
-- **怎么提前发现**：单线程测试永远发现不了，必须真库并发交替跑 complete/delete（task 3.7 验收：`TestFileServiceCompleteDeleteRace` 或等价用例），断言「DB 无行时桶里没有 `files/`/`avatars/` 残留」。检查思路：凡是「改数据库 + 改 R2/Kafka/文件」的多步操作，问一句「中间失败或被杀，谁来收尾」；没有答案就按补偿处理。
+- **怎么提前发现**：单线程测试永远发现不了，必须真库并发交替跑 complete/delete。task 3.7 的验收用例：`TestFileServiceCompleteRaceLostToDelete`、`TestFileServiceCompleteRaceLostToJanitor`、`TestFileServiceCompleteRaceLostToComplete`、`TestFileRepositoryDeleteIfUnused/rejected_不可删`，断言「DB 无行时桶里没有 `files/`/`avatars/` 残留」。检查思路：凡是「改数据库 + 改 R2/Kafka/文件」的多步操作，问一句「中间失败或被杀，谁来收尾」；没有答案就按补偿处理。
 
 - **关联**：[service/file.go](../service/file.go) 的 `Complete`/`Delete`；[repository/file.go](../repository/file.go) 的 `CompleteIfPending`、`DeleteIfUnused`；`openspec/changes/add-file-upload/tasks.md` 的 3.7；上文「2026-12-08 并发 presign 绕过上传配额」中的跨系统/收尾讨论。
+
+## 2026-12-08 janitor 领取与标记分两步，两个实例会重复处理同一批 pending（锁只在事务内有效）
+
+- **现象**：两个 janitor 同时跑 `RunOnce`，同一批过期 pending 被两边都领到；`incoming/` 对象被删两次（R2 幂等，不报错），`RejectIfPending` 只有一方更新成功，另一方逐行打「标记过期上传失败」告警，`cleaned` 计数也只算到一次。没有用户可见错误，测试里也只表现为日志噪音和计数偏小。
+
+  ```text
+  janitor A：SELECT ... FOR UPDATE SKIP LOCKED → 领到 [7,8,9]（语句结束，锁释放）
+  janitor B：SELECT ... FOR UPDATE SKIP LOCKED → 同样领到 [7,8,9]
+  A：Delete incoming/7..9；RejectIfPending(7/8/9) → 9 行
+  B：Delete incoming/7..9（重复）；RejectIfPending(7/8/9) → 0 行，逐行告警
+  ```
+
+- **影响**：重复删除对象浪费 R2 请求与费用；`cleaned` 返回值偏小，监控看不出实际清理量；每轮刷一批无意义的「标记失败」日志，掩盖真正的失败。单行处理本身不会把 `complete` 抢走的文件误标（条件更新会返回 0），所以没有数据错误，但批量领取失去意义，扩容多个 janitor 只会放大重复。
+
+- **原因**：[repository/file.go](../repository/file.go) 的旧 `ClaimExpiredPending` 只有一条 `SELECT ... FOR UPDATE SKIP LOCKED`，没有事务包裹：
+
+  ```go
+  // 旧实现：单条 SELECT，语句结束锁就释放
+  err := r.db.WithContext(ctx).
+      Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+      Where("status = ? AND expires_at <= ?", pending, now).
+      Find(&files).Error
+  ```
+
+  PostgreSQL 的行锁只在事务内有效，自动提交模式下 `SELECT` 一结束锁就没了，所以 `SKIP LOCKED` 只对「同一瞬间正在执行 SELECT 的另一方」生效，对随后逐行 `RejectIfPending` 的一方完全不设防。领取与标记是两次独立写操作，中间没有原子性。
+
+- **解法**（3.8，已实现，提交 `3c02061`）：把领取与标记收进同一个事务——`SELECT ... FOR UPDATE SKIP LOCKED` 选行后，立即在**同一事务**里批量 `UPDATE ... SET status='rejected', expires_at=NULL WHERE id IN (...)`，提交前锁不释放，另一个 janitor 的 `SKIP LOCKED` 会直接跳过这些行；`janitor.RunOnce` 改为只删除已领取行的 `incoming/` 对象，不再逐行调用 `RejectIfPending`。
+
+  ```go
+  err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+      tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+          Where("status = ? AND expires_at IS NOT NULL AND expires_at <= ?", pending, now).
+          Order("expires_at,id").Limit(limit).Find(&files)
+      return tx.Model(&models.File{}).Where("id IN ?", ids).Updates(map[string]any{
+          "status": rejected, "expires_at": nil,
+      }).Error
+  })
+  ```
+
+  不变量：**被领取的行在提交时已经是 `rejected`，别的 janitor 不可能再领到同一行**。
+
+- **怎么提前发现**：`TestFileRepositoryClaimExpiredPending` 断言领取后行已是 `rejected`、`expires_at` 清零，且第二次领取为空；`TestFileRepositoryClaimExpiredPendingConcurrent` 用两个 goroutine 各循环领取 20 行，断言每个 ID 只出现一次、最终全部 `rejected`；`TestFileJanitorRunOnceCleansExpiredPending` 断言每行只删一次对象。旧实现下并发用例会稳定失败（行不被标记，反复领到）。原则：看到 `FOR UPDATE`/`SKIP LOCKED` 先问一句「这条语句在事务里吗」，不在事务里就只是一次性快照锁。
+
+- **关联**：[repository/file.go](../repository/file.go) 的 `ClaimExpiredPending`；[service/janitor.go](../service/janitor.go) 的 `RunOnce`；[repository/file_test.go](../repository/file_test.go)、[service/janitor_test.go](../service/janitor_test.go)；`openspec/changes/add-file-upload/tasks.md` 的 3.8；上文 3.6/3.7 条目。
 
 ## 2026-12-08 并发 presign 绕过上传配额（check-then-act）
 
