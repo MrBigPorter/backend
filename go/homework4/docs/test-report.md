@@ -322,12 +322,12 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 | TC-UPL-025 | 图片 complete | 对象已上传 | 合法图片、重复 complete | 转 ready；重复幂等 | `TestFileServiceCompleteImage`、`TestFileServiceCompleteIdempotent` | PASS | PASS |
 | TC-UPL-026 | complete 状态与对象校验 | 文件 rejected/deleted/过期/对象不存在 | 调用 complete | 对应 `ErrInvalidStatus`/`ErrExpired`/对象不存在；不转 ready | `TestFileServiceCompleteInvalidStatus`、`TestFileServiceCompleteExpired`、`TestFileServiceCompleteObjectMissing` | PASS | PASS |
 | TC-UPL-027 | complete 大小校验 | 声明/实际大小不同 | 实际 0、超类型上限、超声明值 | 拒绝，不转 ready | `TestFileServiceCompleteSize` | PASS | PASS |
-| TC-UPL-028 | complete 类型校验 | Content-Type/魔法字节不符 | 调用 complete | 拒绝并返回类型错误 | `TestFileServiceCompleteContentTypeMismatch`、`TestFileServiceCompleteMagicMismatch` | PASS | PASS |
+| TC-UPL-028 | complete 类型校验 | Content-Type/魔法字节不符 | 调用 complete；m4a 冒充 mp4、HEIC 冒充 png | 拒绝并返回类型错误；后者 415、不入队、不复制正式对象 | `TestFileServiceCompleteContentTypeMismatch`、`TestFileServiceCompleteMagicMismatch`、`TestFileServiceCompleteRejectsAudioOnlyContainer`（5.9） | PASS | PASS |
 | TC-UPL-029 | 图片尺寸上限 | 头像 2048×2048、图片 9000×1 | 调用 complete | 超限拒绝 | `TestFileServiceCompleteImageDimension` | PASS | PASS |
 | TC-UPL-030 | complete 复制/数据库失败 | 注入存储/数据库错误 | 复制失败、数据库失败 | 回滚；源对象清理；不转 ready | `TestFileServiceCompleteCopyFailure`、`TestFileServiceCompleteDBFailureRollback` | PASS | PASS |
 | TC-UPL-031 | complete 竞态 | 并发 complete/delete/janitor | 三个竞态场景 | 按赢家结果保留或补偿；不留下孤儿 final | `TestFileServiceCompleteRaceLostToComplete`、`TestFileServiceCompleteRaceLostToDelete`、`TestFileServiceCompleteRaceLostToJanitor` | PASS | PASS |
 | TC-UPL-032 | complete 非本人 | 他人文件 | 调用 complete | 返回不存在/无权，不转 ready | `TestFileServiceCompleteNotOwner` | PASS | PASS |
-| TC-UPL-033 | MIME 检测 | 各类文件头 | jpeg/png/webp/mp4/webm/pdf/zip/空 zip/分卷 zip/html/svg | 识别正确；html/svg 不当作图片 | `TestDetectMIME` | PASS | PASS |
+| TC-UPL-033 | MIME 检测 | 各类文件头 | jpeg/png/webp/mp4(isom/mp42/avc1)/m4a/m4b/HEIC/AVIF/未知 brand/webm/pdf/zip/空 zip/分卷 zip/html/svg | 按 major brand 区分：m4a→`audio/mp4`、HEIC→`image/heic`、AVIF→`image/avif`；未知 brand 仍按视频；html/svg 不当作图片 | `TestDetectMIME`（5.9） | PASS | PASS |
 | TC-UPL-034 | 视频 complete 入队 | 视频对象已上传 | 调用 complete | 同事务写 `video_transcodes` 与 outbox；数据库失败回滚 | `TestFileServiceCompleteVideoEnqueues`、`TestFileServiceCompleteVideoDBFailure`、`TestFileServiceCompleteVideoRaceLostToDelete` | PASS | PASS |
 | TC-UPL-035 | HLS manifest 读取与改写 | 视频 ready 且有 manifest | 正常 manifest、各状态、非法行、读取/签名失败 | 只改写 `seg_NNNNN.ts`；拒绝绝对 URL/`../`/`URI=`；失败明确报错 | `TestFileServiceHLSManifest`、`TestFileServiceHLSManifestStatus`、`TestFileServiceHLSManifestRejectsIllegalLines`、`TestFileServiceHLSManifestFailures` | PASS | PASS |
 | TC-UPL-036 | HEAD 重试 | 对象暂时 404/5xx/取消 | 调用 `headWithRetry` | 404 重试后成功；5xx 立即返回；取消中止 | `TestHeadWithRetry` | PASS | PASS |
@@ -438,7 +438,7 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 - 3.7：已于 2026-12-08 修复并针对性复测通过（见 §9），不在缺口清单内。
 - 3.8：已完成（工作区）：`ClaimExpiredPending` 在单事务里完成 `FOR UPDATE SKIP LOCKED` 与置 `rejected`，`janitor.RunOnce` 只删对象；验证用例已通过，tasks.md 已勾选。
 - 5.8：预签名 PUT 未约束实际字节数，绕过 complete 可超配额上传。
-- 5.9：MP4 探测只看 `ftyp`，分不出 m4a/HEIC/AVIF 等无视频流容器。
+- 5.9：已于 2026-12-08 修复并针对性复测通过（见 §10），不在缺口清单内。
 - 5.11：`GetObject` 未走 `mapS3Error`，`r2_test.go` 缺 404/5xx/超时用例。
 - 6.6：`respondInternal` 未记录 `request_id`/`user_id`，访问日志也没有 `user_id`。
 - 8.4：janitor 的在途轮次不随停机取消，SIGTERM 后要等一轮结束。
@@ -867,3 +867,34 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 | `TestFileServiceCompleteRaceLostToComplete` | PASS | 对方已 ready，保留 final 对象 |
 
 结论：3.7 的验收用例全部通过，仓库自动测试的已知红项清零。因为未重跑全量，本报告不把「全量 0 失败」当作结论；等 13.7 收尾重跑全量时，再用新日志整体替换 §2/§3 并删除本节。
+
+## 10. 5.9 修复后复测（16:56）
+
+与 §9 同样的口径：报告主体仍是 16:29 全量，本节只记录 5.9 修复后的针对性复测，不改统计块。
+
+修复内容：`detectMIME` 在 `ftyp` 之后读取 major brand（文件偏移 8–12），`M4A `/`M4B `/`M4P ` 返回 `audio/mp4`，`heic`/`heix`/`heim`/`heis`/`hevc`/`hevx`/`mif1` 返回 `image/heic`，`avif`/`avis` 返回 `image/avif`；未知 brand 仍返回 `video/mp4`，避免误伤 3gp 等合法容器。complete 侧不需要新错误码：探测结果与声明的 `Content-Type` 不一致即 415（`error_code=magic`）。
+
+复测命令与日志：
+
+```bash
+go test ./service \
+  -run 'TestDetectMIME|TestFileServiceCompleteRejectsAudioOnlyContainer|TestFileServiceCompleteVideoEnqueues|TestFileServiceCompleteMagicMismatch' \
+  -race -count=1 -v
+# 日志 /tmp/h4-59-20261208-165632.log
+```
+
+结果 `ok`（退出码 0），关键用例：
+
+| 用例 | 结果 | 说明 |
+|---|---|---|
+| `TestDetectMIME/m4a`、`/m4b` | PASS | `audio/mp4`，不再当视频 |
+| `TestDetectMIME/heic`、`/heix` | PASS | `image/heic` |
+| `TestDetectMIME/avif` | PASS | `image/avif` |
+| `TestDetectMIME/mp4_isom`、`/mp4_mp42`、`/mp4_avc1` | PASS | 常见视频 brand 仍为 `video/mp4` |
+| `TestDetectMIME/unknown_brand_3gp4` | PASS | 未知 brand 保持旧行为，不误伤 |
+| `TestFileServiceCompleteRejectsAudioOnlyContainer/m4a_冒充_mp4` | PASS | 415、不入队、不复制正式对象、`error_code=magic` |
+| `TestFileServiceCompleteRejectsAudioOnlyContainer/heic_冒充_png` | PASS | 415、不复制正式对象 |
+| `TestFileServiceCompleteVideoEnqueues` | PASS | 正常 mp4 仍入队，未收紧误伤 |
+| `TestFileServiceCompleteMagicMismatch` | PASS | 原有伪装类型路径不变 |
+
+另跑 `go test ./service -race -count=1` 整包通过（4.130s）。结论：5.9 的目标用例全绿；同样等 13.7 全量重跑时把本节并入主体后删除。

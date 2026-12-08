@@ -23,6 +23,53 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-08 只认 ftyp 就判视频，m4a/HEIC 混进转码队列
+
+- **现象**：上传一个 m4a（纯音频）并声明 `video/mp4`：presign 和 PUT 的 Content-Type 都是 `video/mp4`，HEAD 返回的类型也一致，`detectMIME` 看到 offset 4 的 `ftyp` 就返回 `video/mp4`，complete 返回 200 并把任务写进 `video_transcodes`。worker 下载后 ffprobe 发现没有视频流：
+
+  ```text
+  msg=开始转码任务 job_id=7 file_id=42 attempt=1
+  msg=转码失败，安排重试 ... error_code=no_video_stream backoff=1s
+  ... attempt=3 → 进入终态
+  ```
+
+  用户等了 3 次重试才拿到失败，文件从头到尾不可能是视频。
+
+- **影响**：纯音频（m4a/m4b）、图片（HEIC/AVIF）都能走完整条上传链路并占用转码队列；每次都消耗下载、ffprobe、重试与磁盘，最终落到 `failed` 并污染 DLQ 统计。由于错误码是 `no_video_stream`，排查时看起来像「视频损坏」，掩盖了真正原因（上传类型判断错误）。
+
+- **原因**：`ftyp` 是 ISO-BMFF 容器的公共 box，MP4、M4A、HEIC、AVIF 都有；真正区分格式的是 `ftyp` 之后的 4 字节 major brand（文件偏移 8–12）。旧实现只检查前 8 字节：
+
+  ```go
+  // service/file.go（旧）
+  if len(prefix) >= 12 && string(prefix[4:8]) == "ftyp" {
+      return "video/mp4"
+  }
+  ```
+
+  校验链路上另外两道检查（HEAD 的 `Content-Type`、声明的 `Content-Type`）都只证明「客户端说是 mp4」，不证明「里面有视频流」，所以三道检查全部放行。
+
+- **解法**（5.9，已实现，提交 `99370a7`）：读 major brand 分流，`M4A `/`M4B `/`M4P ` → `audio/mp4`，`heic`/`heix`/`heim`/`heis`/`hevc`/`hevx`/`mif1` → `image/heic`，`avif`/`avis` → `image/avif`；未知 brand 仍按 `video/mp4`，避免误伤 3gp 等合法容器。complete 侧不改协议：探测结果与声明不一致就走已有的 415（`error_code=magic`），任务不会入队。
+
+  ```go
+  if len(prefix) >= 12 && string(prefix[4:8]) == "ftyp" {
+      switch string(prefix[8:12]) {
+      case "M4A ", "M4B ", "M4P ":
+          return "audio/mp4"
+      case "heic", "heix", "heim", "heis", "hevc", "hevx", "mif1":
+          return "image/heic"
+      case "avif", "avis":
+          return "image/avif"
+      }
+      return "video/mp4"
+  }
+  ```
+
+  不变量：**入队前，容器 brand 必须与「有视频流」一致**；不能把判断推给下游 ffprobe。
+
+- **怎么提前发现**：`TestDetectMIME` 增加了 m4a/m4b/HEIC/heix/AVIF 与 mp42/avc1/未知 brand 的样本；`TestFileServiceCompleteRejectsAudioOnlyContainer` 在 complete 层断言 m4a 冒充 mp4、HEIC 冒充 png 都返回 415、`error_code=magic`、不写转码行、不复制正式对象。原则：**容器魔数只能证明「是这类容器」，不能证明「有需要的流」**；凡是靠下游解析器（ffprobe/ffmpeg、图片解码器）才能发现的问题，尽量在入口用同一维度先挡，否则错误会晚到、且分类失真。
+
+- **关联**：[service/file.go](../service/file.go) 的 `detectMIME`、`Complete`；[service/file_test.go](../service/file_test.go) 的 `TestDetectMIME`、`TestFileServiceCompleteRejectsAudioOnlyContainer`；`openspec/changes/add-file-upload/tasks.md` 的 5.9；[test-report.md](test-report.md) §10。
+
 ## 2026-12-08 complete 与 delete 竞态，R2 留下无主正式文件（跨系统无补偿）
 
 - **现象**：同一个 pending 文件，`complete` 和 `DELETE /files/:id` 并发。两边都不报错，但数据库行被删了，R2 里却多出一个正式文件，永远没人清理。
