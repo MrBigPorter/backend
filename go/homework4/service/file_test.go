@@ -484,8 +484,8 @@ func (r *fakeFileRepo) CountPending(_ context.Context, userID uint) (int64, erro
 	return r.pendingCounts[userID], nil
 }
 
-// ClaimExpiredPending 从内存行里挑出过期 pending，按 (expires_at, id) 排序后截到 limit。
-// 只记录参数、不真正加锁：测试关心的是 janitor 怎么用结果，不是 SQL 行为。
+// ClaimExpiredPending 模拟 3.8 的原子领取：挑出过期 pending 的同时标 rejected、
+// 清 expires_at，返回的行不会再被下一轮领到。并发互斥由仓储测试覆盖。
 func (r *fakeFileRepo) ClaimExpiredPending(_ context.Context, now time.Time, limit int) ([]models.File, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -493,6 +493,10 @@ func (r *fakeFileRepo) ClaimExpiredPending(_ context.Context, now time.Time, lim
 	r.claimLimit = limit
 	if r.claimErr != nil {
 		return nil, r.claimErr
+	}
+	// 模拟事务内的批量 UPDATE 失败：整批不返回，也不标状态。
+	if r.updateErr != nil {
+		return nil, r.updateErr
 	}
 
 	files := make([]models.File, 0, len(r.stored))
@@ -502,6 +506,7 @@ func (r *fakeFileRepo) ClaimExpiredPending(_ context.Context, now time.Time, lim
 		}
 		files = append(files, f)
 	}
+	// 先排序、再截断，最后才标记：标记会清空 expires_at，不能提前做。
 	sort.Slice(files, func(i, j int) bool {
 		if !files[i].ExpiresAt.Equal(*files[j].ExpiresAt) {
 			return files[i].ExpiresAt.Before(*files[j].ExpiresAt)
@@ -510,6 +515,11 @@ func (r *fakeFileRepo) ClaimExpiredPending(_ context.Context, now time.Time, lim
 	})
 	if limit > 0 && len(files) > limit {
 		files = files[:limit]
+	}
+	for _, f := range files {
+		f.Status = models.FileStatusRejected
+		f.ExpiresAt = nil
+		r.stored[f.ID] = f
 	}
 	return files, nil
 }

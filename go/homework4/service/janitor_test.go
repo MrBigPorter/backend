@@ -161,14 +161,14 @@ func TestFileJanitorRejectFailureDoesNotCount(t *testing.T) {
 	j := newTestJanitor(repo, store, 100)
 
 	cleaned, err := j.RunOnce(context.Background(), now)
-	if err != nil {
-		t.Fatalf("RunOnce: %v", err)
+	if err == nil {
+		t.Fatal("RunOnce error = nil, want claim/mark error")
 	}
-	// 条件更新失败只告警、继续处理下一行；没标记成功就不计数。
+	// 3.8：标记在领取事务里；事务失败整批不返回，也不删任何对象。
 	if cleaned != 0 {
 		t.Fatalf("cleaned = %d, want 0", cleaned)
 	}
-	if len(store.deleteCalls) != 2 {
-		t.Fatalf("delete calls = %d, want 2", len(store.deleteCalls))
+	if len(store.deleteCalls) != 0 {
+		t.Fatalf("delete calls = %d, want 0", len(store.deleteCalls))
 	}
 }

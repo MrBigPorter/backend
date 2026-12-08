@@ -471,33 +471,98 @@ func TestFileRepositoryClaimExpiredPending(t *testing.T) {
 	mustCreateFile(t, conn, alice.ID, withFileExpiresAt(now.Add(-time.Minute)), withFileStatus(models.FileStatusRejected))
 	bobExpired := mustCreateFile(t, conn, bob.ID, withFileExpiresAt(now.Add(-time.Minute)))
 
-	claimed, err := repo.ClaimExpiredPending(context.Background(), now, 10)
+	// 3.8：领取在同一个事务里完成查询与标记，返回的行已经不能再次领取。
+	first, err := repo.ClaimExpiredPending(context.Background(), now, 2)
 	if err != nil {
 		t.Fatalf("ClaimExpiredPending 失败: %v", err)
 	}
-	got := map[uint]bool{}
-	for _, file := range claimed {
-		got[file.ID] = true
-		if file.Status != models.FileStatusPending {
-			t.Fatalf("领取到非 pending 文件: %+v", file)
+	if len(first) != 2 {
+		t.Fatalf("limit=2 领取 %d 条, 期望 2 条: %+v", len(first), first)
+	}
+	if first[0].ID != old.ID || first[1].ID != recent.ID {
+		t.Fatalf("领取顺序 = [%d %d], 期望 [%d %d]（按 expires_at,id）",
+			first[0].ID, first[1].ID, old.ID, recent.ID)
+	}
+	for _, f := range first {
+		row := mustFindFile(t, conn, f.ID)
+		if row.Status != models.FileStatusRejected {
+			t.Fatalf("文件 %d 领取后 status = %q, 期望 rejected", f.ID, row.Status)
 		}
-	}
-	expected := map[uint]bool{old.ID: true, recent.ID: true, bobExpired.ID: true}
-	if len(claimed) != len(expected) {
-		t.Fatalf("领取 %d 条, 期望 %d 条: %+v", len(claimed), len(expected), claimed)
-	}
-	for id := range expected {
-		if !got[id] {
-			t.Fatalf("没有领取到过期文件 %d", id)
+		if row.ExpiresAt != nil {
+			t.Fatalf("文件 %d 领取后 expires_at = %v, 期望 NULL", f.ID, row.ExpiresAt)
 		}
 	}
 
-	limited, err := repo.ClaimExpiredPending(context.Background(), now, 1)
+	// 已标记的行不能再被任何实例领走。
+	second, err := repo.ClaimExpiredPending(context.Background(), now, 10)
 	if err != nil {
-		t.Fatalf("限量 ClaimExpiredPending 失败: %v", err)
+		t.Fatalf("第二次 ClaimExpiredPending 失败: %v", err)
 	}
-	if len(limited) != 1 {
-		t.Fatalf("limit=1 领取 %d 条, 期望 1 条", len(limited))
+	if len(second) != 1 || second[0].ID != bobExpired.ID {
+		t.Fatalf("第二次领取 = %+v, 期望只剩 bob 的 %d", second, bobExpired.ID)
+	}
+
+	third, err := repo.ClaimExpiredPending(context.Background(), now, 10)
+	if err != nil {
+		t.Fatalf("第三次 ClaimExpiredPending 失败: %v", err)
+	}
+	if len(third) != 0 {
+		t.Fatalf("第三次领取 %d 条, 期望 0 条: %+v", len(third), third)
+	}
+}
+
+// 3.8：两个实例同时领取，同一行只能被其中一个拿到。
+func TestFileRepositoryClaimExpiredPendingConcurrent(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewFileRepository(conn)
+
+	alice := createUser(t, conn, "claim-concurrent-alice")
+	expired := time.Now().Add(-time.Minute)
+
+	const total = 20
+	expected := map[uint]bool{}
+	for i := 0; i < total; i++ {
+		f := mustCreateFile(t, conn, alice.ID, withFileExpiresAt(expired))
+		expected[f.ID] = true
+	}
+
+	claimed := map[uint]int{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for round := 0; round < total; round++ {
+				files, err := repo.ClaimExpiredPending(context.Background(), time.Now(), 5)
+				if err != nil {
+					t.Errorf("ClaimExpiredPending: %v", err)
+					return
+				}
+				if len(files) == 0 {
+					return
+				}
+				mu.Lock()
+				for _, f := range files {
+					claimed[f.ID]++
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if len(claimed) != total {
+		t.Fatalf("领取到 %d 条, 期望 %d 条", len(claimed), total)
+	}
+	for id := range expected {
+		if claimed[id] != 1 {
+			t.Fatalf("文件 %d 被领取 %d 次, 期望 1 次", id, claimed[id])
+		}
+		row := mustFindFile(t, conn, id)
+		if row.Status != models.FileStatusRejected {
+			t.Fatalf("文件 %d status = %q, 期望 rejected", id, row.Status)
+		}
 	}
 }
 

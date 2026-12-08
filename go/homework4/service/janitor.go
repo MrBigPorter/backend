@@ -41,13 +41,7 @@ func (j *FileJanitor) RunOnce(ctx context.Context, now time.Time) (int, error) {
 		if err := j.store.Delete(ctx, j.bucket, f.IncomingKey); err != nil {
 			j.log.Warn("删除暂存对象失败", "file_id", f.ID, "err", err)
 		}
-		// 条件更新：期间被 complete 抢走的行返回 0，不动它。
-		n, err := j.files.RejectIfPending(ctx, f.ID)
-		if err != nil {
-			j.log.Warn("标记过期上传失败", "file_id", f.ID, "err", err)
-			continue
-		}
-		cleaned += int(n)
+		cleaned++
 	}
 	return cleaned, nil
 }

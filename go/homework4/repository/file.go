@@ -299,13 +299,26 @@ func (r *fileRepository) CountPending(ctx context.Context, userID uint) (int64, 
 // 锁只在事务内有效，调用方需要把后续“删对象 + 标 rejected”放在同一事务里。
 func (r *fileRepository) ClaimExpiredPending(ctx context.Context, now time.Time, limit int) ([]models.File, error) {
 	files := make([]models.File, 0, limit)
-
-	err := r.db.WithContext(ctx).
-		Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-		Where("status = ? AND expires_at IS NOT NULL AND expires_at <= ?", models.FileStatusPending, now).
-		Order("expires_at,id").
-		Limit(limit).Find(&files).Error
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			Where("status = ? AND expires_at IS NOT NULL AND expires_at <= ?", models.FileStatusPending, now).
+			Order("expires_at,id").Limit(limit).Find(&files).Error; err != nil {
+			return err
+		}
+		if len(files) == 0 {
+			return nil
+		}
+		ids := make([]uint, len(files))
+		for i, f := range files {
+			ids[i] = f.ID
+		}
+		return tx.Model(&models.File{}).Where("id IN ?", ids).Updates(map[string]any{
+			"status":     models.FileStatusRejected,
+			"expires_at": nil,
+		}).Error
+	})
 	return files, err
+
 }
 
 // CreateOutbox 写入一条事务性发件箱记录。
