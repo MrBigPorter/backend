@@ -106,8 +106,8 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 ### 3.4 影响与处理
 
 - 影响：状态为 `rejected` 的文件记录可能被清理逻辑误删，违反文件生命周期约束。
-- 本次处理：未修复。没有为了全绿修改产品代码或删除测试。
-- 修复归属：3.7，产品代码由用户编写。
+- 本次处理：报告中保留修复前的失败证据作为基线；3.7 已于同日修复并针对性复测通过，见 §9。
+- 修复内容：`DeleteIfUnused` 增加 `status IN ('pending','ready')`，产品代码由用户编写。
 
 ## 4. 按功能场景的用例
 
@@ -433,9 +433,9 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 
 ### 5.3 代码缺口（不是测试项）
 
-以下任务在 `openspec/changes/add-file-upload/tasks.md` 中仍未勾选。它们属于产品代码没实现，和「测没测」无关；跑测试不会让它们消失，本报告不把它们判定为通过。
+以下任务在 `openspec/changes/add-file-upload/tasks.md` 中仍未勾选（3.7、3.8 已完成，见括号与 §9）。它们属于产品代码没实现，和「测没测」无关；跑测试不会让它们消失，本报告不把它们判定为通过。
 
-- 3.7：`DeleteIfUnused` 缺 `status IN ('pending','ready')`，对应本次唯一红项。complete 发现行已删/被 janitor 处理后删除自己复制的最终对象（`service/file.go` 工作区改动），但这不修复仓储条件。
+- 3.7：已于 2026-12-08 修复并针对性复测通过（见 §9），不在缺口清单内。
 - 3.8：已完成（工作区）：`ClaimExpiredPending` 在单事务里完成 `FOR UPDATE SKIP LOCKED` 与置 `rejected`，`janitor.RunOnce` 只删对象；验证用例已通过，tasks.md 已勾选。
 - 5.8：预签名 PUT 未约束实际字节数，绕过 complete 可超配额上传。
 - 5.9：MP4 探测只看 `ftyp`，分不出 m4a/HEIC/AVIF 等无视频流容器。
@@ -835,3 +835,35 @@ id=14 attempts=3 published=t
 ```
 
 `last_error` 仍保留最后一次失败原因（成功发布后不清空），排查时需结合 `published_at` 判断。relay 日志 `/tmp/h4-dlq2-relay.log` 第 75/78/81 行是三次 `attempts+1`，第 84 行是 `published_at=now()`。结论：API 路径不依赖 Kafka，Kafka 故障只影响异步转码的启动时间，恢复后 outbox 自动补发。
+
+## 9. 3.7 修复后复测（16:50）
+
+第 1–4、7.1 节仍以 16:29 的全量为基线，那次运行时 3.7 未修，所以 §3 的失败记录和 §2 的 `2 FAIL` 保持原样。3.7 修复后只做了针对性复测，**没有重跑全量**，因此统计块不更新。
+
+修复内容：`repository.DeleteIfUnused` 增加 `status IN ('pending','ready')`，`rejected` 行不再被用户 DELETE 改写；`DeletedAt` 已置的行仍走「重复删除幂等」，`queued`/`processing` 仍由 `NOT EXISTS` 子查询挡住。
+
+复测命令与日志：
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  go test ./repository -run 'TestFileRepositoryDeleteIfUnused|TestFileRepositoryDeleteFile' -race -count=1 -v
+# 日志 /tmp/h4-37-repo-20261208-165010.log
+
+TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  go test ./service -run 'Delete|CompleteRace' -race -count=1 -v
+# 日志 /tmp/h4-37-svc-20261208-165010.log
+```
+
+两包均 `ok`（退出码 0），关键结果：
+
+| 用例 | 结果 | 说明 |
+|---|---|---|
+| `TestFileRepositoryDeleteIfUnused/rejected_不可删` | PASS | 原失败项，`rows = 0` |
+| `TestFileRepositoryDeleteIfUnused/pending_未绑定可删` | PASS | 正常删除路径未被收紧误伤 |
+| `TestFileRepositoryDeleteFile/重复删除幂等` | PASS | `deleted` 行仍返回 nil |
+| `TestFileRepositoryDeleteFile/并发删除只删一次` | PASS | 竞争下只产生一次更新 |
+| `TestFileServiceCompleteRaceLostToDelete` | PASS | 迟到 complete 发现行已删，删除自己复制的 final 对象 |
+| `TestFileServiceCompleteRaceLostToJanitor` | PASS | 迟到 complete 发现行已 rejected，同上 |
+| `TestFileServiceCompleteRaceLostToComplete` | PASS | 对方已 ready，保留 final 对象 |
+
+结论：3.7 的验收用例全部通过，仓库自动测试的已知红项清零。因为未重跑全量，本报告不把「全量 0 失败」当作结论；等 13.7 收尾重跑全量时，再用新日志整体替换 §2/§3 并删除本节。

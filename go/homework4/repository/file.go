@@ -237,6 +237,7 @@ func (r *fileRepository) DeleteIfUnused(ctx context.Context, id, userID uint) (i
 		Where("attached_at IS NULL").
 		// 转码排队的和正在跑的都算“进行中”，删了源文件会让 worker 失败。
 		Where("NOT EXISTS (SELECT 1 FROM video_transcodes WHERE file_id = files.id  AND status IN ?)", []string{models.TranscodeStatusQueued, models.TranscodeStatusProcessing}).
+		Where("status IN ?", []string{models.FileStatusPending, models.FileStatusReady}).
 		Updates(map[string]any{
 			"status":     models.FileStatusDeleted,
 			"deleted_at": time.Now(),
