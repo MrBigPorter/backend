@@ -104,6 +104,7 @@ func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 	engine := router.New(
 		router.Handlers{
 			Auth:    handlers.NewAuthHandler(svc),
+			User:    handlers.NewUserHandler(svc),
 			Post:    handlers.NewPostHandler(postSvc),
 			Comment: handlers.NewCommentHandler(commentSvc),
 			Health:  handlers.NewHealthHandler(sqlDB),

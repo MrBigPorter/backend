@@ -121,6 +121,8 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 	userRepo := repository.NewUserRepository(dbConn)
 	authSvc := service.NewAuthService(userRepo, cfg.JWTSecret)
 	authHandler := handlers.NewAuthHandler(authSvc)
+	// 用户资料接口与登录注册共用同一个 AuthService。
+	userHandler := handlers.NewUserHandler(authSvc)
 
 	postRepo := repository.NewPostRepository(dbConn)
 	postSvc := service.NewPostService(postRepo).
@@ -215,6 +217,7 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 			Comment: commentHandler,
 			Upload:  uploadHandler,
 			Health:  healthHandler,
+			User:    userHandler,
 		},
 		dbConn,
 		cfg.JWTSecret,

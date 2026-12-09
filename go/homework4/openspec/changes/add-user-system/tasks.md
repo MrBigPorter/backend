@@ -24,11 +24,11 @@
 
 ## 3. 个人资料、改密与角色
 
-- [ ] 3.1 新增 `service/user.go` 的 `GetProfile` 与 `UpdateProfile`：昵称 trim、1–50 rune、拒绝 NUL/控制字符、只写 nickname；可选 `avatar_file_id` 委托绑定流程。验证：表驱动测试覆盖 1/50/51 rune、空白、控制字符、重复昵称、伪造 role/email。
-- [ ] 3.2 `service/user.go` 的 `ChangePassword`：校验 6–72 字节、bcrypt 比对旧密码、条件 UPDATE、`token_version+1`、`password_updated_at`。验证：单测覆盖旧密码错、新密码边界；50 轮并发改密测试断言最多一个成功且版本只加一次。
-- [ ] 3.3 `service/auth.go` 的注册设置 `Nickname=username`、`Role=RoleUser`；登录返回的用户视图包含新字段。验证：service 测试断言新账号昵称、角色、空头像；响应不含 password/token_version/avatar_file_id。
-- [ ] 3.4 `middleware/auth.go` 查询改为 `Select("token_version", "role")` 并 `ctx.Set("role", ...)`；新增 `middleware.RequireAdmin`。验证：middleware 测试覆盖 user 403、admin 放行、无 role 403、无 token 401、数据库故障 503；提升/降权后旧 token 立即按新 role 判断。
-- [ ] 3.5 新增 `handlers/user_dto.go` 八字段 `userResponse`、`handlers/user.go` 与 `/users/me` 三个路由；资料更新返回八字段，改密返回 data null 且 `Cache-Control: no-store`。验证：handler 测试断言字段集合、400/401/403/503 映射、改密响应头。
+- [x] 3.1 新增 `service/user.go` 的 `GetProfile` 与 `UpdateProfile`：昵称 trim、1–50 rune、拒绝 NUL/控制字符、只写 nickname；可选 `avatar_file_id` 委托绑定流程。验证：表驱动测试覆盖 1/50/51 rune、空白、控制字符、重复昵称、伪造 role/email。
+- [x] 3.2 `service/user.go` 的 `ChangePassword`：校验 6–72 字节、bcrypt 比对旧密码、条件 UPDATE、`token_version+1`、`password_updated_at`。验证：单测覆盖旧密码错、新密码边界；50 轮并发改密测试断言最多一个成功且版本只加一次。
+- [x] 3.3 `service/auth.go` 的注册设置 `Nickname=username`、`Role=RoleUser`；登录返回的用户视图包含新字段。验证：service 测试断言新账号昵称、角色、空头像；响应不含 password/token_version/avatar_file_id。
+- [x] 3.4 `middleware/auth.go` 查询改为 `Select("token_version", "role")` 并 `ctx.Set("role", ...)`；新增 `middleware.RequireAdmin`。验证：middleware 测试覆盖 user 403、admin 放行、无 role 403、无 token 401、数据库故障 503；提升/降权后旧 token 立即按新 role 判断。
+- [x] 3.5 新增 `handlers/user_dto.go` 八字段 `userResponse`、`handlers/user.go` 与 `/users/me` 三个路由；资料更新返回八字段，改密返回 data null 且 `Cache-Control: no-store`。验证：handler 测试断言字段集合、400/401/503 映射（403 当前无触发路径，4.2 头像绑定补）、改密响应头。
 - [ ] 3.6 更新注册/登录 handler 与 `handlers/auth_dto.go` 为八字段；更新既有字段集合断言。验证：`go test ./handlers ./service` 通过，`grep` 响应示例与新 DTO 一致。
 - [ ] 3.7 `router.Handlers` 增加 `User`，`main.go` 装配 `FileRepository → FileService → UserRepository → UserService → UserHandler`。验证：路由测试断言三个资料路由存在；`go build ./...` 与 smoke 注册/登录/资料读取通过。
 - [ ] 3.8 更新 `docs/api.md`、`docs/architecture.md`、`docs/errors.md`：资料字段、改密失效规则、role 不入 JWT、403/400 场景。验证：文档字段与 handler 测试输出一致，`grep -rn "role.*claim" docs/` 指向「不加入 claim」的说明。

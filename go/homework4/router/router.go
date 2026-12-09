@@ -41,6 +41,11 @@ type HealthRouter interface {
 	HealthRoutes(*gin.Engine)
 }
 
+// UserRouter 是用户资料路由契约：读取资料、改昵称、改密码。
+type UserRouter interface {
+	UserRoutes(*gin.RouterGroup)
+}
+
 // Handlers 汇总所有 HTTP handler。
 // 新增业务时加字段即可，New 的签名不用改。
 type Handlers struct {
@@ -49,6 +54,7 @@ type Handlers struct {
 	Comment CommentRouter
 	Upload  UploadRouter
 	Health  HealthRouter
+	User    UserRouter
 }
 
 // Option 配置 router 的行为。
@@ -186,6 +192,10 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 	// 上传全部走受保护组：presign/complete/files 都要求登录。
 	if h.Upload != nil {
 		h.Upload.UploadRoutes(upload)
+	}
+	// user 相关路由；测试构造 Handlers 时可以不注入 User。
+	if h.User != nil {
+		h.User.UserRoutes(protected)
 	}
 
 	return r
