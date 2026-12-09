@@ -462,7 +462,7 @@ engine.ServeHTTP(w, req)
 2. 复制最近的同类测试，按第四节改名
 3. 用 helper 拿依赖，表驱动列输入
 4. `-run` 单跑看红绿，全量 `-race` 回归（命令见 [runbook.md](runbook.md) 2.4）
-5. 覆盖率目标 ≥ 70%，生成命令见 runbook 2.7
+5. 覆盖率下限：`make check-tests` 要求 service ≥ 70%，生成命令见 runbook 2.7。覆盖率只回答“有没有测到”，不回答“断言能不能抓错”；后者见 §5.9。
 
 ### 5.7 功能完成的测试门槛
 
@@ -486,3 +486,51 @@ engine.ServeHTTP(w, req)
    ```
 
 `make verify` 已包含矩阵与包级门禁；设置了 `TEST_LOG=/tmp/full.log` 时会额外核对报告。CI 用同一套命令：先跑 `make test TEST_FLAGS=-v | tee /tmp/ci-test.log`，再跑 `make check-tests` 和 `make check-report TEST_LOG=/tmp/ci-test.log`（即使测试红也会核对报告，确保报告没有漏写跑过的用例）。
+
+### 5.8 跨层时序的验证
+
+单测和 `-race` 证明「逻辑对」，证明不了跨层事件的「顺序对」：双写、缓存回填、超时预算、关闭顺序这四类既不触发数据竞态，也不会让同步 fake 出错。它们靠三类工具验证：
+
+| 工具 | 用来证明 | 本项目例子 |
+|---|---|---|
+| 故障注入 | 一个组件失败或被 kill 后，系统不丢不乱 | [scripts/check-graceful-shutdown.sh](../scripts/check-graceful-shutdown.sh)、关闭连接池、断 Kafka |
+| 受控交错 | 两个事件按最坏顺序发生时，结果仍然正确 | fake 的 `Set`/`Send` 阻塞在 channel 上，测试手动放行 |
+| 启动期断言 | 配置本身不可能越界 | `config/validate.go` 的上传超时预算 |
+
+写法要求：
+
+- 受控交错用 channel / 屏障，不用 `sleep` 猜时序；
+- 故障注入脚本放 `scripts/`，用 compose 起真组件，断言退出码与日志；
+- 预算断言放在配置解析，纯单测即可，越界必须让启动失败。
+
+现有资产与未验证缺口见 [timing.md](timing.md) §4；设计前自检流程见 §3。
+
+### 5.9 AI 编码闭环下的测试质量
+
+测试由 AI 起草时，`go test` 全绿只证明“实现符合 AI 理解的规格”，不证明规格对，也不证明断言能抓住错误。完整闭环见 [development-loop.md](development-loop.md)，这里只列对测试的要求。
+
+**完成定义**
+
+功能算完成，不是测试绿，而是：每条验收标准都有测试名或命令作为证据，L2 变更还有运行时探针记录。证据表模板见 [development-loop.md](development-loop.md) §六。
+
+**AI 测试默认是草稿**
+
+reviewer 必问三句，有一问答不上来就不算证据：
+
+1. 把实现改坏，这条断言会不会红？
+2. 失败路径（404/403/409/超时/回滚）有没有用例？
+3. 并发用例是真并发（goroutine + 同一 start channel）还是顺序跑？
+
+**覆盖率与 mutation**
+
+- 覆盖率只用于发现“没测到”，不作为“测得好”的结论。
+- `make check-tests` 的 70% 是包级下限，不能拿它证明断言有判别力。
+- 需要证明测试能抓错时，跑 `make mutation PKG=./repository`。脚本用固定版本 gremlins，默认阈值 100%，有任何存活变异体就退出非零；按需降低阈值或缩小包范围。
+
+**L2 运行时探针**
+
+鉴权、事务/并发、缓存一致性、文件存储、部署与关停类变更，单测之外还要跑运行时探针，清单见 [adversarial-checklist.md](adversarial-checklist.md) §3。
+
+**测试断言的修改**
+
+修改已有断言（阈值、期望状态码、期望错误）时，PR 必须写清“为什么是测试错了而不是实现错了”。reviewer 核对；只改测试让 CI 变绿，按阻塞项处理。

@@ -105,6 +105,55 @@ jobs:
           fi
           make check-report TEST_LOG=/tmp/ci-test.log
 
+  # mutation 抽检：只在手动触发时跑，非阻塞。
+  # 先观察几轮稳定性，再考虑设为 required；定时触发可按需打开 schedule。
+  mutation:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: blog
+          POSTGRES_PASSWORD: blog
+          POSTGRES_DB: blog_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U blog -d blog_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgres://blog:blog@localhost:5432/blog_test?sslmode=disable
+      TEST_DATABASE_URL: postgres://blog:blog@localhost:5432/blog_test?sslmode=disable
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/homework4/go.mod
+          cache-dependency-path: go/homework4/go.sum
+
+      - name: migrate
+        run: go run ./cmd/migrate up
+
+      - name: mutation
+        run: make mutation PKG=./repository TIMEOUT=2m REPORT_DIR=./mutation-report
+
+      - name: upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gremlins-report
+          path: go/homework4/mutation-report
+          if-no-files-found: warn
+
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 15

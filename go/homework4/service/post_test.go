@@ -69,6 +69,7 @@ func mustCreateUser(t *testing.T, env *postTestEnv, username string) *models.Use
 
 	user := models.User{
 		Username: username,
+		Nickname: username,
 		Email:    username + "@example.com",
 		Password: "test-hash",
 	}

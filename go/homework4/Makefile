@@ -1,4 +1,4 @@
-.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix check-tests check-report verify kafka-up kafka-topics worker outbox-relay
+.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix check-tests check-report verify mutation kafka-up kafka-topics worker outbox-relay
 
 N ?= 1
 V ?= 0
@@ -60,6 +60,11 @@ verify: check-matrix check-tests
 	@if [ -n "$(TEST_LOG)" ]; then \
 		./scripts/check-test-report.sh docs/test-report.md "$(TEST_LOG)"; \
 	fi
+
+# mutation 抽检：默认只跑 ./repository，需要独立测试库。按需执行，不并入 verify。
+# 例：make mutation PKG=./repository THRESHOLD=80
+mutation:
+	PKG="$(PKG)" TIMEOUT="$(TIMEOUT)" WORKERS="$(WORKERS)" THRESHOLD="$(THRESHOLD)" REPORT_DIR="$(REPORT_DIR)" bash scripts/mutation-check.sh
 
 # 起单节点 Kafka，并同步建好两个业务 topic 再返回。
 kafka-up:

@@ -22,6 +22,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 | [docs/errors.md](docs/errors.md) | 全局错误码、401 两种语义、登录/鉴权错误矩阵 |
 | [docs/testing.md](docs/testing.md) | 测试分层与每轮测试用例 |
 | [docs/adversarial-checklist.md](docs/adversarial-checklist.md) | 新功能反面/暴力场景反查清单（并发、数据量、生命周期、权限、坏输入、依赖故障） |
+| [docs/timing.md](docs/timing.md) | 跨层时序：双写、缓存回填、超时预算、关闭顺序等 15 类问题、失败轨迹与验证方法 |
 | [docs/test-report.md](docs/test-report.md) | 最近一次全量自动化测试报告（2026-12-08） |
 | [docs/request-chain.html](docs/request-chain.html) | 公开请求全链路图（限流 → 布隆 → 缓存 → 数据库，含数据轨迹与边界） |
 | [docs/bugs.md](docs/bugs.md) | 项目踩坑记录与排查模板（现象 / 原因 / 解法） |
@@ -52,7 +53,7 @@ set -a; source .env; set +a
 
 热重载（可选）：`go install github.com/air-verse/air@latest` 安装一次，之后在项目根目录运行 `~/go/bin/air` 代替 `go run .`；详见 runbook 1.3。
 
-## 接口清单
+## 接口清单·
 
 统一前缀 `/api/v1`；公开组的登录/注册与读接口按 IP 限流，上传组按用户限流（见 [docs/api.md](docs/api.md)）。
 
@@ -97,7 +98,7 @@ openspec list                                # 进行中的变更
 - **迭代 2（已归档，2026-12-04）**：草稿/发布状态机、软删除、浏览量内存计数与批量落库、异步访问日志、请求超时、GORM 请求级日志、连接池有界、日志排空超时与关闭顺序；规格见 `openspec/specs/posts/` 与 `openspec/specs/production-baseline/`
 - **迭代 3（已完成，已归档 2026-12-05）**：`add-scale-and-query` 已完成文章/作者/评论分页、标题搜索、热门文章、查询索引迁移 000005、Redis 缓存（TTL 抖动 + 负缓存 + singleflight + 布隆过滤）、按 IP 令牌桶限流；第 9 节集成与对抗性验收通过。已知边界：分页基于 `OFFSET`（深分页会变慢，未引入游标）；热门按内存计数的 `view_count` 近似排序（最多滞后一个落库周期）；限流器是进程内 `map`，仅在单实例语义下准确（多实例各自计数，NAT 共享 IP 会互相影响）
 - **迭代 3.5（已完成，已归档 2026-12-08）**：`add-file-upload` 完成预签名直传 R2（`Content-Length` 约束实际字节数）、`files` 状态机与校验/配额、`video_transcodes` + 事务性 `outbox`、Kafka `video.transcode.jobs`/DLQ、独立 `transcode-worker`（ffmpeg 单码率 HLS、进程组 kill、磁盘检查）、outbox relay（SKIP LOCKED、stale 回收、部分索引）、HLS manifest 签名改写与切片数上限、上传组 3s/30s 分组超时与按用户限流；迁移 000006。13.1–13.7 集成与对抗性验收全部通过；规格见 `openspec/specs/file-upload/`、`openspec/specs/video-hls/` 与 `openspec/specs/production-baseline/`
-- **迭代 4（已规划，依赖 3.5）**：`add-user-system` 规划了昵称、头像绑定（`avatar_file_id`）、角色、改密码、评论审核与管理员文章管理；迁移 000007，实施前 `migrate-version` 必须为 6
+- **迭代 4（进行中，依赖 3.5）**：`add-user-system` 的迁移 000007 与第 1–2 组（模型、公开投影、repository）已完成，全量测试通过；剩余 service、handler、审核队列与缓存一致性
 - **用户数据访问收口（2026-12-01，已归档）**：`UserPublic` 类型隔离、`repository/` 数据访问层、SQL 列投影与 context 透传；`Preload("User")` 只出现在 `repository/`，规格见 `openspec/specs/user-data-access/`
 - **审计修复（2026-12-02，已归档）**：并发丢更新、`(created_at, id)` 列表索引、gin release 模式、`SetTrustedProxies(nil)`、启动配置校验、`make test` 守卫、`.env` 不再入库；规格并入 `openspec/specs/posts/` 并新建 `openspec/specs/runtime-hardening/`
 - 运行说明见 [docs/runbook.md](docs/runbook.md)；测试结果见 [docs/test-report.md](docs/test-report.md)；每轮更新本文件

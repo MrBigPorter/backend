@@ -60,7 +60,8 @@ func (s *AuthService) Register(ctx context.Context, username, email, password st
 			return nil, err
 		}
 
-		user = models.User{Username: username, Email: email, Password: string(hash)}
+		// 昵称默认等于用户名；用户之后可以通过资料接口改。
+		user = models.User{Username: username, Nickname: username, Email: email, Password: string(hash)}
 		if err := s.users.Create(ctx, &user); err != nil {
 			// 并发注册时唯一索引会兜底，这里把约束错误翻译成业务错误。
 			return nil, mapUniqueViolation(err)

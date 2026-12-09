@@ -471,7 +471,23 @@ func assertPostsLifecycleSchema(t *testing.T, conn *gorm.DB) {
 }
 
 // insertUser 插入一个最小可用的用户，返回 id。posts.user_id 有外键。
+// 000007 起 nickname NOT NULL 且没有默认值，必须显式给。
 func insertUser(t *testing.T, conn *gorm.DB, username string) uint {
+	t.Helper()
+
+	var id uint
+	err := conn.Raw(`
+		INSERT INTO users (username, email, password, nickname)
+		VALUES (?, ?, 'hash', ?) RETURNING id`,
+		username, username+"@example.com", username).Scan(&id).Error
+	if err != nil {
+		t.Fatalf("插入用户失败: %v", err)
+	}
+	return id
+}
+
+// insertPreProfileUser 在 000007 之前的版本插入用户（那时还没有 nickname 列）。
+func insertPreProfileUser(t *testing.T, conn *gorm.DB, username string) uint {
 	t.Helper()
 
 	var id uint
@@ -480,23 +496,161 @@ func insertUser(t *testing.T, conn *gorm.DB, username string) uint {
 		VALUES (?, ?, 'hash') RETURNING id`,
 		username, username+"@example.com").Scan(&id).Error
 	if err != nil {
-		t.Fatalf("插入用户失败: %v", err)
+		t.Fatalf("插入旧版用户失败: %v", err)
 	}
 	return id
 }
 
+// assertUserProfileSchema 断言 000007 的资料列、外键、角色约束与两个索引。
+func assertUserProfileSchema(t *testing.T, conn *gorm.DB) {
+	t.Helper()
+
+	nickname := getColumn(t, conn, "users", "nickname")
+	if nickname.DataType != "character varying" {
+		t.Fatalf("users.nickname 类型 = %q，期望 character varying", nickname.DataType)
+	}
+	if nickname.IsNullable != "NO" {
+		t.Fatal("users.nickname 可空，期望 NOT NULL")
+	}
+
+	avatarFileID := getColumn(t, conn, "users", "avatar_file_id")
+	if avatarFileID.DataType != "bigint" {
+		t.Fatalf("users.avatar_file_id 类型 = %q，期望 bigint", avatarFileID.DataType)
+	}
+	if avatarFileID.IsNullable != "YES" {
+		t.Fatal("users.avatar_file_id 不可空，期望可空")
+	}
+
+	avatarURL := getColumn(t, conn, "users", "avatar_url")
+	if avatarURL.DataType != "text" {
+		t.Fatalf("users.avatar_url 类型 = %q，期望 text", avatarURL.DataType)
+	}
+
+	role := getColumn(t, conn, "users", "role")
+	if role.DataType != "character varying" {
+		t.Fatalf("users.role 类型 = %q，期望 character varying", role.DataType)
+	}
+	if role.IsNullable != "NO" {
+		t.Fatal("users.role 可空，期望 NOT NULL")
+	}
+	if !strings.Contains(role.ColumnDefault, "user") {
+		t.Fatalf("users.role 默认值 = %q，期望 user", role.ColumnDefault)
+	}
+
+	passwordUpdatedAt := getColumn(t, conn, "users", "password_updated_at")
+	if passwordUpdatedAt.DataType != "timestamp with time zone" {
+		t.Fatalf("users.password_updated_at 类型 = %q，期望 timestamptz", passwordUpdatedAt.DataType)
+	}
+	if passwordUpdatedAt.IsNullable != "YES" {
+		t.Fatal("users.password_updated_at 不可空，期望可空")
+	}
+
+	// avatar_file_id 外键指向 files(id)，动作 ON DELETE SET NULL（confdeltype='n'）。
+	var fkDelete string
+	err := conn.Raw(`
+		SELECT confdeltype::text FROM pg_constraint
+		WHERE conname = 'users_avatar_file_id_fkey' AND conrelid = ?::regclass`,
+		testSchema+".users").Scan(&fkDelete).Error
+	if err != nil {
+		t.Fatalf("查询 avatar_file_id 外键失败: %v", err)
+	}
+	if fkDelete != "n" {
+		t.Fatalf("users.avatar_file_id 外键动作 = %q，期望 n（SET NULL）", fkDelete)
+	}
+
+	// role 只允许 user / admin。
+	var checkDef string
+	err = conn.Raw(`
+		SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conname = 'users_role_check' AND conrelid = ?::regclass`,
+		testSchema+".users").Scan(&checkDef).Error
+	if err != nil {
+		t.Fatalf("查询 users_role_check 失败: %v", err)
+	}
+	if !strings.Contains(checkDef, "user") || !strings.Contains(checkDef, "admin") {
+		t.Fatalf("users_role_check 定义 = %q，期望包含 user 与 admin", checkDef)
+	}
+
+	// 邮箱唯一性换成 lower(email) 表达式索引，旧的大小写敏感索引应被替换。
+	if !indexExists(t, conn, "users", "users_email_lower_uidx") {
+		t.Fatal("缺少索引 users_email_lower_uidx")
+	}
+	if !indexIsValid(t, conn, "users_email_lower_uidx") {
+		t.Fatal("索引 users_email_lower_uidx 的 indisvalid=false")
+	}
+	lowerDef := indexDefinition(t, conn, "users_email_lower_uidx")
+	// PostgreSQL 会把表达式渲染成 lower((email)::text)，这里只断言唯一的 lower(email)。
+	for _, want := range []string{"UNIQUE", "lower(", "email"} {
+		if !strings.Contains(lowerDef, want) {
+			t.Fatalf("索引 users_email_lower_uidx 定义缺少 %q，实际: %s", want, lowerDef)
+		}
+	}
+	if indexExists(t, conn, "users", "idx_users_email") {
+		t.Fatal("旧索引 idx_users_email 仍然存在，期望被 lower(email) 唯一索引替换")
+	}
+
+	// 审核队列只关心 pending 且未软删的评论，按 (created_at, id) 升序。
+	if !indexExists(t, conn, "comments", "idx_comments_pending_created_at_id") {
+		t.Fatal("缺少索引 idx_comments_pending_created_at_id")
+	}
+	if !indexIsValid(t, conn, "idx_comments_pending_created_at_id") {
+		t.Fatal("索引 idx_comments_pending_created_at_id 的 indisvalid=false")
+	}
+	pendingDef := indexDefinition(t, conn, "idx_comments_pending_created_at_id")
+	for _, want := range []string{"created_at", "id", "pending", "deleted_at IS NULL"} {
+		if !strings.Contains(pendingDef, want) {
+			t.Fatalf("索引 idx_comments_pending_created_at_id 定义缺少 %q，实际: %s", want, pendingDef)
+		}
+	}
+}
+
+// assertUserProfileDropped 断言 000007 down 之后资料列、约束与两个索引消失，
+// 旧的大小写敏感唯一索引恢复。
+func assertUserProfileDropped(t *testing.T, conn *gorm.DB) {
+	t.Helper()
+
+	for _, col := range []string{
+		"nickname", "avatar_file_id", "avatar_url", "role", "password_updated_at",
+	} {
+		if columnExists(t, conn, "users", col) {
+			t.Fatalf("down 后 users.%s 仍然存在", col)
+		}
+	}
+	if indexExists(t, conn, "users", "users_email_lower_uidx") {
+		t.Fatal("down 后 users_email_lower_uidx 仍然存在")
+	}
+	if !indexExists(t, conn, "users", "idx_users_email") {
+		t.Fatal("down 后没有恢复 idx_users_email")
+	}
+	if indexExists(t, conn, "comments", "idx_comments_pending_created_at_id") {
+		t.Fatal("down 后 idx_comments_pending_created_at_id 仍然存在")
+	}
+
+	var n int64
+	err := conn.Raw(`
+		SELECT count(*) FROM pg_constraint
+		WHERE conname = 'users_role_check' AND conrelid = ?::regclass`,
+		testSchema+".users").Scan(&n).Error
+	if err != nil {
+		t.Fatalf("查询 users_role_check 失败: %v", err)
+	}
+	if n != 0 {
+		t.Fatal("down 后 users_role_check 仍然存在")
+	}
+}
+
 // TestMigrationUpDownUp 走一次完整生命周期：
-// up 建全表/索引/生命周期列/查询索引/文件表 → down 2 回滚 000006 + 000005 → up 恢复；
-// down 3 回滚 000006 + 000005 + 000004 → down 1 回滚 000003 → up 恢复。
+// up 建全表/索引/生命周期列/查询索引/文件表/用户资料 → down 3 回滚 000007–000005 → up 恢复；
+// down 4 回滚到 000004 之前 → down 1 回滚 000003 → up 恢复。
 func TestMigrationUpDownUp(t *testing.T) {
 	dsn := setupMigrationSchema(t)
 	conn := openScopedDB(t, dsn)
 
-	// 1. up：六个版本都执行，版本应为 6。
+	// 1. up：七个版本都执行，版本应为 7。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 6)
+	assertVersion(t, dsn, 7)
 	assertTables(t, conn, map[string]bool{
 		"users":            true,
 		"posts":            true,
@@ -509,13 +663,14 @@ func TestMigrationUpDownUp(t *testing.T) {
 	assertPostsLifecycleSchema(t, conn)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
+	assertUserProfileSchema(t, conn)
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
 		t.Fatal("up 后缺少索引 idx_posts_created_at_id")
 	}
 
-	// 2. down 2：回滚 000006 与 000005，三张文件表与三个查询索引删除，扩展保留。
-	if err := migrations.Down(dsn, 2); err != nil {
-		t.Fatalf("回滚 000006/000005 失败: %v", err)
+	// 2. down 3：回滚 000007、000006 与 000005，资料列/文件表/查询索引删除，扩展保留。
+	if err := migrations.Down(dsn, 3); err != nil {
+		t.Fatalf("回滚 000007/000006/000005 失败: %v", err)
 	}
 	assertVersion(t, dsn, 4)
 	assertTables(t, conn, map[string]bool{
@@ -529,26 +684,28 @@ func TestMigrationUpDownUp(t *testing.T) {
 		"idx_comments_post_status_created_id",
 	} {
 		if indexExists(t, conn, "posts", idx) || indexExists(t, conn, "comments", idx) {
-			t.Fatalf("down 2 后索引 %s 仍然存在", idx)
+			t.Fatalf("down 3 后索引 %s 仍然存在", idx)
 		}
 	}
 	if !extensionExists(t, conn, "pg_trgm") {
-		t.Fatal("down 2 删除了 pg_trgm 扩展，期望保留")
+		t.Fatal("down 3 删除了 pg_trgm 扩展，期望保留")
 	}
+	assertUserProfileDropped(t, conn)
 	// 000004 的结构与索引不受影响。
 	assertPostsLifecycleSchema(t, conn)
 
-	// 3. 再 up：000005 与 000006 恢复，索引重新有效。
+	// 3. 再 up：000005–000007 恢复，索引重新有效。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 6)
+	assertVersion(t, dsn, 7)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
+	assertUserProfileSchema(t, conn)
 
-	// 4. down 3：回滚 000006、000005、000004，版本回到 3。
-	if err := migrations.Down(dsn, 3); err != nil {
-		t.Fatalf("回滚三步失败: %v", err)
+	// 4. down 4：回滚 000007–000004，版本回到 3。
+	if err := migrations.Down(dsn, 4); err != nil {
+		t.Fatalf("回滚四步失败: %v", err)
 	}
 	assertVersion(t, dsn, 3)
 	assertTables(t, conn, map[string]bool{
@@ -561,7 +718,7 @@ func TestMigrationUpDownUp(t *testing.T) {
 	})
 	for _, col := range []string{"status", "view_count", "deleted_at"} {
 		if columnExists(t, conn, "posts", col) {
-			t.Fatalf("down 3 后 posts.%s 仍然存在", col)
+			t.Fatalf("down 4 后 posts.%s 仍然存在", col)
 		}
 	}
 	for _, idx := range []string{
@@ -572,15 +729,16 @@ func TestMigrationUpDownUp(t *testing.T) {
 		"idx_posts_hot",
 	} {
 		if indexExists(t, conn, "posts", idx) {
-			t.Fatalf("down 3 后索引 %s 仍然存在", idx)
+			t.Fatalf("down 4 后索引 %s 仍然存在", idx)
 		}
 	}
 	if indexExists(t, conn, "comments", "idx_comments_post_status_created_id") {
-		t.Fatal("down 3 后评论查询索引仍然存在")
+		t.Fatal("down 4 后评论查询索引仍然存在")
 	}
-	// 000003 的索引不受 000006/000005/000004 down 影响。
+	assertUserProfileDropped(t, conn)
+	// 000003 的索引不受 000007–000004 down 影响。
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
-		t.Fatal("down 3 误删了 idx_posts_created_at_id")
+		t.Fatal("down 4 误删了 idx_posts_created_at_id")
 	}
 
 	// 5. down 1：回滚 000003，版本回到 2。
@@ -596,7 +754,7 @@ func TestMigrationUpDownUp(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("最后 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 6)
+	assertVersion(t, dsn, 7)
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
 		t.Fatal("重新 up 后索引 idx_posts_created_at_id 没有恢复")
 	}
@@ -604,6 +762,7 @@ func TestMigrationUpDownUp(t *testing.T) {
 	assertPostsLifecycleSchema(t, conn)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
+	assertUserProfileSchema(t, conn)
 }
 
 // TestMigration000004Backfill 验证存量回填和新行默认值：
@@ -615,13 +774,13 @@ func TestMigration000004Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	// 退掉 000006、000005 和 000004，回到「没有 status 列」的版本 3。
-	if err := migrations.Down(dsn, 3); err != nil {
-		t.Fatalf("回滚 000006/000005/000004 失败: %v", err)
+	// 退掉 000007、000006、000005 和 000004，回到「没有 status 列」的版本 3。
+	if err := migrations.Down(dsn, 4); err != nil {
+		t.Fatalf("回滚 000007–000004 失败: %v", err)
 	}
 	assertVersion(t, dsn, 3)
 
-	userID := insertUser(t, conn, "legacy")
+	userID := insertPreProfileUser(t, conn, "legacy")
 	var postID uint
 	err := conn.Raw(`
 		INSERT INTO posts (title, content, user_id)
@@ -631,7 +790,23 @@ func TestMigration000004Backfill(t *testing.T) {
 	}
 
 	if err := migrations.Up(dsn); err != nil {
-		t.Fatalf("应用 000004–000006 失败: %v", err)
+		t.Fatalf("应用 000004–000007 失败: %v", err)
+	}
+
+	// 000007 的幂等回填：存量用户 nickname = username，role = user。
+	var legacyProfile struct {
+		Nickname string
+		Role     string
+	}
+	err = conn.Raw(`SELECT nickname, role FROM users WHERE id = ?`, userID).Scan(&legacyProfile).Error
+	if err != nil {
+		t.Fatalf("查询旧用户资料失败: %v", err)
+	}
+	if legacyProfile.Nickname != "legacy" {
+		t.Fatalf("旧用户 nickname = %q，期望回填为 username", legacyProfile.Nickname)
+	}
+	if legacyProfile.Role != "user" {
+		t.Fatalf("旧用户 role = %q，期望回填为 user", legacyProfile.Role)
 	}
 
 	var legacy struct {
@@ -717,8 +892,8 @@ func TestMigration000004DownIsLossy(t *testing.T) {
 		t.Fatalf("软删除文章失败: %v", err)
 	}
 
-	if err := migrations.Down(dsn, 3); err != nil {
-		t.Fatalf("回滚 000006/000005/000004 失败: %v", err)
+	if err := migrations.Down(dsn, 4); err != nil {
+		t.Fatalf("回滚 000007–000004 失败: %v", err)
 	}
 
 	var n int64
@@ -740,9 +915,10 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 6)
+	assertVersion(t, dsn, 7)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
+	assertUserProfileSchema(t, conn)
 
 	userID := insertUser(t, conn, "keep-index-data")
 	var postID uint
@@ -775,8 +951,8 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	}
 	before := queryCounts()
 
-	if err := migrations.Down(dsn, 2); err != nil {
-		t.Fatalf("回滚 000006/000005 失败: %v", err)
+	if err := migrations.Down(dsn, 3); err != nil {
+		t.Fatalf("回滚 000007/000006/000005 失败: %v", err)
 	}
 	assertVersion(t, dsn, 4)
 	assertTables(t, conn, map[string]bool{
@@ -784,6 +960,7 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 		"video_transcodes": false,
 		"outbox":           false,
 	})
+	assertUserProfileDropped(t, conn)
 
 	for _, idx := range []string{
 		"idx_posts_title_trgm",
@@ -811,7 +988,128 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 6)
+	assertVersion(t, dsn, 7)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
+	assertUserProfileSchema(t, conn)
+}
+
+// TestMigration000007Backfill 验证存量用户回填与新行约束：
+// 先退到版本 6 插入旧用户，再 up；旧用户 nickname=username、role=user，
+// 新用户不给 nickname 必须被拒绝，默认 role 为 user。
+func TestMigration000007Backfill(t *testing.T) {
+	dsn := setupMigrationSchema(t)
+	conn := openScopedDB(t, dsn)
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行 up 失败: %v", err)
+	}
+	// 退掉 000007，回到「没有资料列」的版本 6。
+	if err := migrations.Down(dsn, 1); err != nil {
+		t.Fatalf("回滚 000007 失败: %v", err)
+	}
+	assertVersion(t, dsn, 6)
+	for _, col := range []string{"nickname", "avatar_file_id", "avatar_url", "role", "password_updated_at"} {
+		if columnExists(t, conn, "users", col) {
+			t.Fatalf("down 1 后 users.%s 仍然存在", col)
+		}
+	}
+
+	userID := insertPreProfileUser(t, conn, "legacy-profile")
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("应用 000007 失败: %v", err)
+	}
+	assertVersion(t, dsn, 7)
+
+	var got struct {
+		Nickname       string
+		Role           string
+		AvatarFileID   *int64
+		AvatarURL      *string
+		PasswordUpdate *string
+	}
+	err := conn.Raw(`
+		SELECT nickname, role, avatar_file_id, avatar_url, password_updated_at
+		FROM users WHERE id = ?`, userID).Scan(&got).Error
+	if err != nil {
+		t.Fatalf("查询回填结果失败: %v", err)
+	}
+	if got.Nickname != "legacy-profile" {
+		t.Fatalf("nickname = %q，期望回填为 username", got.Nickname)
+	}
+	if got.Role != "user" {
+		t.Fatalf("role = %q，期望回填为 user", got.Role)
+	}
+	if got.AvatarFileID != nil || got.AvatarURL != nil || got.PasswordUpdate != nil {
+		t.Fatalf("资料可选列为空，实际: %+v", got)
+	}
+
+	// nickname NOT NULL 且没有默认值：显式省略必须失败。
+	err = conn.Exec(`
+		INSERT INTO users (username, email, password)
+		VALUES ('no-nickname', 'no-nickname@example.com', 'hash')`).Error
+	if err == nil {
+		t.Fatal("省略 nickname 插入成功，期望 NOT NULL 拒绝")
+	}
+
+	// 新用户不写 role 时默认 user。
+	var role string
+	err = conn.Raw(`
+		INSERT INTO users (username, email, password, nickname)
+		VALUES ('fresh-profile', 'fresh-profile@example.com', 'hash', '新用户')
+		RETURNING role`).Scan(&role).Error
+	if err != nil {
+		t.Fatalf("插入新用户失败: %v", err)
+	}
+	if role != "user" {
+		t.Fatalf("新用户默认 role = %q，期望 user", role)
+	}
+}
+
+// TestUsersRoleCheck role 只允许 user / admin。
+func TestUsersRoleCheck(t *testing.T) {
+	dsn := setupMigrationSchema(t)
+	conn := openScopedDB(t, dsn)
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行 up 失败: %v", err)
+	}
+
+	userID := insertUser(t, conn, "rolecheck")
+
+	if err := conn.Exec(`UPDATE users SET role = 'root' WHERE id = ?`, userID).Error; err == nil {
+		t.Fatal("role='root' 更新成功，期望被 CHECK 拒绝")
+	} else if !strings.Contains(err.Error(), "users_role_check") {
+		t.Fatalf("错误 = %v，期望提到 users_role_check", err)
+	}
+
+	for _, role := range []string{"user", "admin"} {
+		if err := conn.Exec(`UPDATE users SET role = ? WHERE id = ?`, role, userID).Error; err != nil {
+			t.Fatalf("role=%q 更新失败: %v", role, err)
+		}
+	}
+}
+
+// TestUsersEmailLowerUnique 邮箱唯一性按 lower(email) 判断，大小写不同也算重复。
+func TestUsersEmailLowerUnique(t *testing.T) {
+	dsn := setupMigrationSchema(t)
+	conn := openScopedDB(t, dsn)
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行 up 失败: %v", err)
+	}
+
+	if err := conn.Exec(`
+		INSERT INTO users (username, email, password, nickname)
+		VALUES ('case-a', 'Case@Example.com', 'hash', 'A')`).Error; err != nil {
+		t.Fatalf("插入首个用户失败: %v", err)
+	}
+	err := conn.Exec(`
+		INSERT INTO users (username, email, password, nickname)
+		VALUES ('case-b', 'case@example.com', 'hash', 'B')`).Error
+	if err == nil {
+		t.Fatal("大小写不同的同邮箱插入成功，期望被唯一索引拒绝")
+	}
+	if !strings.Contains(err.Error(), "users_email_lower_uidx") {
+		t.Fatalf("错误 = %v，期望提到 users_email_lower_uidx", err)
+	}
 }

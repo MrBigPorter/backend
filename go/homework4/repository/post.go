@@ -60,6 +60,13 @@ type PostRepository interface {
 	// Publish 发布作者本人的草稿，返回影响行数。
 	Publish(ctx context.Context, id, userID uint) (int64, error)
 
+	// UpdateFieldsAsAdmin 局部更新任意文章，WHERE 只带 id。
+	// 管理员没有作者归属限制，但仍然不能改已软删除的文章。
+	UpdateFieldsAsAdmin(ctx context.Context, id uint, updates map[string]any) (int64, error)
+
+	// DeleteAsAdmin 软删除任意文章，WHERE 只带 id。
+	DeleteAsAdmin(ctx context.Context, id uint) (int64, error)
+
 	//浏览量批量落库:批量入库 = 不是每来一次浏览就写一次数据库，而是攒一批，用一条 SQL 一起写进去
 	BatchIncrementViewCount(ctx context.Context, deltas map[uint]int64) error
 }
@@ -271,6 +278,25 @@ func (r *postRepository) UpdateFields(ctx context.Context, id, userID uint, upda
 func (r *postRepository) Delete(ctx context.Context, id, userID uint) (int64, error) {
 	res := r.db.WithContext(ctx).
 		Where("id = ? AND user_id = ? AND deleted_at IS NULL", id, userID).
+		Delete(&models.Post{})
+	return res.RowsAffected, res.Error
+}
+
+// UpdateFieldsAsAdmin 与 UpdateFields 的区别只有 WHERE：
+// 管理员路径不校验 user_id，因此漏写这条条件就会变成越权入口，
+// 单独的 AsAdmin 方法让调用点在代码里一眼可见，而不是靠 service 传 userID。
+func (r *postRepository) UpdateFieldsAsAdmin(ctx context.Context, id uint, updates map[string]any) (int64, error) {
+	res := r.db.WithContext(ctx).
+		Model(&models.Post{}).
+		Where("id = ? AND deleted_at IS NULL", id).
+		Updates(updates)
+	return res.RowsAffected, res.Error
+}
+
+// DeleteAsAdmin 软删除任意文章。RowsAffected=0 表示不存在或已删。
+func (r *postRepository) DeleteAsAdmin(ctx context.Context, id uint) (int64, error) {
+	res := r.db.WithContext(ctx).
+		Where("id = ? AND deleted_at IS NULL", id).
 		Delete(&models.Post{})
 	return res.RowsAffected, res.Error
 }

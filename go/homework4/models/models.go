@@ -8,21 +8,37 @@ import (
 
 // User表结构体
 type User struct {
-	ID           uint   `gorm:"primaryKey"`
-	Username     string `gorm:"size:50;uniqueIndex;not null"`
-	Email        string `gorm:"size:255;uniqueIndex;not null"`
-	Password     string `gorm:"size:60;not null" json:"-"`   //json:"-" 是给 encoding/json 看的：序列化时完全忽略这个字段。
-	TokenVersion uint   `gorm:"not null;default:0" json:"-"` //json:"-" 是给 encoding/json 看的：序列化时完全忽略这个字段。
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ID       uint   `gorm:"primaryKey"`
+	Username string `gorm:"size:50;uniqueIndex;not null"`
+	// Nickname 必填；注册时默认等于 username。迁移 000007 回填并设为 NOT NULL。
+	Nickname string `gorm:"size:50;not null"`
+	// AvatarFileID 是内部绑定关系，不对外序列化；nil 表示没有头像。
+	AvatarFileID *uint `json:"-"`
+	// AvatarURL 是可空列；nil 与空串都表示没有头像。
+	AvatarURL *string `gorm:"type:text"`
+	// Role 只存数据库，不进 JWT、不对外序列化；每次鉴权从库里读。
+	Role              string `gorm:"size:20;not null;default:'user'" json:"-"`
+	Email             string `gorm:"size:255;uniqueIndex;not null"`
+	Password          string `gorm:"size:60;not null" json:"-"`   //json:"-" 是给 encoding/json 看的：序列化时完全忽略这个字段。
+	TokenVersion      uint   `gorm:"not null;default:0" json:"-"` //json:"-" 是给 encoding/json 看的：序列化时完全忽略这个字段。
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	PasswordUpdatedAt *time.Time `json:"-"`
 }
 
 // UserPublic 是 users 表的公开投影，只用于文章/评论的作者关联。
 // 与 User 映射同一张表，但字段集里没有 password、token_version、email。
 type UserPublic struct {
-	ID       uint   `gorm:"primaryKey" json:"id"`
-	Username string `json:"username"`
+	ID        uint   `gorm:"primaryKey" json:"id"`
+	Username  string `json:"username"`
+	Nickname  string `json:"nickname"`
+	AvatarURL string `json:"avatar_url"`
 }
+
+const (
+	RoleUser  = "user"
+	RoleAdmin = "admin"
+)
 
 // TableName 让 UserPublic 复用 users 表，而不是 user_publics。
 func (UserPublic) TableName() string { return "users" }

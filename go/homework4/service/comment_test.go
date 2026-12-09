@@ -74,6 +74,7 @@ func mustCreateCommentUser(t *testing.T, conn *gorm.DB, username string) *models
 
 	user := models.User{
 		Username: username,
+		Nickname: username,
 		Email:    username + "@example.com",
 		Password: "test-hash",
 	}

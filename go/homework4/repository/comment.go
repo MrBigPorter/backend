@@ -27,6 +27,15 @@ type CommentRepository interface {
 
 	// Delete 软删除作者本人的评论，返回影响行数。
 	Delete(ctx context.Context, id, userID uint) (int64, error)
+
+	// ListByStatus 是审核队列：某状态下的评论，按提交时间升序分页，带作者。
+	// 已软删除的评论、以及所属文章已软删除的评论都不出现。
+	// 第一个返回值是当前页，第二个是与过滤条件一致的总数。
+	ListByStatus(ctx context.Context, status string, limit, offset int) ([]models.Comment, int64, error)
+
+	// Review 条件流转评论状态：只有当前状态仍是 from 且评论未删、文章未删时才改成 to。
+	// 返回 0 行表示已被别人审过（或已删除），service 据此返回 ErrCommentAlreadyReviewed。
+	Review(ctx context.Context, id uint, from, to string) (int64, error)
 }
 
 type commentRepository struct {
@@ -110,5 +119,44 @@ func (r *commentRepository) Delete(ctx context.Context, id, userID uint) (int64,
 	res := r.db.WithContext(ctx).
 		Where("id = ? AND user_id = ?", id, userID).
 		Delete(&models.Comment{})
+	return res.RowsAffected, res.Error
+}
+
+// ListByStatus 供管理员看某个状态的评论。
+// 用 EXISTS 而不是 JOIN：JOIN 会让 Count 在极端情况下因文章表重复行而算错，
+// EXISTS 只判断存在性，一条评论始终算一条。
+func (r *commentRepository) ListByStatus(ctx context.Context, status string, limit, offset int) ([]models.Comment, int64, error) {
+	applyFilters := func(db *gorm.DB) *gorm.DB {
+		return db.Model(&models.Comment{}).
+			Where("comments.status = ?", status).
+			Where("EXISTS (SELECT 1 FROM posts p WHERE p.id = comments.post_id AND p.deleted_at IS NULL)")
+	}
+
+	var total int64
+	if err := applyFilters(r.db.WithContext(ctx)).Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	comments := []models.Comment{}
+	err := applyFilters(r.db.WithContext(ctx)).
+		Preload("User", selectUserPublic).
+		Order("comments.created_at ASC, comments.id ASC").
+		Limit(limit).
+		Offset(offset).
+		Find(&comments).Error
+	if err != nil {
+		return nil, 0, err
+	}
+	return comments, total, nil
+}
+
+// Review 用一个 UPDATE 完成「检查 + 改状态」，不先查后写：
+// WHERE status = from 保证两个管理员同时点通过时只有一个成功。
+func (r *commentRepository) Review(ctx context.Context, id uint, from, to string) (int64, error) {
+	res := r.db.WithContext(ctx).
+		Model(&models.Comment{}).
+		Where("id = ? AND status = ?", id, from).
+		Where("EXISTS (SELECT 1 FROM posts p WHERE p.id = comments.post_id AND p.deleted_at IS NULL)").
+		Update("status", to)
 	return res.RowsAffected, res.Error
 }

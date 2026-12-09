@@ -48,13 +48,18 @@ func usersQueryLine(t *testing.T, logOutput string) string {
 // checkPublicUserSQL 检查 users 查询是否只包含公开列。
 // 返回 nil 表示通过；返回 error 说明查询退化了。
 func checkPublicUserSQL(line string) error {
-	for _, forbidden := range []string{"*", "password", "email"} {
+	// password、email、token_version 泄漏隐私或凭据；
+	// role 泄漏权限结构；avatar_file_id 是内部绑定关系，外键 ID 不该出现在响应里。
+	for _, forbidden := range []string{"*", "password", "email", "token_version", "role", "avatar_file_id"} {
 		if strings.Contains(line, forbidden) {
 			return errors.New("users 查询包含 " + forbidden)
 		}
 	}
-	if !strings.Contains(line, "username") {
-		return errors.New("users 查询没有选择 username")
+	// 作者展示至少要有 username，迭代 4 起还要有昵称和头像 URL。
+	for _, required := range []string{"username", "nickname", "avatar_url"} {
+		if !strings.Contains(line, required) {
+			return errors.New("users 查询没有选择 " + required)
+		}
 	}
 	return nil
 }

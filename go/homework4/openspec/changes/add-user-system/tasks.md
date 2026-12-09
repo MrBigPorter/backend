@@ -2,25 +2,25 @@
 
 ## 1. 前置检查与迁移 000007
 
-- [ ] 1.1 实施前检查：`make migrate-version` 必须为 6，`posts` 必须已有 `status`、`view_count`、`deleted_at`，`files` 表与 `files.attached_at` 已存在，`pkg/pagination` 与六字段信封已合入。验证：命令输出为 6，`\d posts` 与 `\d files` 显示所需列，`go test ./pkg/pagination` 通过；任一条件不满足则停止本变更。
-- [ ] 1.2 迁移前检查 `lower(email)` 重复：执行 `SELECT lower(email), count(*) FROM users GROUP BY 1 HAVING count(*) > 1`。验证：结果为空；若有重复，停止迁移并把去重 SQL 写入 `docs/runbook.md`。
-- [ ] 1.3 新增 `migrations/000007_user_profile.up.sql`：五个 `ADD COLUMN IF NOT EXISTS`（含 `avatar_file_id bigint REFERENCES files(id) ON DELETE SET NULL`）、幂等回填、`nickname` NOT NULL、`role` 默认值与 NOT NULL、按 `conrelid` 判存在的 `users_role_check`、`users_email_lower_uidx` 唯一索引、替换 `idx_users_email`、`idx_comments_pending_created_at_id` 部分索引。验证：空库与有数据测试库 `make migrate-up` 成功，版本为 7，两个索引 `indisvalid=true`，历史行 `nickname=username`、`role=user`。
-- [ ] 1.4 新增 `migrations/000007_user_profile.down.sql`：按相反顺序删 pending 索引、重建 `idx_users_email`、删 lower(email) 索引、删五列。验证：`down 1` 后版本回到 6，旧唯一索引恢复、新索引与五列消失、`avatar_file_id` 外键消失；up→down→up 结构一致。
-- [ ] 1.5 更新 `migrations/migrate_test.go`：断言版本 6→7、五列与默认值、role CHECK、`avatar_file_id` 外键、回填、两个索引有效、down/up 可重复。验证：`go test ./migrations` 通过。
-- [ ] 1.6 10 万用户 + 20 万评论迁移验证：在独立测试库准备数据后执行 `up`。验证：迁移成功、两个索引 `indisvalid=true`，记录耗时；`CREATE INDEX CONCURRENTLY` 期间并发写入不阻塞。
-- [ ] 1.7 更新 `docs/database.md` 与 `docs/runbook.md`：000007 的 up/down、`avatar_file_id` 外键、role 约束、小写邮箱唯一索引、pending 部分索引、重复邮箱去重、`CONCURRENTLY` 中断恢复、down 删列的数据丢失警告。验证：文档 SQL 与迁移文件逐行一致，按中断恢复步骤可在测试库恢复。
+- [x] 1.1 实施前检查：`make migrate-version` 必须为 6，`posts` 必须已有 `status`、`view_count`、`deleted_at`，`files` 表与 `files.attached_at` 已存在，`pkg/pagination` 与六字段信封已合入。验证：命令输出为 6，`\d posts` 与 `\d files` 显示所需列，`go test ./pkg/pagination` 通过；任一条件不满足则停止本变更。
+- [x] 1.2 迁移前检查 `lower(email)` 重复：执行 `SELECT lower(email), count(*) FROM users GROUP BY 1 HAVING count(*) > 1`。验证：结果为空；若有重复，停止迁移并把去重 SQL 写入 `docs/runbook.md`。
+- [x] 1.3 新增 `migrations/000007_user_profile.up.sql`：五个 `ADD COLUMN IF NOT EXISTS`（含 `avatar_file_id bigint REFERENCES files(id) ON DELETE SET NULL`）、幂等回填、`nickname` NOT NULL、`role` 默认值与 NOT NULL、按 `conrelid` 判存在的 `users_role_check`、`users_email_lower_uidx` 唯一索引、替换 `idx_users_email`、`idx_comments_pending_created_at_id` 部分索引。验证：空库与有数据测试库 `make migrate-up` 成功，版本为 7，两个索引 `indisvalid=true`，历史行 `nickname=username`、`role=user`。
+- [x] 1.4 新增 `migrations/000007_user_profile.down.sql`：按相反顺序删 pending 索引、重建 `idx_users_email`、删 lower(email) 索引、删五列。验证：`down 1` 后版本回到 6，旧唯一索引恢复、新索引与五列消失、`avatar_file_id` 外键消失；up→down→up 结构一致。
+- [x] 1.5 更新 `migrations/migrate_test.go`：断言版本 6→7、五列与默认值、role CHECK、`avatar_file_id` 外键、回填、两个索引有效、down/up 可重复。验证：`go test ./migrations` 通过。
+- [x] 1.6 10 万用户 + 20 万评论迁移验证：在独立测试库准备数据后执行 `up`。验证：迁移成功、两个索引 `indisvalid=true`，记录耗时；`CREATE INDEX CONCURRENTLY` 期间并发写入不阻塞。
+- [x] 1.7 更新 `docs/database.md` 与 `docs/runbook.md`：000007 的 up/down、`avatar_file_id` 外键、role 约束、小写邮箱唯一索引、pending 部分索引、重复邮箱去重、`CONCURRENTLY` 中断恢复、down 删列的数据丢失警告。验证：文档 SQL 与迁移文件逐行一致，按中断恢复步骤可在测试库恢复。
 
 ## 2. 模型、公开投影与 repository
 
-- [ ] 2.1 `models.User` 增加 `Nickname`、`AvatarFileID`（`json:"-"`）、`AvatarURL`、`Role`（`json:"-"`）、`PasswordUpdatedAt`；增加 `RoleUser`/`RoleAdmin` 常量；`UserPublic` 增加 `Nickname`、`AvatarURL`。验证：`json.Marshal(models.User{...})` 不出现 password、token_version、role、avatar_file_id。
-- [ ] 2.2 `repository/repository.go` 的 `selectUserPublic` 改为 `id, username, nickname, avatar_url`；更新 `repository/public_columns_test.go`。验证：测试断言公开投影绝不选择 email、password、token_version、role、avatar_file_id。
-- [ ] 2.3 `repository.UserRepository` 增加 `FindProfileByID`、`FindPasswordByID`、`UpdateNickname`、`BindAvatar`、`ClearAvatar`、`ChangePassword`。验证：集成测试断言资料查询不读 password/token_version/avatar_file_id；`ChangePassword` 在密码不匹配时 `RowsAffected=0`。
-- [ ] 2.4 实现 `BindAvatar` 的事务：校验文件属于本人且 ready，写 `users.avatar_file_id`/`avatar_url`、新文件 `attached_at`、清旧文件 `attached_at`；任一步失败整体回滚。验证：注入中途错误后用户与两个文件状态都不变。
-- [ ] 2.5 实现 `ClearAvatar` 的事务：清空 `users.avatar_file_id`/`avatar_url` 与 `files.attached_at`；返回被解绑的文件 id 供 best-effort 清理。验证：无头像时返回空 id 且不报错。
-- [ ] 2.6 `repository.CommentRepository` 增加 `ListByStatus(ctx, status, limit, offset)` 与 `Review(ctx, id, from, to)`。验证：集成测试断言队列只计/只返 pending 且排除软删评论和软删文章；条件更新对非 pending 返回 0。
-- [ ] 2.7 `repository.PostRepository` 增加 `UpdateFieldsAsAdmin` 与 `DeleteAsAdmin`，WHERE 只带 `id`，仍受 GORM 软删条件约束。验证：集成测试断言管理员可更新/软删他人草稿与已发布文章，已软删目标影响 0 行。
+- [x] 2.1 `models.User` 增加 `Nickname`、`AvatarFileID`（`json:"-"`）、`AvatarURL`、`Role`（`json:"-"`）、`PasswordUpdatedAt`；增加 `RoleUser`/`RoleAdmin` 常量；`UserPublic` 增加 `Nickname`、`AvatarURL`。验证：`json.Marshal(models.User{...})` 不出现 password、token_version、role、avatar_file_id。
+- [x] 2.2 `repository/repository.go` 的 `selectUserPublic` 改为 `id, username, nickname, avatar_url`；更新 `repository/public_columns_test.go`。验证：测试断言公开投影绝不选择 email、password、token_version、role、avatar_file_id。
+- [x] 2.3 `repository.UserRepository` 增加 `FindProfileByID`、`FindPasswordByID`、`UpdateNickname`、`BindAvatar`、`ClearAvatar`、`ChangePassword`。验证：集成测试断言资料查询不读 password/token_version/avatar_file_id；`ChangePassword` 在密码不匹配时 `RowsAffected=0`。
+- [x] 2.4 实现 `BindAvatar` 的事务：校验文件属于本人且 ready，写 `users.avatar_file_id`/`avatar_url`、新文件 `attached_at`、清旧文件 `attached_at`；任一步失败整体回滚。验证：注入中途错误后用户与两个文件状态都不变。
+- [x] 2.5 实现 `ClearAvatar` 的事务：清空 `users.avatar_file_id`/`avatar_url` 与 `files.attached_at`；返回被解绑的文件 id 供 best-effort 清理。验证：无头像时返回空 id 且不报错。
+- [x] 2.6 `repository.CommentRepository` 增加 `ListByStatus(ctx, status, limit, offset)` 与 `Review(ctx, id, from, to)`。验证：集成测试断言队列只计/只返 pending 且排除软删评论和软删文章；条件更新对非 pending 返回 0。
+- [x] 2.7 `repository.PostRepository` 增加 `UpdateFieldsAsAdmin` 与 `DeleteAsAdmin`，WHERE 只带 `id`，仍受 GORM 软删条件约束。验证：集成测试断言管理员可更新/软删他人草稿与已发布文章，已软删目标影响 0 行。
 - [ ] 2.8 新增业务错误 `ErrWrongPassword`、`ErrCommentAlreadyReviewed`、`ErrRoleForbidden`、`ErrAvatarFileInvalid`，并与 handler 状态码映射表对齐。验证：`errors.Is` 单测覆盖每个错误到 400/403/404/409 的映射。
-- [ ] 2.9 更新 `docs/adversarial-checklist.md` 的数据访问说明：公开投影扩展为四个字段，新增 role/avatar_file_id 排除项。验证：文档与 `public_columns_test.go` 断言一致。
+- [x] 2.9 更新 `docs/adversarial-checklist.md` 的数据访问说明：公开投影扩展为四个字段，新增 role/avatar_file_id 排除项。验证：文档与 `public_columns_test.go` 断言一致。
 
 ## 3. 个人资料、改密与角色
 

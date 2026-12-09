@@ -82,6 +82,7 @@ func createUser(t *testing.T, conn *gorm.DB, username string) *models.User {
 
 	user := models.User{
 		Username: username,
+		Nickname: username,
 		Email:    username + "@example.com",
 		Password: "hash-" + username,
 	}
@@ -195,6 +196,7 @@ func TestUserRepositoryCreate(t *testing.T) {
 	t.Run("成功回填 ID", func(t *testing.T) {
 		user := &models.User{
 			Username: "bob",
+			Nickname: "bob",
 			Email:    "bob@example.com",
 			Password: "hash",
 		}
@@ -217,6 +219,7 @@ func TestUserRepositoryCreate(t *testing.T) {
 	t.Run("唯一冲突原样返回", func(t *testing.T) {
 		dup := &models.User{
 			Username: "alice",
+			Nickname: "alice",
 			Email:    "other@example.com",
 			Password: "hash",
 		}
@@ -240,6 +243,7 @@ func TestUserRepositoryCreate(t *testing.T) {
 
 		user := &models.User{
 			Username: "bob",
+			Nickname: "bob",
 			Email:    "bob@example.com",
 			Password: "hash",
 		}

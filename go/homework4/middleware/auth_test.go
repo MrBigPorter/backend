@@ -91,11 +91,14 @@ func newTestDBWithLogger(tb testing.TB, l *slog.Logger) *gorm.DB {
 		// 压测时 GORM 默认会打印每条 SQL，几万行会淹没基准结果。
 		conn.Logger = logger.Discard
 	}
+	// 先删表再建：schema 会跨多次运行保留，旧表里可能还有行；
+	// AutoMigrate 对非空表加 nickname NOT NULL 列会直接失败。
+	// 测试只需要一张干净的 users 表，不走正式迁移。
+	if err := conn.Exec("DROP TABLE IF EXISTS users CASCADE").Error; err != nil {
+		tb.Fatalf("清理 users 表失败: %v", err)
+	}
 	if err := conn.AutoMigrate(&models.User{}); err != nil {
 		tb.Fatalf("迁移测试表失败: %v", err)
-	}
-	if err := conn.Exec("TRUNCATE TABLE users RESTART IDENTITY CASCADE").Error; err != nil {
-		tb.Fatalf("清空 users 表失败: %v", err)
 	}
 	tb.Cleanup(func() {
 		// 某个用例可能已经关掉连接池，清理失败忽略即可。
@@ -111,6 +114,7 @@ func createUser(tb testing.TB, conn *gorm.DB, username string, version uint) mod
 
 	user := models.User{
 		Username:     username,
+		Nickname:     username,
 		Email:        username + "@example.com",
 		Password:     "x",
 		TokenVersion: version,

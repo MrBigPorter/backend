@@ -9,9 +9,12 @@ import (
 )
 
 func TestUserJSONOmitsSensitiveFields(t *testing.T) {
+	avatarID := uint(9)
 	raw, err := json.Marshal(models.User{
 		Password:     "secret-hash",
 		TokenVersion: 3,
+		Role:         models.RoleAdmin,
+		AvatarFileID: &avatarID,
 	})
 	if err != nil {
 		t.Fatalf("序列化失败: %v", err)
@@ -22,6 +25,8 @@ func TestUserJSONOmitsSensitiveFields(t *testing.T) {
 		"Password", "password",
 		"TokenVersion", "token_version",
 		"secret-hash",
+		"Role", "role", "admin",
+		"AvatarFileID", "avatar_file_id",
 	} {
 		if strings.Contains(out, forbidden) {
 			t.Fatalf("JSON 不应包含 %q: %s", forbidden, out)

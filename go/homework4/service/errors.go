@@ -19,4 +19,13 @@ var (
 	ErrTranscodeNotReady = errors.New("transcode not ready")
 	ErrTranscodeFailed   = errors.New("transcode failed")
 	ErrManifestInvalid   = errors.New("invalid hls manifest")
+
+	// ErrWrongPassword 旧密码不对，或改密条件更新命中 0 行（已被并发改过）。
+	ErrWrongPassword = errors.New("wrong password")
+	// ErrCommentAlreadyReviewed 审核时评论已不在 pending，被另一个管理员抢先处理。
+	ErrCommentAlreadyReviewed = errors.New("comment already reviewed")
+	// ErrRoleForbidden 角色不允许执行该操作（如非 admin 调管理接口）。
+	ErrRoleForbidden = errors.New("role forbidden")
+	// ErrAvatarFileInvalid 绑定的文件不是本人上传的、用途不是 avatar、未就绪或已删除。
+	ErrAvatarFileInvalid = errors.New("avatar file invalid")
 )

@@ -549,7 +549,40 @@ make db-drill
 - 按文档恢复后：版本 `5 | dirty=false`，三个索引全部 `indisvalid=t`，`posts`、`comments` 行数不变
 - 单独演示坏索引：`indisvalid=f` 的索引会被 `EXPLAIN` 忽略（走 `Parallel Seq Scan`），`DROP INDEX CONCURRENTLY` 后从 `pg_class` 消失
 
-### 3.3 目标态（迭代 1 起逐步落地）
+### 3.3 迭代 4（000007 用户资料）迁移
+
+前置：`make migrate-version` 必须是 `version=6 dirty=false`，且 `files` 表已存在。
+
+**迁移前查大小写重复邮箱**（有结果就停下来先去重）：
+
+```sql
+SELECT lower(email), count(*) FROM users GROUP BY 1 HAVING count(*) > 1;
+```
+
+去重思路：保留 id 最小的一行，其余改邮箱（`email = email || '.dup' || id`）或删除，确认业务影响后再执行；没有重复时的空结果可以直接开始迁移。
+
+**up 的四个风险点**：
+
+1. `nickname` 回填后立刻 `SET NOT NULL`；存量用户少时无需分批，十万级也能在秒级完成。
+2. 角色约束用 `DROP CONSTRAINT IF EXISTS` + `ADD CONSTRAINT`，不要用 `DO $$` 块（拆分会按内部分号切断，见 [database.md](database.md)「迭代 4 示例」）。
+3. `users_email_lower_uidx` 用 `CREATE INDEX CONCURRENTLY`；先建新索引、再删旧 `idx_users_email`，唯一性没有空窗。
+4. `idx_comments_pending_created_at_id` 同样 `CONCURRENTLY`；20 万 pending 评论实测建索引在秒级。
+
+**`CONCURRENTLY` 中断**：版本会停在 7 且 `dirty=true`，坏索引 `indisvalid=false`。恢复步骤与 3.2 相同，只是版本号换成 6：
+
+```bash
+psql "$DATABASE_URL" -c "select c.relname from pg_index i join pg_class c on c.oid=i.indexrelid where not i.indisvalid;"
+psql "$DATABASE_URL" -c "DROP INDEX CONCURRENTLY IF EXISTS users_email_lower_uidx;"
+psql "$DATABASE_URL" -c "DROP INDEX CONCURRENTLY IF EXISTS idx_comments_pending_created_at_id;"
+go run ./cmd/migrate force 6
+psql "$DATABASE_URL" -c "DROP INDEX IF EXISTS idx_users_email;"   # 若 up 已经删过则忽略
+go run ./cmd/migrate up
+go run ./cmd/migrate version   # 7 dirty=false
+```
+
+**down 是有损的**：五列删除后昵称、头像绑定、角色、改密时间全部丢失，`avatar_url` 指向的对象不会删除。只在测试库或确认可丢时执行；生产优先向前修复。
+
+### 3.4 目标态（迭代 1 起逐步落地）
 
 | 项 | 目标 | 状态 |
 |---|---|---|

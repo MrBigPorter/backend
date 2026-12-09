@@ -115,6 +115,7 @@
 
 ## 每轮固定动作
 
+0. 设计前按 [timing.md](timing.md) §3 填跨层副作用表、回答三问，结论写进对应 change 的 tasks
 1. 更新需求与 API（`docs/requirements.md`、`docs/api.md`）
 2. 设计数据变更 → 写 `migrations/xxxxxx_*.up.sql` / `.down.sql`
 3. `make migrate-up`，跑旧测试确认兼容

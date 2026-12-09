@@ -5,10 +5,12 @@ package repository
 import (
 	"context"
 	"errors"
+	"time"
 
 	"blog/models"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // UserRepository 约定 users 表能做什么：查账号、查重、创建、版本自增。
@@ -27,6 +29,33 @@ type UserRepository interface {
 
 	// IncrementTokenVersion 原子自增并返回新版本；用户不存在返回 ErrNotFound。
 	IncrementTokenVersion(ctx context.Context, userID uint) (uint, error)
+
+	// FindProfileByID 读取本人资料：id、username、email、nickname、avatar_url、role。
+	// 不读 password、token_version、avatar_file_id。
+	FindProfileByID(ctx context.Context, userID uint) (*models.User, error)
+
+	// FindPasswordByID 只读密码哈希，供改密时比对旧密码。
+	// 全项目只有登录和改密两处允许读取 password。
+	FindPasswordByID(ctx context.Context, userID uint) (*models.User, error)
+
+	// UpdateNickname 只更新昵称一列，返回影响行数。
+	UpdateNickname(ctx context.Context, userID uint, nickname string) (int64, error)
+
+	// BindAvatar 在一个事务里完成换头像：
+	// 校验目标文件属于本人、purpose=avatar、ready、未删除；
+	// 写 users.avatar_file_id / avatar_url；给新文件打 attached_at；清旧文件的 attached_at。
+	// 返回被替换的旧文件 ID（没换过为 nil）。
+	// 目标文件不合法或用户不存在返回 ErrNotFound，事务整体回滚。
+	BindAvatar(ctx context.Context, userID, fileID uint, avatarURL string) (oldFileID *uint, err error)
+
+	// ClearAvatar 在一个事务里解绑头像：清 users 的两列 + 清文件的 attached_at。
+	// 返回被解绑的文件 ID；本来就没有头像返回 nil，不报错。
+	ClearAvatar(ctx context.Context, userID uint) (oldFileID *uint, err error)
+
+	// ChangePassword 条件更新密码：只有当前哈希仍等于 oldHash 才写入新哈希，
+	// 同时 token_version+1、刷新 password_updated_at。
+	// 返回 0 行表示密码已被并发改过或用户不存在。
+	ChangePassword(ctx context.Context, userID uint, oldHash, newHash string) (int64, error)
 }
 
 // userRepository 是 UserRepository 的 GORM 实现。
@@ -109,4 +138,176 @@ func (r *userRepository) IncrementTokenVersion(ctx context.Context, userID uint)
 		return 0, ErrNotFound
 	}
 	return version, nil
+}
+
+// FindProfileByID 返回「我的资料」页需要的列。
+// 显式 Select 而不是 First(&user) 全列：password、token_version、avatar_file_id
+// 根本不会进入 Go 内存，也不给后续误序列化留口子。
+func (r *userRepository) FindProfileByID(ctx context.Context, userID uint) (*models.User, error) {
+	var user models.User
+
+	err := r.db.WithContext(ctx).
+		Select("id", "username", "email", "nickname", "avatar_url", "role", "created_at", "updated_at").
+		Where("id = ?", userID).
+		First(&user).Error
+
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &user, nil
+}
+
+// FindPasswordByID 只读 id 和 password，供改密时用 bcrypt 比对旧密码。
+func (r *userRepository) FindPasswordByID(ctx context.Context, userID uint) (*models.User, error) {
+	var user models.User
+
+	err := r.db.WithContext(ctx).
+		Select("id", "password").
+		Where("id = ?", userID).
+		First(&user).Error
+
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &user, nil
+}
+
+// UpdateNickname 只改一列。
+// 不用 Save：Save 会写整行，并发下会把别处刚改的字段覆盖回旧值。
+func (r *userRepository) UpdateNickname(ctx context.Context, userID uint, nickname string) (int64, error) {
+	res := r.db.WithContext(ctx).
+		Model(&models.User{}).
+		Where("id = ?", userID).
+		Update("nickname", nickname)
+	return res.RowsAffected, res.Error
+}
+
+// BindAvatar 换头像。四步必须同生共死，所以放进一个事务：
+//  1. 锁用户行，读出旧 avatar_file_id；
+//  2. 条件更新目标文件（属于本人、avatar 用途、ready、未删），打 attached_at；
+//  3. 有旧文件就清它的 attached_at；
+//  4. 更新 users 的两列。
+//
+// 第 2 步 RowsAffected=0 说明文件不合法（不是本人的、用途不对、没上传完、已删），
+// 直接返回 ErrNotFound 让整个事务回滚，第 3、4 步不会执行。
+func (r *userRepository) BindAvatar(ctx context.Context, userID, fileID uint, avatarURL string) (oldFileID *uint, err error) {
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// FOR UPDATE：同一用户的两次并发换头像会在这里排队，
+		// 后到的那次读到的是前一次提交后的 avatar_file_id，不会漏清旧文件。
+		var user models.User
+		err := tx.
+			Select("id", "avatar_file_id").
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", userID).
+			First(&user).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+
+		res := tx.Model(&models.File{}).
+			Where("id = ? AND user_id = ? AND purpose = ? AND status = ? AND deleted_at IS NULL",
+				fileID, userID, models.FilePurposeAvatar, models.FileStatusReady).
+			Update("attached_at", time.Now())
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return ErrNotFound
+		}
+
+		// 换成同一个文件时不用清，避免把自己的 attached_at 刚打上又清掉。
+		if user.AvatarFileID != nil && *user.AvatarFileID != 0 && *user.AvatarFileID != fileID {
+			if err := tx.Model(&models.File{}).
+				Where("id = ? AND user_id = ?", *user.AvatarFileID, userID).
+				Update("attached_at", nil).Error; err != nil {
+				return err
+			}
+		}
+
+		if err := tx.Model(&models.User{}).
+			Where("id = ?", userID).
+			Updates(map[string]any{
+				"avatar_file_id": fileID,
+				"avatar_url":     avatarURL,
+			}).Error; err != nil {
+			return err
+		}
+
+		oldFileID = user.AvatarFileID
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return oldFileID, nil
+}
+
+// ClearAvatar 解绑头像。没有头像时是幂等的空操作：返回 (nil, nil)，不报错。
+func (r *userRepository) ClearAvatar(ctx context.Context, userID uint) (oldFileID *uint, err error) {
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var user models.User
+		err := tx.
+			Select("id", "avatar_file_id").
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", userID).
+			First(&user).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if user.AvatarFileID == nil {
+			return nil
+		}
+
+		if err := tx.Model(&models.User{}).
+			Where("id = ?", userID).
+			Updates(map[string]any{
+				"avatar_file_id": nil,
+				"avatar_url":     nil,
+			}).Error; err != nil {
+			return err
+		}
+
+		// 只清 attached_at，不删文件和对象存储里的对象：
+		// 文件还能被用户自己复用或在文件列表里看到。
+		if err := tx.Model(&models.File{}).
+			Where("id = ? AND user_id = ?", *user.AvatarFileID, userID).
+			Update("attached_at", nil).Error; err != nil {
+			return err
+		}
+
+		oldFileID = user.AvatarFileID
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return oldFileID, nil
+}
+
+// ChangePassword 是条件更新：WHERE 里带着旧哈希。
+// 两个并发改密请求只有一个能命中 password = oldHash，另一个 RowsAffected=0；
+// service 据此返回 ErrWrongPassword 而不是互相覆盖。
+// token_version+1 让所有已签发的 JWT 在中间件校验时失效。
+func (r *userRepository) ChangePassword(ctx context.Context, userID uint, oldHash, newHash string) (int64, error) {
+	res := r.db.WithContext(ctx).
+		Model(&models.User{}).
+		Where("id = ? AND password = ?", userID, oldHash).
+		Updates(map[string]any{
+			"password":            newHash,
+			"token_version":       gorm.Expr("token_version + 1"),
+			"password_updated_at": time.Now(),
+		})
+	return res.RowsAffected, res.Error
 }

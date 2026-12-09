@@ -103,11 +103,13 @@ func newRouterTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("连接测试数据库失败: %v", err)
 	}
 	conn.Logger = logger.Discard
+	// 先删表再建：schema 跨多次运行保留，旧表有行时
+	// AutoMigrate 无法追加 nickname NOT NULL 列。
+	if err := conn.Exec("DROP TABLE IF EXISTS users CASCADE").Error; err != nil {
+		t.Fatalf("清理 users 表失败: %v", err)
+	}
 	if err := conn.AutoMigrate(&models.User{}); err != nil {
 		t.Fatalf("迁移测试表失败: %v", err)
-	}
-	if err := conn.Exec("TRUNCATE TABLE users RESTART IDENTITY CASCADE").Error; err != nil {
-		t.Fatalf("清空 users 表失败: %v", err)
 	}
 	t.Cleanup(func() {
 		conn.Exec("TRUNCATE TABLE users RESTART IDENTITY CASCADE")
@@ -120,6 +122,7 @@ func createRouterTestUser(t *testing.T, conn *gorm.DB) models.User {
 
 	user := models.User{
 		Username:     "router-tester",
+		Nickname:     "router-tester",
 		Email:        "router-tester@example.com",
 		Password:     "x",
 		TokenVersion: 1,

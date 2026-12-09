@@ -340,6 +340,8 @@ ALTER TABLE users ALTER COLUMN nickname SET NOT NULL;
 ALTER TABLE users ALTER COLUMN role SET DEFAULT 'user';
 ALTER TABLE users ALTER COLUMN role SET NOT NULL;
 
+-- 先删再加，迁移中断后重跑不会报 already exists
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
 ALTER TABLE users ADD CONSTRAINT users_role_check
   CHECK (role IN ('user', 'admin'));
 
@@ -349,11 +351,13 @@ CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS users_email_lower_uidx
 DROP INDEX IF EXISTS idx_users_email;
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_comments_pending_created_at_id
-  ON comments (created_at ASC, id ASC)
+  ON comments (created_at, id)
   WHERE status = 'pending' AND deleted_at IS NULL;
 ```
 
-`avatar_file_id` 依赖 `000006` 的 `files` 表，因此 `add-file-upload` 必须先上线。down 依次删待审索引、重建 `idx_users_email`、删 lower(email) 索引、删五列；删列会丢昵称/头像/角色。
+**不能用 `DO $$ ... $$` 守卫约束**：`MultiStatementEnabled` 的拆分器按 `;` 朴素切割，会把 PL/pgSQL 块从内部分号切断。需要可重跑时用 `DROP CONSTRAINT IF EXISTS` + `ADD CONSTRAINT` 两条语句。
+
+`avatar_file_id` 依赖 `000006` 的 `files` 表，因此 `add-file-upload` 必须先上线。down 依次删待审索引、重建 `idx_users_email`、删 lower(email) 索引、删五列；删列会丢昵称/头像/角色。若库里已有仅大小写不同的重复邮箱，down 重建 `idx_users_email` 会失败，先按 [runbook.md](runbook.md) 3.3 去重。
 
 ## 四、迁移规范
 
