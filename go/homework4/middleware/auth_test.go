@@ -103,13 +103,25 @@ func newTestDBWithLogger(tb testing.TB, l *slog.Logger) *gorm.DB {
 	tb.Cleanup(func() {
 		// 某个用例可能已经关掉连接池，清理失败忽略即可。
 		conn.Exec("TRUNCATE TABLE users RESTART IDENTITY CASCADE")
+		// 每个用例都会新建连接池；不关的话，整包用例会和并行包一起
+		// 耗尽 Postgres 的 max_connections。
+		if sqlDB, err := conn.DB(); err == nil {
+			sqlDB.Close()
+		}
 	})
 
 	return conn
 }
 
-// createUser 直接写库造用户，密码字段只是占位，鉴权不校验密码。
+// createUser 直接写库造普通用户，密码字段只是占位，鉴权不校验密码。
 func createUser(tb testing.TB, conn *gorm.DB, username string, version uint) models.User {
+	tb.Helper()
+
+	return createUserWithRole(tb, conn, username, version, models.RoleUser)
+}
+
+// createUserWithRole 造指定角色的用户；RequireAdmin 测试需要区分 user/admin。
+func createUserWithRole(tb testing.TB, conn *gorm.DB, username string, version uint, role string) models.User {
 	tb.Helper()
 
 	user := models.User{
@@ -118,6 +130,7 @@ func createUser(tb testing.TB, conn *gorm.DB, username string, version uint) mod
 		Email:        username + "@example.com",
 		Password:     "x",
 		TokenVersion: version,
+		Role:         role,
 	}
 	if err := conn.Create(&user).Error; err != nil {
 		tb.Fatalf("创建测试用户失败: %v", err)
@@ -137,16 +150,24 @@ func protectedEngine(conn *gorm.DB, secret string) *gin.Engine {
 		response.Ok(c, gin.H{
 			"user_id":  c.GetUint("user_id"),
 			"username": c.GetString("username"),
+			"role":     c.GetString("role"),
 		})
 	})
 	return r
 }
 
-// doGet 发一次 GET 请求；authHeader 为空表示不带 Authorization 头。
+// doGet 发一次 GET /me 请求；authHeader 为空表示不带 Authorization 头。
 func doGet(t *testing.T, engine *gin.Engine, authHeader string) (*httptest.ResponseRecorder, apiResponse) {
 	t.Helper()
 
-	req := httptest.NewRequest(http.MethodGet, "/me", nil)
+	return doGetPath(t, engine, "/me", authHeader)
+}
+
+// doGetPath 发一次指定路径的 GET 请求。
+func doGetPath(t *testing.T, engine *gin.Engine, path, authHeader string) (*httptest.ResponseRecorder, apiResponse) {
+	t.Helper()
+
+	req := httptest.NewRequest(http.MethodGet, path, nil)
 	if authHeader != "" {
 		req.Header.Set("Authorization", authHeader)
 	}
@@ -158,6 +179,19 @@ func doGet(t *testing.T, engine *gin.Engine, authHeader string) (*httptest.Respo
 		t.Fatalf("响应不是合法 JSON: %v，原始内容: %s", err, rec.Body.String())
 	}
 	return rec, resp
+}
+
+// adminEngine 挂 RequireAuth + RequireAdmin，模拟受保护的管理员路由组。
+func adminEngine(conn *gorm.DB, secret string) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+
+	r := gin.New()
+	r.Use(middleware.RequireAuth(conn, secret))
+	r.Use(middleware.RequireAdmin())
+	r.GET("/admin", func(c *gin.Context) {
+		response.Ok(c, gin.H{"role": c.GetString("role")})
+	})
+	return r
 }
 
 // expiredToken 用同一把密钥签一个已经过期的 token。
@@ -200,6 +234,107 @@ func TestRequireAuthPass(t *testing.T) {
 	}
 	if resp.Data["username"] != user.Username {
 		t.Fatalf("username = %v, 期望 %q", resp.Data["username"], user.Username)
+	}
+	if resp.Data["role"] != models.RoleUser {
+		t.Fatalf("role = %v, 期望 %q", resp.Data["role"], models.RoleUser)
+	}
+}
+
+func TestRequireAdmin(t *testing.T) {
+	conn := newTestDB(t)
+	user := createUser(t, conn, "user", 1)
+	admin := createUserWithRole(t, conn, "admin", 1, models.RoleAdmin)
+
+	userToken, _, err := token.Sign(testSecret, user.ID, user.TokenVersion, user.Username)
+	if err != nil {
+		t.Fatalf("签发普通用户 token 失败: %v", err)
+	}
+	adminToken, _, err := token.Sign(testSecret, admin.ID, admin.TokenVersion, admin.Username)
+	if err != nil {
+		t.Fatalf("签发管理员 token 失败: %v", err)
+	}
+
+	engine := adminEngine(conn, testSecret)
+
+	t.Run("普通用户 403", func(t *testing.T) {
+		rec, resp := doGetPath(t, engine, "/admin", "Bearer "+userToken)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("状态码 = %d, 期望 403，响应: %s", rec.Code, rec.Body.String())
+		}
+		if resp.Code != 40300 {
+			t.Fatalf("业务码 = %d, 期望 40300", resp.Code)
+		}
+		if resp.Message != "需要管理员权限" {
+			t.Fatalf("message = %q", resp.Message)
+		}
+	})
+
+	t.Run("管理员放行", func(t *testing.T) {
+		rec, resp := doGetPath(t, engine, "/admin", "Bearer "+adminToken)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("状态码 = %d, 期望 200，响应: %s", rec.Code, rec.Body.String())
+		}
+		if resp.Data["role"] != models.RoleAdmin {
+			t.Fatalf("role = %v, 期望 %q", resp.Data["role"], models.RoleAdmin)
+		}
+	})
+
+	t.Run("没有 token 仍然 401", func(t *testing.T) {
+		rec, resp := doGetPath(t, engine, "/admin", "")
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("状态码 = %d, 期望 401", rec.Code)
+		}
+		if resp.Code != 40100 {
+			t.Fatalf("业务码 = %d, 期望 40100", resp.Code)
+		}
+	})
+
+	t.Run("角色变更下一个请求立即生效", func(t *testing.T) {
+		// 普通用户先被拦。
+		if rec, _ := doGetPath(t, engine, "/admin", "Bearer "+userToken); rec.Code != http.StatusForbidden {
+			t.Fatalf("提升前状态码 = %d, 期望 403", rec.Code)
+		}
+
+		// 直接改库提升为管理员，token 不变，下一个请求应放行。
+		if err := conn.Model(&models.User{}).Where("id = ?", user.ID).
+			Update("role", models.RoleAdmin).Error; err != nil {
+			t.Fatalf("提升角色失败: %v", err)
+		}
+		if rec, _ := doGetPath(t, engine, "/admin", "Bearer "+userToken); rec.Code != http.StatusOK {
+			t.Fatalf("提升后状态码 = %d, 期望 200", rec.Code)
+		}
+
+		// 再降权，同一个 token 立即变回 403。
+		if err := conn.Model(&models.User{}).Where("id = ?", user.ID).
+			Update("role", models.RoleUser).Error; err != nil {
+			t.Fatalf("降权失败: %v", err)
+		}
+		if rec, _ := doGetPath(t, engine, "/admin", "Bearer "+userToken); rec.Code != http.StatusForbidden {
+			t.Fatalf("降权后状态码 = %d, 期望 403", rec.Code)
+		}
+	})
+}
+
+// RequireAdmin 单独使用时没有身份来源，必须拒绝，不能默认放行。
+func TestRequireAdminWithoutRole(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	r := gin.New()
+	r.Use(middleware.RequireAdmin())
+	r.GET("/admin", func(c *gin.Context) {
+		response.Ok(c, nil)
+	})
+
+	rec, resp := doGetPath(t, r, "/admin", "")
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("状态码 = %d, 期望 403，响应: %s", rec.Code, rec.Body.String())
+	}
+	if resp.Code != 40300 {
+		t.Fatalf("业务码 = %d, 期望 40300", resp.Code)
 	}
 }
 

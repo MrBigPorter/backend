@@ -33,10 +33,10 @@ func RequireAuth(db *gorm.DB, secret string) gin.HandlerFunc {
 			return
 		}
 
-		// 3. 只查 token_version 一列：鉴权只需要比对版本，不需要整行用户数据。
+		// 3. 鉴权只需要比对版本，不需要整行用户数据。
 		var user models.User
 		// WithContext 把请求 context 挂到这次查询上：超时/断连能取消 SQL，日志也能带上 request_id。
-		err = db.WithContext(ctx.Request.Context()).Select("token_version").First(&user, claims.UserID).Error
+		err = db.WithContext(ctx.Request.Context()).Select("token_version", "role").First(&user, claims.UserID).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// 用户已被删除，这个 token 也随之失效。
 			response.Unauthorized(ctx, "登录已失效，请重新登录")
@@ -60,6 +60,20 @@ func RequireAuth(db *gorm.DB, secret string) gin.HandlerFunc {
 		// 5. 放行：身份交给后面的 handler；username 直接取自已验签的 claims，不用再查库。
 		ctx.Set("user_id", claims.UserID)
 		ctx.Set("username", claims.Username)
+		ctx.Set("role", user.Role)
+		ctx.Next()
+	}
+}
+
+// RequireAdmin 要求 RequireAuth 已经放行，并且当前用户是管理员。
+func RequireAdmin() gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		role, _ := ctx.Get("role")
+		if role != models.RoleAdmin {
+			response.Forbidden(ctx, "需要管理员权限")
+			ctx.Abort()
+			return
+		}
 		ctx.Next()
 	}
 }
