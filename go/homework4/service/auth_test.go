@@ -49,6 +49,11 @@ func newTestAuthService(t *testing.T) *authTestEnv {
 	}
 	t.Cleanup(func() {
 		conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE")
+		// 每个用例都会新建连接池；不关的话，整包几十个用例会和
+		// 并行运行的 handlers/repository 一起耗尽 Postgres 的 max_connections。
+		if sqlDB, err := conn.DB(); err == nil {
+			sqlDB.Close()
+		}
 	})
 
 	return &authTestEnv{

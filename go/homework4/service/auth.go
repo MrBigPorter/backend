@@ -44,7 +44,7 @@ func (s *AuthService) Register(ctx context.Context, username, email, password st
 	// 仓库只读 id、username、email，不把 password 读进内存。
 	existing, err := s.users.FindByUsernameOrEmail(ctx, username, email)
 
-	var user models.User
+	user := models.User{}
 
 	switch {
 	case err == nil:
@@ -61,7 +61,7 @@ func (s *AuthService) Register(ctx context.Context, username, email, password st
 		}
 
 		// 昵称默认等于用户名；用户之后可以通过资料接口改。
-		user = models.User{Username: username, Nickname: username, Email: email, Password: string(hash)}
+		user = models.User{Username: username, Nickname: username, Email: email, Password: string(hash), Role: models.RoleUser}
 		if err := s.users.Create(ctx, &user); err != nil {
 			// 并发注册时唯一索引会兜底，这里把约束错误翻译成业务错误。
 			return nil, mapUniqueViolation(err)
@@ -78,6 +78,34 @@ type LoginResult struct {
 	Token     string
 	ExpiresAt time.Time
 	User      *models.User
+}
+
+// ProfileResult 是 /users/me 返回的八个字段。
+// 不包含 password、token_version、avatar_file_id、deleted_at 等内部列。
+type ProfileResult struct {
+	ID        uint
+	Username  string
+	Nickname  string
+	AvatarURL *string
+	Role      string
+	Email     string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// newProfileResult 把仓库返回的用户行投影成资料响应。
+// 查询资料和修改昵称都走这里，避免两处各拼一遍八个字段。
+func newProfileResult(user *models.User) *ProfileResult {
+	return &ProfileResult{
+		ID:        user.ID,
+		Username:  user.Username,
+		Nickname:  user.Nickname,
+		AvatarURL: user.AvatarURL,
+		Role:      user.Role,
+		Email:     user.Email,
+		CreatedAt: user.CreatedAt,
+		UpdatedAt: user.UpdatedAt,
+	}
 }
 
 // Login 校验账号密码并签发 token。
@@ -131,6 +159,87 @@ func (s *AuthService) Login(ctx context.Context, account, password string) (*Log
 		ExpiresAt: expiresAt,
 		User:      existing,
 	}, nil
+}
+
+// FindProfileByID 查询当前用户的资料。
+// 仓库已经用 Select 排除 password、token_version 等内部列，
+// 这里只做投影，不再碰数据库。
+func (s *AuthService) FindProfileByID(ctx context.Context, userID uint) (*ProfileResult, error) {
+	profile, err := s.users.FindProfileByID(ctx, userID)
+	if err != nil {
+		// ErrNotFound 原样向上返回，由 handler 决定映射成 401 还是 404。
+		return nil, err
+	}
+	return newProfileResult(profile), nil
+}
+
+// UpdateNickname 修改昵称，并返回更新后的完整资料。
+// 只写 nickname 一列，不碰头像、邮箱、角色等字段。
+func (s *AuthService) UpdateNickname(ctx context.Context, userID uint, nickname string) (*ProfileResult, error) {
+	// 输入：先去首尾空格，再校验 1-50 个 rune；控制字符由正则拒绝。
+	nickname, ok := normalizeNickname(nickname)
+	if !ok {
+		return nil, ErrInvalidInput
+	}
+
+	// 更新只影响一行；RowsAffected=0 表示用户在鉴权后被删除了。
+	rows, err := s.users.UpdateNickname(ctx, userID, nickname)
+	if err != nil {
+		return nil, err
+	}
+	if rows != 1 {
+		return nil, repository.ErrNotFound
+	}
+
+	// 输出：重新查一次，保证返回和 GET /users/me 完全一致。
+	profile, err := s.users.FindProfileByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return newProfileResult(profile), nil
+}
+
+// ChangePassword 修改密码。
+// 成功后 token_version 在同一条条件 UPDATE 里 +1，
+// 该用户之前签发的所有 token（包括本次请求用的）立即失效，且不返回新 token。
+func (s *AuthService) ChangePassword(ctx context.Context, userID uint, oldPassword, newPassword string) error {
+	// 输入：旧密码非空；新密码 6-72 字节，且不能与旧密码相同。
+	if err := validateChangePassword(oldPassword, newPassword); err != nil {
+		return err
+	}
+
+	// 只读 id、password 两列，避免把整行用户信息读进内存。
+	current, err := s.users.FindPasswordByID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			// 用户不存在时也执行一次 bcrypt，抹平与“旧密码错误”的时间差。
+			bcrypt.CompareHashAndPassword(dummyHash, []byte(oldPassword))
+			return ErrWrongPassword
+		}
+		return err
+	}
+
+	// bcrypt 会从旧哈希里取出 salt 再计算，不能重新生成哈希后比字符串。
+	if err := bcrypt.CompareHashAndPassword([]byte(current.Password), []byte(oldPassword)); err != nil {
+		return ErrWrongPassword
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+
+	// 条件更新：WHERE 里带旧哈希，两个并发改密请求最多只有一个能命中。
+	// password、token_version、password_updated_at 在同一条 UPDATE 里更新，避免半成功。
+	rows, err := s.users.ChangePassword(ctx, userID, current.Password, string(hash))
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		// 旧哈希在比对之后、更新之前被另一个请求改掉了。
+		return ErrWrongPassword
+	}
+	return nil
 }
 
 // mapUniqueViolation 把 PostgreSQL 的唯一约束冲突（23505）翻译成业务错误。

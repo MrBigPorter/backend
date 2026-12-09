@@ -8,20 +8,31 @@ import (
 	"unicode/utf8"
 )
 
+const (
+	minPasswordBytes = 6
+	maxPasswordBytes = 72
+)
+
 var usernamePattern = regexp.MustCompile(`^[a-z0-9_]{3,50}$`)
+var nicknameRe = regexp.MustCompile(`^\P{Cc}{1,50}\z`)
 
-// normalize 把 username/email 统一成规范形式：去首尾空格 + 转小写。
-// password 不做处理，空格和大小写都是密码的一部分。
-func normalize(username, email string) (string, string) {
-	u := strings.ToLower(strings.TrimSpace(username))
-	e := strings.ToLower(strings.TrimSpace(email))
-	return u, e
-}
-
-// normalizeAccount 把登录账号统一成用户名/邮箱入库时的形式。
-// account 可能是用户名或邮箱，所以只做去空格和转小写，不判断类型。
+// normalizeAccount 把用户名、邮箱、登录账号统一成入库时的形式：
+// 去首尾空格并转小写。三者规则一致，所以共用这一处。
 func normalizeAccount(account string) string {
 	return strings.ToLower(strings.TrimSpace(account))
+}
+
+// normalize 把 username/email 统一成规范形式。
+// password 不做处理，空格和大小写都是密码的一部分。
+func normalize(username, email string) (string, string) {
+	return normalizeAccount(username), normalizeAccount(email)
+}
+
+// normalizeNickname 去掉昵称首尾空格，再校验 1-50 个 rune。
+// 正则里的 \P{Cc} 会拒绝 NUL、换行等控制字符。
+func normalizeNickname(name string) (string, bool) {
+	nickname := strings.TrimSpace(name)
+	return nickname, nicknameRe.MatchString(nickname)
 }
 
 // validateRegisterInput 校验注册参数，失败时返回包装了 ErrInvalidInput 的错误。
@@ -49,11 +60,16 @@ func validateRegisterInput(username, email, password string) error {
 		return fmt.Errorf("%w: 邮箱域名不正确", ErrInvalidInput)
 	}
 
-	// 密码按字节数限制：bcrypt 只使用前 72 字节，超过直接拒绝而不是截断
-	if len(password) < 6 || len(password) > 72 {
-		return fmt.Errorf("%w: 密码长度必须为 6-72 字节", ErrInvalidInput)
-	}
+	// 密码按字节数限制：bcrypt 只接受 6-72 字节，超过直接拒绝而不是截断
+	return validatePasswordRange(password)
+}
 
+// validatePasswordRange 校验注册和改密时的新密码：6-72 字节。
+// 用 len 而不是 rune 计数，因为 bcrypt 的上限是字节数。
+func validatePasswordRange(password string) error {
+	if len(password) < minPasswordBytes || len(password) > maxPasswordBytes {
+		return fmt.Errorf("%w: 密码长度必须为 %d-%d 字节", ErrInvalidInput, minPasswordBytes, maxPasswordBytes)
+	}
 	return nil
 }
 
@@ -65,10 +81,32 @@ func validateLoginInput(account, password string) error {
 		return fmt.Errorf("%w: 账户或密码不正确", ErrInvalidInput)
 	}
 
-	if len(password) > 72 {
+	// 登录只拦 bcrypt 无法处理的上限；太短交给 bcrypt 比对，
+	// 最终按“账户或密码错误”处理，避免泄露密码长度规则。
+	if len(password) > maxPasswordBytes {
 		return fmt.Errorf("%w: 账户或密码不正确", ErrInvalidInput)
 	}
 
+	return nil
+}
+
+// validateChangePassword 校验改密参数。
+// 新密码必须 6-72 字节；旧密码只检查非空，是否匹配交给 bcrypt，
+// 超过 72 字节时 bcrypt 会返回错误，最终按旧密码错误处理。
+func validateChangePassword(oldPassword, newPassword string) error {
+	if oldPassword == "" {
+		return fmt.Errorf("%w: 旧密码不能为空", ErrInvalidInput)
+	}
+	if newPassword == "" {
+		return fmt.Errorf("%w: 新密码不能为空", ErrInvalidInput)
+	}
+	if err := validatePasswordRange(newPassword); err != nil {
+		return err
+	}
+	// 额外产品规则：不允许把密码改成和原来一样。
+	if newPassword == oldPassword {
+		return fmt.Errorf("%w: 新密码不能与旧密码相同", ErrInvalidInput)
+	}
 	return nil
 }
 
