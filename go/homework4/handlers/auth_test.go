@@ -151,7 +151,7 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 	}
 
 	// 响应字段必须和 DTO 完全一致：多一个 password 都是泄露。
-	wantKeys := []string{"id", "username", "email", "created_at"}
+	wantKeys := []string{"id", "username", "email", "nickname", "avatar_url", "role", "created_at", "updated_at"}
 	if len(resp.Data) != len(wantKeys) {
 		t.Fatalf("响应字段数 = %d, 期望 %d, 实际: %+v", len(resp.Data), len(wantKeys), resp.Data)
 	}
@@ -159,6 +159,9 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 		if _, ok := resp.Data[k]; !ok {
 			t.Fatalf("响应缺少字段 %q: %+v", k, resp.Data)
 		}
+	}
+	if resp.Data["nickname"] != "porter" || resp.Data["avatar_url"] != "" || resp.Data["role"] != "user" {
+		t.Fatalf("注册响应资料字段不符合预期: %+v", resp.Data)
 	}
 	if _, ok := resp.Data["password"]; ok {
 		t.Fatal("响应泄露了 password 字段")
@@ -268,7 +271,7 @@ func TestLoginHandlerSuccess(t *testing.T) {
 	if !ok {
 		t.Fatalf("响应缺少 user 对象: %+v", resp.Data)
 	}
-	wantKeys := []string{"id", "username", "email", "created_at"}
+	wantKeys := []string{"id", "username", "email", "nickname", "avatar_url", "role", "created_at", "updated_at"}
 	if len(user) != len(wantKeys) {
 		t.Fatalf("user 字段数 = %d, 期望 %d, 实际: %+v", len(user), len(wantKeys), user)
 	}
@@ -282,6 +285,9 @@ func TestLoginHandlerSuccess(t *testing.T) {
 	}
 	if user["username"] != "porter" {
 		t.Fatalf("username = %v, 期望 porter", user["username"])
+	}
+	if user["nickname"] != "porter" || user["avatar_url"] != "" || user["role"] != "user" {
+		t.Fatalf("登录响应资料字段不符合预期: %+v", user)
 	}
 }
 

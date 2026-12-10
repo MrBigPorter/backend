@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"blog/models"
-	"time"
 )
 
 // registerRequest 是 POST /api/v1/register 的请求体。
@@ -21,15 +20,10 @@ type loginRequest struct {
 	Password string `json:"password" binding:"required"`
 }
 
-// userResponse 是用户信息的对外视图。
-// 只挑可以公开的字段，password、token_version 等内部字段不进来，
-// 这样即使以后给 User 加敏感列，也不会顺手泄露。
-type userResponse struct {
-	ID        uint      `json:"id"`
-	Username  string    `json:"username"`
-	Email     string    `json:"email"`
-	CreatedAt time.Time `json:"created_at"`
-}
+// userResponse 与 ProfileResponse 共用同一份对外视图，
+// 保证注册、登录、资料接口返回的用户字段完全一致。
+// 仍然不包含 password、token_version、avatar_file_id、deleted_at。
+type userResponse = ProfileResponse
 
 // loginResponse 是登录成功的 data：token 给客户端保存，user 用于渲染当前用户。
 type loginResponse struct {
@@ -37,13 +31,22 @@ type loginResponse struct {
 	User  userResponse `json:"user"`
 }
 
-// toUserResponse 把数据库模型转成对外结构，注册和登录共用。
+// toUserResponse 把数据库模型转成八字段对外结构，注册和登录共用。
+// avatar_url 是 *string，无头像时转成空字符串，避免解引用 nil。
 func toUserResponse(u *models.User) userResponse {
+	avatarURL := ""
+	if u.AvatarURL != nil {
+		avatarURL = *u.AvatarURL
+	}
 	return userResponse{
 		ID:        u.ID,
 		Username:  u.Username,
 		Email:     u.Email,
+		Nickname:  u.Nickname,
+		AvatarURL: avatarURL,
+		Role:      u.Role,
 		CreatedAt: u.CreatedAt,
+		UpdatedAt: u.UpdatedAt,
 	}
 }
 
