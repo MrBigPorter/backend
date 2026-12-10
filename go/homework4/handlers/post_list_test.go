@@ -22,12 +22,14 @@ type listEnvelope struct {
 	HasNext    bool              `json:"has_next"`
 }
 
-// postSummaryBody 对应列表摘要的八字段（没有 content）。
+// postSummaryBody 对应列表摘要的 10 个字段（没有 content）。
 type postSummaryBody struct {
 	ID        uint      `json:"id"`
 	Title     string    `json:"title"`
 	UserID    uint      `json:"user_id"`
 	Username  string    `json:"username"`
+	Nickname  string    `json:"nickname"`
+	AvatarURL string    `json:"avatar_url"`
 	Status    string    `json:"status"`
 	ViewCount int64     `json:"view_count"`
 	CreatedAt time.Time `json:"created_at"`
@@ -124,7 +126,7 @@ func TestPublicListEnvelopeAndPaging(t *testing.T) {
 		}
 	})
 
-	t.Run("列表项恰好八字段且不含 content", func(t *testing.T) {
+	t.Run("列表项恰好 10 字段且不含 content", func(t *testing.T) {
 		rec := sendJSON(t, engine, http.MethodGet, "/api/v1/posts?size=1", "", "")
 		resp := parseRaw(t, rec)
 
@@ -137,8 +139,8 @@ func TestPublicListEnvelopeAndPaging(t *testing.T) {
 		if len(data.Items) != 1 {
 			t.Fatalf("len(items) = %d, want 1", len(data.Items))
 		}
-		if len(data.Items[0]) != 8 {
-			t.Fatalf("摘要字段数 = %d, want 8: %v", len(data.Items[0]), data.Items[0])
+		if len(data.Items[0]) != 10 {
+			t.Fatalf("摘要字段数 = %d, want 10: %v", len(data.Items[0]), data.Items[0])
 		}
 		if _, ok := data.Items[0]["content"]; ok {
 			t.Fatal("列表项不应包含 content")
@@ -186,8 +188,8 @@ func TestPublicDetailNineFields(t *testing.T) {
 	if err := json.Unmarshal(resp.Data, &fields); err != nil {
 		t.Fatalf("解析详情失败: %v", err)
 	}
-	if len(fields) != 9 {
-		t.Fatalf("详情字段数 = %d, want 9: %v", len(fields), fields)
+	if len(fields) != 11 {
+		t.Fatalf("详情字段数 = %d, want 11: %v", len(fields), fields)
 	}
 	if _, ok := fields["content"]; !ok {
 		t.Fatal("详情应包含 content")

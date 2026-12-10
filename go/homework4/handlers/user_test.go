@@ -428,6 +428,13 @@ func TestUserHandlerUpdateProfileAvatarInvalid(t *testing.T) {
 	pending := mustCreateHandlerAvatarFile(t, userID, func(f *models.File) {
 		f.Status = models.FileStatusPending
 	})
+	rejected := mustCreateHandlerAvatarFile(t, userID, func(f *models.File) {
+		f.Status = models.FileStatusRejected
+	})
+	deleted := mustCreateHandlerAvatarFile(t, userID, nil)
+	if err := handlerTestDB.Delete(&models.File{}, deleted.ID).Error; err != nil {
+		t.Fatalf("软删测试文件失败: %v", err)
+	}
 
 	_, otherID := registerAndLogin(t, engine, "bob")
 	others := mustCreateHandlerAvatarFile(t, otherID, nil)
@@ -441,6 +448,9 @@ func TestUserHandlerUpdateProfileAvatarInvalid(t *testing.T) {
 		{"他人文件", others.ID, http.StatusNotFound, 40400},
 		{"attachment 用途", attachment.ID, http.StatusBadRequest, 40001},
 		{"pending 状态", pending.ID, http.StatusBadRequest, 40001},
+		{"rejected 状态", rejected.ID, http.StatusBadRequest, 40001},
+		{"已软删文件", deleted.ID, http.StatusNotFound, 40400},
+		{"伪造 file_id=0", 0, http.StatusNotFound, 40400},
 		{"不存在的文件", 999999, http.StatusNotFound, 40400},
 	}
 
@@ -470,5 +480,154 @@ func TestUserHandlerUpdateProfileEmptyBody(t *testing.T) {
 
 	if user := mustReadUser(t, userID); user.Nickname != "alice" || user.AvatarFileID != nil {
 		t.Fatalf("空请求修改了资料: %+v", user)
+	}
+}
+
+// DELETE /users/me/avatar：解绑后资料里没有头像，文件记录被软删。
+func TestUserHandlerDeleteAvatar(t *testing.T) {
+	engine, _ := newTestEngine(t)
+	token, userID := registerAndLogin(t, engine, "alice")
+
+	file := mustCreateHandlerAvatarFile(t, userID, nil)
+	rec := sendJSON(t, engine, http.MethodPut, mePath,
+		fmt.Sprintf(`{"avatar_file_id":%d}`, file.ID), token)
+	assertStatus(t, rec, http.StatusOK, 0)
+
+	rec = sendJSON(t, engine, http.MethodDelete, mePath+"/avatar", "", token)
+	assertStatus(t, rec, http.StatusOK, 0)
+
+	fields := assertProfileResponse(t, rec)
+	if fields["avatar_url"] != "" {
+		t.Fatalf("avatar_url = %v，期望空字符串", fields["avatar_url"])
+	}
+	if fields["nickname"] != "alice" {
+		t.Fatalf("nickname = %v，期望不变", fields["nickname"])
+	}
+
+	user := mustReadUser(t, userID)
+	if user.AvatarFileID != nil || user.AvatarURL != nil {
+		t.Fatalf("users 两列未清空: %+v", user)
+	}
+	row := mustReadHandlerFile(t, file.ID)
+	if !row.DeletedAt.Valid || row.Status != models.FileStatusDeleted {
+		t.Fatalf("文件未软删: status=%s deleted_at=%v", row.Status, row.DeletedAt)
+	}
+}
+
+// 本来就没有头像：解绑也返回 200，资料保持不变。
+func TestUserHandlerDeleteAvatarIdempotent(t *testing.T) {
+	engine, _ := newTestEngine(t)
+	token, _ := registerAndLogin(t, engine, "alice")
+
+	for i := 0; i < 2; i++ {
+		rec := sendJSON(t, engine, http.MethodDelete, mePath+"/avatar", "", token)
+		assertStatus(t, rec, http.StatusOK, 0)
+
+		fields := assertProfileResponse(t, rec)
+		if fields["avatar_url"] != "" {
+			t.Fatalf("第 %d 次解绑后 avatar_url = %v，期望空字符串", i+1, fields["avatar_url"])
+		}
+	}
+}
+
+func TestUserHandlerDeleteAvatarUnauthorized(t *testing.T) {
+	engine, _ := newTestEngine(t)
+
+	rec := sendJSON(t, engine, http.MethodDelete, mePath+"/avatar", "", "")
+	assertStatus(t, rec, http.StatusUnauthorized, 40100)
+}
+
+// 4.4：绑定成功后删该文件必须 409，不能让头像指向已删文件。
+func TestUserHandlerDeleteBoundAvatarFileConflict(t *testing.T) {
+	engine, _ := newTestEngine(t)
+	token, userID := registerAndLogin(t, engine, "alice")
+	file := mustCreateHandlerAvatarFile(t, userID, nil)
+
+	rec := sendJSON(t, engine, http.MethodPut, mePath,
+		fmt.Sprintf(`{"avatar_file_id":%d}`, file.ID), token)
+	assertStatus(t, rec, http.StatusOK, 0)
+
+	rec = sendJSON(t, engine, http.MethodDelete, fmt.Sprintf("/api/v1/files/%d", file.ID), "", token)
+	assertStatus(t, rec, http.StatusConflict, 40900)
+
+	if row := mustReadHandlerFile(t, file.ID); row.DeletedAt.Valid {
+		t.Fatal("已绑定头像的文件不应被删除")
+	}
+}
+
+// 9.3：解绑后文件已不可见，再走 DELETE /files/:id 不能报 409，按幂等成功处理。
+func TestUserHandlerDeleteAvatarThenDeleteFile(t *testing.T) {
+	engine, _ := newTestEngine(t)
+	token, userID := registerAndLogin(t, engine, "alice")
+	file := mustCreateHandlerAvatarFile(t, userID, nil)
+
+	rec := sendJSON(t, engine, http.MethodPut, mePath,
+		fmt.Sprintf(`{"avatar_file_id":%d}`, file.ID), token)
+	assertStatus(t, rec, http.StatusOK, 0)
+
+	rec = sendJSON(t, engine, http.MethodDelete, mePath+"/avatar", "", token)
+	assertStatus(t, rec, http.StatusOK, 0)
+
+	path := fmt.Sprintf("/api/v1/files/%d", file.ID)
+	for i := 0; i < 2; i++ {
+		rec = sendJSON(t, engine, http.MethodDelete, path, "", token)
+		assertStatus(t, rec, http.StatusOK, 0)
+	}
+
+	row := mustReadHandlerFile(t, file.ID)
+	if !row.DeletedAt.Valid || row.Status != models.FileStatusDeleted {
+		t.Fatalf("解绑后的文件状态 = %s deleted_at=%v，期望 deleted", row.Status, row.DeletedAt)
+	}
+}
+
+// 9.3：换头像后同一用户只留一个 attached_at 非空的文件，旧文件被解绑并软删。
+func TestUserHandlerReplaceAvatarLeavesSingleAttachment(t *testing.T) {
+	engine, _ := newTestEngine(t)
+	token, userID := registerAndLogin(t, engine, "alice")
+	first := mustCreateHandlerAvatarFile(t, userID, nil)
+	second := mustCreateHandlerAvatarFile(t, userID, nil)
+
+	var last *httptest.ResponseRecorder
+	for _, id := range []uint{first.ID, second.ID} {
+		last = sendJSON(t, engine, http.MethodPut, mePath,
+			fmt.Sprintf(`{"avatar_file_id":%d}`, id), token)
+		assertStatus(t, last, http.StatusOK, 0)
+	}
+
+	// 头像 URL 只会是公开 CDN 前缀 + 对象键，不能带签名参数或上传临时键。
+	fields := assertProfileResponse(t, last)
+	avatarURL, _ := fields["avatar_url"].(string)
+	if !strings.HasPrefix(avatarURL, "https://cdn.example.com/") {
+		t.Fatalf("avatar_url = %q，期望公开 CDN 前缀", avatarURL)
+	}
+	if strings.Contains(avatarURL, "incoming/") || strings.Contains(avatarURL, "X-Amz") ||
+		strings.Contains(avatarURL, "?") {
+		t.Fatalf("avatar_url 泄漏临时键或凭据: %q", avatarURL)
+	}
+
+	user := mustReadUser(t, userID)
+	if user.AvatarFileID == nil || *user.AvatarFileID != second.ID {
+		t.Fatalf("users.avatar_file_id = %v，期望 %d", user.AvatarFileID, second.ID)
+	}
+
+	oldRow := mustReadHandlerFile(t, first.ID)
+	if oldRow.AttachedAt != nil {
+		t.Fatalf("旧文件 %d 的 attached_at 未清空: %v", first.ID, oldRow.AttachedAt)
+	}
+	if !oldRow.DeletedAt.Valid || oldRow.Status != models.FileStatusDeleted {
+		t.Fatalf("旧文件未软删: status=%s deleted_at=%v", oldRow.Status, oldRow.DeletedAt)
+	}
+	if row := mustReadHandlerFile(t, second.ID); row.AttachedAt == nil {
+		t.Fatalf("新文件 %d 的 attached_at 未写入", second.ID)
+	}
+
+	var attached int64
+	if err := handlerTestDB.Unscoped().Model(&models.File{}).
+		Where("user_id = ? AND attached_at IS NOT NULL", userID).
+		Count(&attached).Error; err != nil {
+		t.Fatalf("统计 attached_at 失败: %v", err)
+	}
+	if attached != 1 {
+		t.Fatalf("attached_at 非空的文件数 = %d，期望 1", attached)
 	}
 }

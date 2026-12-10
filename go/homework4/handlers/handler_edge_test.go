@@ -38,7 +38,7 @@ func TestCreateCommentIgnoresForgedFields(t *testing.T) {
 	otherPost := createPostByToken(t, engine, bobToken, "other", "content")
 
 	body := fmt.Sprintf(
-		`{"content":"hello","user_id":%d,"post_id":%d,"status":"pending","username":"bob"}`,
+		`{"content":"hello","user_id":%d,"post_id":%d,"status":"approved","username":"bob"}`,
 		bobID, otherPost.ID,
 	)
 	rec := sendJSON(t, engine, http.MethodPost, commentPath(post.ID), body, aliceToken)
@@ -57,15 +57,15 @@ func TestCreateCommentIgnoresForgedFields(t *testing.T) {
 	if comment.Username != "alice" {
 		t.Fatalf("username = %q, 期望 alice", comment.Username)
 	}
-	assertCommentHasNoStatus(t, resp.Data)
+	assertCommentFields(t, resp.Data, models.CommentStatusPending)
 
-	// 落库状态必须是 approved，不能听请求体里的 pending。
+	// 迭代 4 / 6.1：落库状态必须是服务端默认的 pending，不能听请求体里的 approved。
 	var raw models.Comment
 	if err := conn.First(&raw, comment.ID).Error; err != nil {
 		t.Fatalf("查询评论失败: %v", err)
 	}
-	if raw.Status != models.CommentStatusApproved {
-		t.Fatalf("status = %q, 期望 approved", raw.Status)
+	if raw.Status != models.CommentStatusPending {
+		t.Fatalf("status = %q, 期望 pending", raw.Status)
 	}
 }
 

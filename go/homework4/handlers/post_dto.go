@@ -17,6 +17,8 @@ type postResponse struct {
 	Content   string    `json:"content"`
 	UserID    uint      `json:"user_id"`
 	Username  string    `json:"username"`
+	Nickname  string    `json:"nickname"`
+	AvatarURL string    `json:"avatar_url"`
 	Status    string    `json:"status"`
 	ViewCount int64     `json:"view_count"`
 	CreatedAt time.Time `json:"created_at"`
@@ -28,6 +30,8 @@ type postSummaryResponse struct {
 	Title     string    `json:"title"`
 	UserID    uint      `json:"user_id"`
 	Username  string    `json:"username"`
+	Nickname  string    `json:"nickname"`
+	AvatarURL string    `json:"avatar_url"`
 	Status    string    `json:"status"`
 	ViewCount int64     `json:"view_count"`
 	CreatedAt time.Time `json:"created_at"`
@@ -54,6 +58,8 @@ func toPostResponse(p *models.Post) postResponse {
 		Content:   p.Content,
 		UserID:    p.UserID,
 		Username:  p.User.Username,
+		Nickname:  p.User.Nickname,
+		AvatarURL: p.User.AvatarURL,
 		Status:    p.Status,
 		ViewCount: p.ViewCount,
 		CreatedAt: p.CreatedAt,
@@ -75,6 +81,8 @@ func toPostSummary(p *models.Post) postSummaryResponse {
 		Title:     p.Title,
 		UserID:    p.UserID,
 		Username:  p.User.Username,
+		Nickname:  p.User.Nickname,
+		AvatarURL: p.User.AvatarURL,
 		Status:    p.Status,
 		ViewCount: p.ViewCount,
 		CreatedAt: p.CreatedAt,

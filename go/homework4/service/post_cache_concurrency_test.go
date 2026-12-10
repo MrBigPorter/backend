@@ -59,7 +59,7 @@ func TestCacheConcurrentReadsAndUpdate(t *testing.T) {
 
 	// 让一部分读者先跑起来，再改标题触发缓存失效
 	time.Sleep(50 * time.Millisecond)
-	if _, err := env.Update(ctx, user.ID, post.ID, strPtr("新标题"), nil); err != nil {
+	if _, err := env.Update(ctx, false, user.ID, post.ID, strPtr("新标题"), nil); err != nil {
 		t.Fatalf("并发更新失败: %v", err)
 	}
 

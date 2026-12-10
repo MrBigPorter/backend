@@ -148,7 +148,7 @@ func (h *PostHandler) Update(c *gin.Context) {
 		return
 	}
 	//2.调用service，判断报错类型
-	post, err := h.post.Update(c.Request.Context(), userID, uint(id), req.Title, req.Content)
+	post, err := h.post.Update(c.Request.Context(), currentIsAdmin(c), userID, uint(id), req.Title, req.Content)
 	if err != nil {
 		//参数不合法
 		if errors.Is(err, service.ErrInvalidInput) {
@@ -188,7 +188,7 @@ func (h *PostHandler) Delete(c *gin.Context) {
 		return
 	}
 	//调用service：文章不存在，无权操作，系统报错
-	err = h.post.Delete(c.Request.Context(), userID, uint(id))
+	err = h.post.Delete(c.Request.Context(), currentIsAdmin(c), userID, uint(id))
 	if err != nil {
 		if errors.Is(err, service.ErrPostNotFound) {
 			response.NotFound(c, "资源不存在")

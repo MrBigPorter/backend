@@ -96,8 +96,8 @@ func TestConcurrentDeleteSamePost50Rounds(t *testing.T) {
 	for i := 0; i < crossoverRounds; i++ {
 		post := mustCreatePost(t, env, user.ID, fmt.Sprintf("并发删除-%d", i), "内容")
 		errs := barrierRun(
-			func() error { return env.Delete(context.Background(), user.ID, post.ID) },
-			func() error { return env.Delete(context.Background(), user.ID, post.ID) },
+			func() error { return env.Delete(context.Background(), false, user.ID, post.ID) },
+			func() error { return env.Delete(context.Background(), false, user.ID, post.ID) },
 		)
 
 		success := 0
@@ -122,7 +122,7 @@ func TestPublishAndDeleteConcurrent50Rounds(t *testing.T) {
 		post := mustCreateDraftPost(t, env, user.ID, fmt.Sprintf("发布对阵删除-%d", i), "内容")
 		errs := barrierRun(
 			func() error { return env.Publish(context.Background(), user.ID, post.ID) },
-			func() error { return env.Delete(context.Background(), user.ID, post.ID) },
+			func() error { return env.Delete(context.Background(), false, user.ID, post.ID) },
 		)
 
 		// 发布可能赢也可能输给删除；只有一次删除，所以删除必须成功。
@@ -144,10 +144,10 @@ func TestUpdateAndDeleteConcurrent50Rounds(t *testing.T) {
 		newTitle := fmt.Sprintf("新标题-%d", i)
 		errs := barrierRun(
 			func() error {
-				_, err := env.Update(context.Background(), user.ID, post.ID, &newTitle, nil)
+				_, err := env.Update(context.Background(), false, user.ID, post.ID, &newTitle, nil)
 				return err
 			},
-			func() error { return env.Delete(context.Background(), user.ID, post.ID) },
+			func() error { return env.Delete(context.Background(), false, user.ID, post.ID) },
 		)
 
 		// 更新输给删除时是 404；赢的时候也不能把 deleted_at 清掉。

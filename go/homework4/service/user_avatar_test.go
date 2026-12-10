@@ -26,6 +26,9 @@ import (
 // testAvatarBaseURL 是拼 avatar_url 的公开桶前缀，测试里显式固定。
 const testAvatarBaseURL = "https://cdn.example.com"
 
+// testAvatarBucket 是头像最终对象所在桶，必须和 mustCreateAvatarFile 写的 FinalBucket 一致。
+const testAvatarBucket = "blog-public"
+
 // avatarFileSeq 保证同一个测试库里的 incoming_key/final_key 唯一。
 var avatarFileSeq atomic.Uint64
 

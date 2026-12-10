@@ -190,11 +190,15 @@ func (s *PostService) Get(ctx context.Context, postID uint) (*models.Post, error
 		var snap postSnapshot
 		if json.Unmarshal(data, &snap) == nil {
 			// JSON 解析成功
-			vc, err := s.posts.FindPublishedViewCount(ctx, postID)
+			meta, err := s.posts.FindPublishedMeta(ctx, postID)
 			if err == nil {
-				// 文章还在
+				// 文章还在：浏览数与作者资料都以这次查询为准，
+				// 快照里只放不常变的正文信息，避免资料改完仍读旧值。
 				post := snap.toPost()
-				post.ViewCount = vc
+				post.ViewCount = meta.ViewCount
+				post.User.Username = meta.Username
+				post.User.Nickname = meta.Nickname
+				post.User.AvatarURL = meta.AvatarURL
 				// 直接返回
 				return s.applyViewCount(ctx, post), nil
 			}
@@ -267,7 +271,7 @@ func (s *PostService) applyViewCount(_ context.Context, post *models.Post) *mode
 }
 
 // Update 局部更新文章；判断顺序固定为 400 → 404 → 403。
-func (s *PostService) Update(ctx context.Context, userID, postID uint, title, content *string) (*models.Post, error) {
+func (s *PostService) Update(ctx context.Context, isAdmin bool, userID, postID uint, title, content *string) (*models.Post, error) {
 	// 1. 两个字段都没传视为参数错误；传了的字段必须合法
 	// *string 才能区分“没传”（nil）和“传了空串”
 	if title == nil && content == nil {
@@ -298,10 +302,13 @@ func (s *PostService) Update(ctx context.Context, userID, postID uint, title, co
 	if err != nil {
 		return nil, err
 	}
-	// 3. 再判作者：草稿对非作者 404，已发布对非作者 403。
-	if err := s.checkAuthor(existing, userID); err != nil {
-		return nil, err
+	if !isAdmin {
+		// 3. 再判作者：草稿对非作者 404，已发布对非作者 403。
+		if err := s.checkAuthor(existing, userID); err != nil {
+			return nil, err
+		}
 	}
+
 	// 4. 只把本次传入的字段放进 map：Updates(map) 生成的 SQL 只包含这些列，
 	//    不会像 Save 那样整行写回，避免并发更新不同字段时互相覆盖。
 	updates := map[string]any{}
@@ -313,7 +320,13 @@ func (s *PostService) Update(ctx context.Context, userID, postID uint, title, co
 	}
 	// 5. WHERE 里再带一次 user_id，防止预查之后文章易主；
 	//    文章若已被并发删除，RowsAffected 为 0，按 404 处理。
-	rows, err := s.posts.UpdateFields(ctx, postID, userID, updates)
+	var rows int64
+	if isAdmin {
+		rows, err = s.posts.UpdateFieldsAsAdmin(ctx, postID, updates)
+	} else {
+		rows, err = s.posts.UpdateFields(ctx, postID, userID, updates)
+	}
+
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +347,7 @@ func (s *PostService) Update(ctx context.Context, userID, postID uint, title, co
 }
 
 // Delete 删除作者本人的文章；文章不存在或已被删除返回 ErrPostNotFound。
-func (s *PostService) Delete(ctx context.Context, userID, postID uint) error {
+func (s *PostService) Delete(ctx context.Context, isAdmin bool, userID, postID uint) error {
 	// 1. 查文章：不存在 404，数据库错误原样返回
 	existing, err := s.posts.FindForAuth(ctx, postID)
 	if errors.Is(err, repository.ErrNotFound) {
@@ -343,13 +356,22 @@ func (s *PostService) Delete(ctx context.Context, userID, postID uint) error {
 	if err != nil {
 		return err
 	}
-	// 2. 非作者：草稿 404，已发布 403。
-	if err := s.checkAuthor(existing, userID); err != nil {
-		return err
+	if !isAdmin {
+		// 2. 非作者：草稿 404，已发布 403。
+		if err := s.checkAuthor(existing, userID); err != nil {
+			return err
+		}
 	}
+
 	// 3. 条件删除：WHERE 再带一次 user_id，防止判断之后文章易主；
-	//    并发删除导致 RowsAffected 为 0 时按 404 处理。
-	rows, err := s.posts.Delete(ctx, postID, userID)
+	//    并发删除导致 RowsAffected 为 0 时按 404 处理。'
+	var rows int64
+	if isAdmin {
+		rows, err = s.posts.DeleteAsAdmin(ctx, postID)
+	} else {
+		rows, err = s.posts.Delete(ctx, postID, userID)
+	}
+
 	if err != nil {
 		return err
 	}

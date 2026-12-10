@@ -34,7 +34,7 @@ func (stubPost) PostRoutes(public, protected *gin.RouterGroup) {
 
 type stubComment struct{}
 
-func (stubComment) CommentRoutes(_, _ *gin.RouterGroup) {}
+func (stubComment) CommentRoutes(_, _, _ *gin.RouterGroup) {}
 
 // stubUser 只注册资料路由，用来断言 router 把 User 契约挂到了 protected 组。
 type stubUser struct{}

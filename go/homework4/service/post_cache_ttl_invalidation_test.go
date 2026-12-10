@@ -98,7 +98,7 @@ func TestInvalidationDeletesBothKeys(t *testing.T) {
 			t.Fatal("预热后应有 detail key")
 		}
 
-		if _, err := env.Update(ctx, user.ID, post.ID, strPtr("新标题"), nil); err != nil {
+		if _, err := env.Update(ctx, false, user.ID, post.ID, strPtr("新标题"), nil); err != nil {
 			t.Fatalf("Update 失败: %v", err)
 		}
 		if fc.has(cache.PostDetailKey(post.ID)) || fc.has(cache.PostMissKey(post.ID)) {
@@ -120,7 +120,7 @@ func TestInvalidationDeletesBothKeys(t *testing.T) {
 			t.Fatal("预热后应有 detail key")
 		}
 
-		if err := env.Delete(ctx, user.ID, post.ID); err != nil {
+		if err := env.Delete(ctx, false, user.ID, post.ID); err != nil {
 			t.Fatalf("Delete 失败: %v", err)
 		}
 		if fc.has(cache.PostDetailKey(post.ID)) || fc.has(cache.PostMissKey(post.ID)) {

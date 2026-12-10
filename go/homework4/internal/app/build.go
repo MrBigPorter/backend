@@ -121,9 +121,6 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 	userRepo := repository.NewUserRepository(dbConn)
 	authSvc := service.NewAuthService(userRepo, cfg.JWTSecret)
 	authHandler := handlers.NewAuthHandler(authSvc)
-	// 用户资料接口：读资料/改密共用 AuthService；改昵称+头像走 UserService（需要 files 和公共桶地址）。
-	userSvc := service.NewUserService(userRepo, repository.NewFileRepository(dbConn), cfg.R2PublicBaseURL)
-	userHandler := handlers.NewUserHandler(authSvc, userSvc)
 
 	postRepo := repository.NewPostRepository(dbConn)
 	postSvc := service.NewPostService(postRepo).
@@ -168,6 +165,13 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 	}
 
 	fileRepo := repository.NewFileRepository(dbConn)
+	// 用户资料接口：读资料/改密共用 AuthService；改昵称+头像走 UserService。
+	// 解绑头像、换头像都要删对象，所以 UserService 同样需要 store 和公共桶名；
+	// logger 只用于记录旧头像清理失败（best-effort，不影响响应）。
+	userSvc := service.NewUserService(userRepo, fileRepo, store, cfg.R2PublicBucket, cfg.R2PublicBaseURL).
+		WithFileServiceEnabled(cfg.UploadEnabled).
+		WithLogger(log)
+	userHandler := handlers.NewUserHandler(authSvc, userSvc)
 	fileSvc := service.NewFileService(fileRepo, store, service.FileServiceOptions{
 		PrivateBucket:      cfg.R2PrivateBucket,
 		PublicBucket:       cfg.R2PublicBucket,

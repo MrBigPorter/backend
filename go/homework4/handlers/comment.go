@@ -21,11 +21,14 @@ func NewCommentHandler(comment *service.CommentService) *CommentHandler {
 	return &CommentHandler{comment: comment}
 }
 
-// CommentRoutes 设置评论相关的路由
-func (h *CommentHandler) CommentRoutes(public, protected *gin.RouterGroup) {
+// CommentRoutes 设置评论相关的路由。
+// admin 组由 router 挂 RequireAuth + RequireAdmin，只有管理员能到达审核接口。
+func (h *CommentHandler) CommentRoutes(public, protected, admin *gin.RouterGroup) {
 	public.GET("/posts/:id/comments", h.List)
 	protected.POST("/posts/:id/comments", h.Create)
 	protected.DELETE("/comments/:id", h.Delete)
+	admin.GET("/comments/pending", h.ListPending)
+	admin.PATCH("/comments/:id/status", h.Review)
 }
 
 // Create 创建评论
@@ -132,4 +135,59 @@ func (h *CommentHandler) Delete(c *gin.Context) {
 	}
 	// 返回结果
 	response.Ok(c, nil)
+}
+
+// ListPending 返回待审核评论队列（仅管理员）。
+// 复用评论列表的六字段信封与九字段 DTO。
+func (h *CommentHandler) ListPending(c *gin.Context) {
+	// 分页参数：非法直接 400，不查库
+	params, err := parsePage(c)
+	if err != nil {
+		response.BadRequest(c, "参数不合法")
+		return
+	}
+	page, err := h.comment.ListPending(c.Request.Context(), params)
+	if err != nil {
+		logger.FromContext(c.Request.Context()).Error("list pending comments failed", "err", err)
+		respondInternal(c, err, "服务器内部错误")
+		return
+	}
+	response.Ok(c, newPageResponse(pagination.Page[commentResponse]{
+		Items: toCommentResponses(page.Items),
+		Total: page.Total,
+		Page:  page.Page,
+		Size:  page.Size,
+	}))
+}
+
+// Review 审核评论（仅管理员）：approved 通过、rejected 拒绝。
+func (h *CommentHandler) Review(c *gin.Context) {
+	// 评论 ID 非法时不查库
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		response.BadRequest(c, "参数不合法")
+		return
+	}
+	// 请求体非法（含空 status）也走 400；具体状态值由 service 校验。
+	req := commentReviewRequest{}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "参数不合法")
+		return
+	}
+	comment, err := h.comment.ReviewComment(c.Request.Context(), uint(id), req.Status)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrInvalidInput):
+			response.BadRequest(c, "参数不合法")
+		case errors.Is(err, service.ErrCommentNotFound):
+			response.NotFound(c, "评论不存在")
+		case errors.Is(err, service.ErrCommentAlreadyReviewed):
+			response.Conflict(c, "评论已审核")
+		default:
+			logger.FromContext(c.Request.Context()).Error("review comment failed", "err", err)
+			respondInternal(c, err, "服务器内部错误")
+		}
+		return
+	}
+	response.Ok(c, toCommentResponse(*comment))
 }

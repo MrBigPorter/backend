@@ -12,6 +12,7 @@ import (
 	"blog/db"
 	"blog/migrations"
 	"blog/models"
+	"blog/pkg/storage"
 	"blog/repository"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -73,7 +74,7 @@ func newTestAuthService(t *testing.T) *authTestEnv {
 
 	return &authTestEnv{
 		AuthService: NewAuthService(userRepo, "test-secret"),
-		userSvc:     NewUserService(userRepo, repository.NewFileRepository(conn), testAvatarBaseURL),
+		userSvc:     NewUserService(userRepo, repository.NewFileRepository(conn), storage.Disabled{}, testAvatarBucket, testAvatarBaseURL),
 		db:          conn,
 	}
 }

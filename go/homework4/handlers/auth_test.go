@@ -8,6 +8,8 @@ import (
 	"blog/db"
 	"blog/handlers"
 	"blog/migrations"
+	"blog/pkg/cache"
+	"blog/pkg/storage"
 	"blog/repository"
 	"blog/router"
 	"blog/service"
@@ -18,6 +20,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -39,6 +42,32 @@ type apiResponse struct {
 // 所以这里把 handler 测试的表放进独立 schema，彼此看不见。
 // 建表走 migrations.Up，和线上用同一套 SQL。
 func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
+	t.Helper()
+	return newTestEngineWithOptions(t, nil, true)
+}
+
+// newTestEngineWithCache 允许用例注入缓存；store 为 nil 时保持 Noop，
+// 和原有的“每次请求都查库”行为一致。
+func newTestEngineWithCache(t *testing.T, store cache.Store) (*gin.Engine, *gorm.DB) {
+	t.Helper()
+	return newTestEngineWithOptions(t, store, true)
+}
+
+// newTestEngineWithFilesDisabled 模拟 upload_enabled=false：上传接口与头像绑定
+// 都应返回 503，改昵称、解绑头像等不依赖对象存储的操作照常可用。
+func newTestEngineWithFilesDisabled(t *testing.T) (*gin.Engine, *gorm.DB) {
+	t.Helper()
+	return newTestEngineWithOptions(t, nil, false)
+}
+
+func newTestEngineWithOptions(t *testing.T, store cache.Store, filesEnabled bool) (*gin.Engine, *gorm.DB) {
+	t.Helper()
+	return newTestEngineWithRouterOptions(t, store, filesEnabled)
+}
+
+// newTestEngineWithRouterOptions 在标准测试链路上追加 router.Option。
+// 9.7 用它注入写进内存 buffer 的 logger，检查 request_id 是否贯穿响应头和日志。
+func newTestEngineWithRouterOptions(t *testing.T, store cache.Store, filesEnabled bool, opts ...router.Option) (*gin.Engine, *gorm.DB) {
 	t.Helper()
 
 	dsn := os.Getenv("TEST_DATABASE_URL")
@@ -103,20 +132,32 @@ func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 	userSvc := service.NewUserService(
 		repository.NewUserRepository(conn),
 		repository.NewFileRepository(conn),
+		storage.Disabled{},
+		"blog-public",
 		"https://cdn.example.com",
-	)
-	postSvc := service.NewPostService(repository.NewPostRepository(conn))
+	).WithFileServiceEnabled(filesEnabled)
+	postSvc := service.NewPostService(repository.NewPostRepository(conn)).WithCache(store)
 	commentSvc := service.NewCommentService(repository.NewCommentRepository(conn), repository.NewPostRepository(conn))
+	// 文件删除接口也挂进测试引擎：头像绑定后删文件必须返回 409（4.4）。
+	fileSvc := service.NewFileService(repository.NewFileRepository(conn), storage.Disabled{}, service.FileServiceOptions{})
+	// handler 测试不验证超时中间件；并行跑全量时 bcrypt 偶尔会超过默认 3s，
+	// 把「内部错误」用例误伤成 504。这里放宽预算，超时行为由 middleware/router 用例覆盖。
+	opts = append([]router.Option{
+		router.WithRequestTimeout(30 * time.Second),
+		router.WithUploadTimeout(60 * time.Second),
+	}, opts...)
 	engine := router.New(
 		router.Handlers{
 			Auth:    handlers.NewAuthHandler(svc),
 			User:    handlers.NewUserHandler(svc, userSvc),
 			Post:    handlers.NewPostHandler(postSvc),
 			Comment: handlers.NewCommentHandler(commentSvc),
+			Upload:  handlers.NewUploadHandler(fileSvc),
 			Health:  handlers.NewHealthHandler(sqlDB),
 		},
 		conn,
 		"test-secret",
+		opts...,
 	)
 	handlerTestDB = conn
 	return engine, conn

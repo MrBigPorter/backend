@@ -104,7 +104,7 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 | `UPLOAD_RATE_RPS` / `UPLOAD_RATE_BURST` | `1` / `10` | 上传接口按用户令牌桶 |
 
 - 启动校验：TTL 范围 `presign`/`file_url` 1m–1h、`pending` 1h–7d、`request_timeout` 5–60s；大小与数量必须为正；`avatar ≤ image ≤ video`；头像尺寸上限不大于通用图片；公开域名必须 https 且无尾斜杠。`upload_request_timeout` 还要满足「加 5s 余量 ≤ `WriteTimeout` 45s」且「≤ 优雅关闭等待 35s」，因此实际上限是 30s（`31s`/`45s` 启动失败）。所有非法项用 `errors.Join` 一次报全
-- R2 降级：`upload_enabled=false` → Disabled；`upload_enabled=true` 且 R2 字段**全空**时，`dev`/`test` 降级 Disabled 并 warn，`prod` 启动失败（`storage: upload_enabled=true 但 R2 配置为空`）；字段**部分缺失**时所有环境启动失败，错误列出缺少项（`storage: R2 配置不完整，缺少 ...`）
+- R2 降级：`upload_enabled=false` → Disabled；`upload_enabled=true` 且 R2 字段**全空**时，`dev`/`test` 降级 Disabled 并 warn，`prod` 启动失败（`storage: upload_enabled=true 但 R2 配置为空`）；字段**部分缺失**时所有环境启动失败，错误列出缺少项（`storage: R2 配置不完整，缺少 ...`）。同一开关会传给 `UserService`：关闭时带 `avatar_file_id` 的资料更新返回 503/`50301`，只改昵称和解绑头像不受影响
 - 生产必填：`UPLOAD_ENABLED=true` 时必须提供 `R2_ACCOUNT_ID`（或 `R2_ENDPOINT`）、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`、`R2_PRIVATE_BUCKET`、`R2_PUBLIC_BUCKET`、`R2_PUBLIC_BASE_URL`
 - 日志脱敏：只记 `request_id/file_id/user_id/purpose/size/status`；预签名 URL、`Authorization`、R2 access key/secret 绝不进日志
 - 上传组中间件顺序：`RequireAuth` → `Timeout(UPLOAD_REQUEST_TIMEOUT=30s)` → 按 `user:<id>` 限流。超时必须由上传组自己挂：`context.WithTimeout` 只能收紧、不能延长父组 deadline，公开组的 3s 无法继承成 30s。上传组与公开组各用独立的 `RateLimiter` 实例，桶互不消耗，关闭时随 `deps.close` 一起 `Close`

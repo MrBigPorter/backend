@@ -105,7 +105,7 @@ func (f *fakeCache) counts() (gets, sets, dels int) {
 }
 
 // 第一次 miss 查库并写快照；第二次 hit 不再查整行，标题来自缓存，
-// 但 view_count 仍从数据库读，并叠加内存计数。
+// 但 view_count 与作者昵称/头像仍从数据库实时读。
 func TestPostCacheMissThenHit(t *testing.T) {
 	env := newTestPostService(t)
 	fc := newFakeCache()
@@ -131,7 +131,7 @@ func TestPostCacheMissThenHit(t *testing.T) {
 		t.Fatalf("第一次缓存调用 gets=%d sets=%d，期望 2/1（详情 key + 负缓存 key）", gets, sets)
 	}
 
-	// 快照必须恰好 8 个字段，且不含 view_count / deleted_at / token_version
+	// 快照必须恰好 8 个字段，且不含 view_count / 作者可变字段 / deleted_at / token_version
 	var snap map[string]any
 	if err := json.Unmarshal(fc.data[cache.PostDetailKey(post.ID)], &snap); err != nil {
 		t.Fatalf("快照不是合法 JSON: %v", err)
@@ -139,19 +139,23 @@ func TestPostCacheMissThenHit(t *testing.T) {
 	if len(snap) != 8 {
 		t.Fatalf("快照字段数 = %d，期望 8：%v", len(snap), snap)
 	}
-	for _, k := range []string{"view_count", "deleted_at", "token_version"} {
+	for _, k := range []string{"view_count", "nickname", "avatar_url", "deleted_at", "token_version"} {
 		if _, ok := snap[k]; ok {
 			t.Fatalf("快照不应包含 %q：%v", k, snap)
 		}
 	}
 
-	// 绕过 service 直接改库，模拟缓存尚未失效
+	// 绕过 service 直接改库：标题和浏览数变了，作者资料也改了，模拟缓存尚未失效
 	if err := env.db.Model(&models.Post{}).Where("id = ?", post.ID).
 		Updates(map[string]any{"title": "改过的标题", "view_count": int64(7)}).Error; err != nil {
 		t.Fatalf("直接改库失败: %v", err)
 	}
+	if err := env.db.Model(&models.User{}).Where("id = ?", user.ID).
+		Updates(map[string]any{"nickname": "波特", "avatar_url": "https://cdn.example.com/porter.png"}).Error; err != nil {
+		t.Fatalf("更新测试用户资料失败: %v", err)
+	}
 
-	// 第二次：hit，标题仍是缓存里的旧值；view_count 读到 DB 的 7 + pending 2
+	// 第二次：hit，标题仍是缓存里的旧值；view_count 与作者资料读到 DB 新值
 	second, err := env.Get(ctx, post.ID)
 	if err != nil {
 		t.Fatalf("第二次 Get 失败: %v", err)
@@ -164,6 +168,9 @@ func TestPostCacheMissThenHit(t *testing.T) {
 	}
 	if second.User.Username != "porter" {
 		t.Fatalf("命中缓存后作者 = %q，期望 porter", second.User.Username)
+	}
+	if second.User.Nickname != "波特" || second.User.AvatarURL != "https://cdn.example.com/porter.png" {
+		t.Fatalf("命中缓存后昵称/头像 = %q/%q，期望库里的新值", second.User.Nickname, second.User.AvatarURL)
 	}
 	if gets, sets, _ := fc.counts(); gets != 3 || sets != 1 {
 		t.Fatalf("第二次后缓存调用 gets=%d sets=%d，期望 3/1（hit 不回写）", gets, sets)

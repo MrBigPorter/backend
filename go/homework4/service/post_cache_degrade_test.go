@@ -36,7 +36,7 @@ func TestCacheDelErrorDoesNotFailUpdate(t *testing.T) {
 	user := mustCreateUser(t, env, "porter")
 	post := mustCreatePost(t, env, user.ID, "旧标题", "正文")
 
-	updated, err := env.Update(context.Background(), user.ID, post.ID, strPtr("新标题"), nil)
+	updated, err := env.Update(context.Background(), false, user.ID, post.ID, strPtr("新标题"), nil)
 	if err != nil {
 		t.Fatalf("缓存删除失败不应影响 Update: %v", err)
 	}

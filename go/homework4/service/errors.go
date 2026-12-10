@@ -28,4 +28,6 @@ var (
 	ErrRoleForbidden = errors.New("role forbidden")
 	// ErrAvatarFileInvalid 绑定的文件不是本人上传的、用途不是 avatar、未就绪或已删除。
 	ErrAvatarFileInvalid = errors.New("avatar file invalid")
+	// ErrFileServiceUnavailable 文件服务未启用（上传功能关闭），头像绑定无法完成。
+	ErrFileServiceUnavailable = errors.New("file service unavailable")
 )

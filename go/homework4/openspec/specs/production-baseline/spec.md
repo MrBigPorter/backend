@@ -8,7 +8,7 @@
 
 ### Requirement: 版本化数据库迁移
 
-数据库结构 MUST 由 `migrations/` 下的版本化 SQL 管理，通过 `schema_migrations` 记录当前版本；应用启动 MUST NOT 执行 `AutoMigrate`。空库执行 `up` MUST 建立与现有环境一致的 `users`、`posts`、`comments` 表及索引/外键；`down` MUST 能按版本回退。000004 MUST 按「加可空无默认列 → 回填 `status='published'` → 设置默认 `draft` 与 NOT NULL → 建 CHECK/索引」的顺序执行，down 1 属有损回退。000006 MUST 在版本 5 之上创建 `files`、`video_transcodes`、`outbox`，down MUST 先删 `outbox`、`video_transcodes`，再删 `files`。
+数据库结构 MUST 由 `migrations/` 下的版本化 SQL 管理，通过 `schema_migrations` 记录当前版本；应用启动 MUST NOT 执行 `AutoMigrate`。空库执行 `up` MUST 建立与现有环境一致的 `users`、`posts`、`comments` 表及索引/外键；`down` MUST 能按版本回退。000004 MUST 按「加可空无默认列 → 回填 `status='published'` → 设置默认 `draft` 与 NOT NULL → 建 CHECK/索引」的顺序执行，down 1 属有损回退。000006 MUST 在版本 5 之上创建 `files`、`video_transcodes`、`outbox`，down MUST 先删 `outbox`、`video_transcodes`，再删 `files`。000007 MUST 在版本 6 之上增加用户资料列、`avatar_file_id` 外键、角色约束与两个索引，down MUST 按相反顺序回退。
 
 #### Scenario: 空库执行迁移
 
@@ -54,6 +54,26 @@
 
 - **WHEN** 在测试库执行 `up` → `down 1` → `up`
 - **THEN** 每次结构与首次 `up` 一致，无重复建表或残留对象错误
+
+#### Scenario: 从版本 6 升级到 000007
+
+- **WHEN** 版本 6 的数据库执行 `up`
+- **THEN** `users` 增加五列、`avatar_file_id` 外键、role CHECK 与两个索引，版本变为 7，`files`/`video_transcodes`/`outbox` 数据不变
+
+#### Scenario: 000007 回填与约束
+
+- **WHEN** 版本 6 已存在用户，执行 `up` 到 000007
+- **THEN** 历史用户 `nickname=username`、`role='user'`、`avatar_file_id` 为空，`nickname` 与 `role` 为 NOT NULL
+
+#### Scenario: 000007 down 有损
+
+- **WHEN** 从版本 7 执行 `down 1`
+- **THEN** 按相反顺序回退索引与五列，版本回到 6；昵称、角色、头像绑定与改密时间丢失，`files`/`video_transcodes`/`outbox` 不受影响
+
+#### Scenario: 000007 重复升降级
+
+- **WHEN** 在测试库执行 `up` → `down 1` → `up`
+- **THEN** 每次结构与首次 `up` 一致，无重复建列、约束或索引错误
 
 ### Requirement: 健康检查
 

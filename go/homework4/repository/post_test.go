@@ -212,6 +212,61 @@ func TestPostRepositoryFindPublishedByID(t *testing.T) {
 	})
 }
 
+// 缓存命中时只读可变字段：浏览数 + 作者公开资料，不读正文。
+func TestPostRepositoryFindPublishedMeta(t *testing.T) {
+	_, conn := newTestEnv(t)
+	repo := repository.NewPostRepository(conn)
+	alice := createUser(t, conn, "alice")
+	if err := conn.Model(&models.User{}).Where("id = ?", alice.ID).
+		Updates(map[string]any{"nickname": "小爱", "avatar_url": "https://cdn.example.com/alice.png"}).Error; err != nil {
+		t.Fatalf("更新测试用户资料失败: %v", err)
+	}
+
+	published := createPostWithStatus(t, conn, alice.ID, "已发布", models.PostStatusPublished)
+	if err := conn.Model(&models.Post{}).Where("id = ?", published.ID).
+		Update("view_count", int64(42)).Error; err != nil {
+		t.Fatalf("更新浏览数失败: %v", err)
+	}
+	draft := createPostWithStatus(t, conn, alice.ID, "草稿", models.PostStatusDraft)
+	deleted := createPostWithStatus(t, conn, alice.ID, "已删除", models.PostStatusPublished)
+	softDeletePost(t, conn, deleted)
+
+	t.Run("published 返回浏览数与作者资料", func(t *testing.T) {
+		got, err := repo.FindPublishedMeta(context.Background(), published.ID)
+		if err != nil {
+			t.Fatalf("查询失败: %v", err)
+		}
+		want := repository.PostCacheMeta{
+			ViewCount: 42, Username: "alice", Nickname: "小爱",
+			AvatarURL: "https://cdn.example.com/alice.png",
+		}
+		if *got != want {
+			t.Fatalf("返回 %+v，期望 %+v", *got, want)
+		}
+	})
+
+	t.Run("草稿视为不存在", func(t *testing.T) {
+		_, err := repo.FindPublishedMeta(context.Background(), draft.ID)
+		if !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("err = %v, 期望 ErrNotFound", err)
+		}
+	})
+
+	t.Run("软删视为不存在", func(t *testing.T) {
+		_, err := repo.FindPublishedMeta(context.Background(), deleted.ID)
+		if !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("err = %v, 期望 ErrNotFound", err)
+		}
+	})
+
+	t.Run("不存在", func(t *testing.T) {
+		_, err := repo.FindPublishedMeta(context.Background(), 999999)
+		if !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("err = %v, 期望 ErrNotFound", err)
+		}
+	})
+}
+
 // createPostAt 显式指定 created_at，用来构造「同一时间」的排序场景。
 func createPostAt(t *testing.T, conn *gorm.DB, userID uint, title, status string, createdAt time.Time) *models.Post {
 	t.Helper()

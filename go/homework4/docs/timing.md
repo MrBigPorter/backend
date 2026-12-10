@@ -29,7 +29,7 @@
 | | A2 | 缓存回填 stale set | 迟到的 `set` 把旧值装回，脏到 TTL 结束 | cache-aside + 写成功后 `Del`（`service/post.go`）；无版本号 / lease / CAS，`Del` 失败只记日志 | `TestCacheStaleAfterUpdate`、`TestCacheDelErrorDoesNotFailUpdate`；**无乱序窗口测试** |
 | | A3 | 对象存储与 DB 的先后 | 孤儿对象；DB 有记录但对象不存在 | complete 先 `Copy` 后提交事务，失败路径用 `Delete` 补偿（`service/file.go`）；进程在 Copy 后崩溃无恢复路径，janitor 只清 `incoming/` | `TestFileServiceCompleteCopyFailure`、`...DBFailureRollback`、`TestFileJanitorDeleteFailureStillRejects`；**无进程崩溃测试** |
 | | A4 | 迁移与发布顺序 | 新旧代码与表结构不兼容窗口 | 迁移规范有（加可空列 → 回填 → 设约束）；发布窗口、新旧版本共存未成文 | `migrations/` + `go test ./migrations`；发布顺序未验证 |
-| B 读路径一致性 | B1 | 读己之写 | 写完立刻读，命中旧缓存或旧快照 | 公开详情命中缓存后仍查一次 `FindPublishedViewCount`（`service/post.go`）；写操作成功后才删缓存；没有显式的 read-your-writes 契约 | `TestPostCacheMissThenHit`、`TestCacheStaleAfterUpdate` |
+| B 读路径一致性 | B1 | 读己之写 | 写完立刻读，命中旧缓存或旧快照 | 公开详情命中缓存后仍查一次 `FindPublishedMeta`（`service/post.go`），一次 JOIN 取回 `view_count` 与作者 `username/nickname/avatar_url`；作者资料改完下一次读立即生效，标题/正文靠写后 `Del`；没有全局 read-your-writes 契约 | `TestPostCacheMissThenHit`、`TestProfileUpdateVisibleInPostReads`、`TestCacheStaleAfterUpdate` |
 | | B2 | 缓存击穿 / 雪崩 | 热点 key 同时过期打穿 DB | `singleflight` 合并同 key 回源；TTL 基础 60s + 0–15s 抖动；负缓存 10s | `TestCachePenetrationConcurrentSameID`、`TestDetailTTLRange` |
 | | B3 | 缓存版本 / 租约 | 无法判断写回值是否已过期 | 无。`pkg/cache` 只暴露 `Get/Set/Del` | 无 |
 | C 时间与预算 | C1 | 超时预算递减 | 外层先超时、内层白干或写入已提交 | HTTP Write 45s / 关闭等待 35s；公共与保护组 3s、上传组 30s；compose `stop_grace_period` 40s；上传超时 + 5s 余量必须小于 45s 与 35s（`config/validate.go`）；DB 无应用级 `statement_timeout`，Kafka produce 只受调用方 ctx 约束 | `TestRouterGroupTimeouts`、`TestNewServerPreservesTimeouts`、`config` 预算测试；**下游统一预算表缺失** |

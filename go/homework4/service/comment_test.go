@@ -133,8 +133,9 @@ func TestCreateComment(t *testing.T) {
 	if comment.Content != "你好，世界" {
 		t.Fatalf("content = %q, 期望 trim 后的 %q", comment.Content, "你好，世界")
 	}
-	if comment.Status != models.CommentStatusApproved {
-		t.Fatalf("status = %q, 阶段 1 应为 %q", comment.Status, models.CommentStatusApproved)
+	// 迭代 4 / 6.1：新评论默认 pending，等待管理员审核。
+	if comment.Status != models.CommentStatusPending {
+		t.Fatalf("status = %q, 期望默认 %q", comment.Status, models.CommentStatusPending)
 	}
 	if comment.PostID != post.ID {
 		t.Fatalf("post_id = %d, 期望 %d", comment.PostID, post.ID)
@@ -154,8 +155,26 @@ func TestCreateComment(t *testing.T) {
 	if err := svc.db.First(&stored, comment.ID).Error; err != nil {
 		t.Fatalf("读取评论失败: %v", err)
 	}
-	if stored.Status != models.CommentStatusApproved || stored.Content != "你好，世界" {
+	if stored.Status != models.CommentStatusPending || stored.Content != "你好，世界" {
 		t.Fatalf("落库内容不符: %+v", stored)
+	}
+
+	// 6.1：pending 不出现在公开列表，但出现在管理员审核队列。
+	public, err := svc.ListByPost(context.Background(), post.ID, pagination.Normalize(1, 10))
+	if err != nil {
+		t.Fatalf("公开列表失败: %v", err)
+	}
+	if public.Total != 0 || len(public.Items) != 0 {
+		t.Fatalf("公开列表 total=%d items=%d，期望 0（pending 不可见）", public.Total, len(public.Items))
+	}
+
+	queue, total, err := repository.NewCommentRepository(svc.db).
+		ListByStatus(context.Background(), models.CommentStatusPending, 10, 0)
+	if err != nil {
+		t.Fatalf("审核队列查询失败: %v", err)
+	}
+	if total != 1 || len(queue) != 1 || queue[0].ID != comment.ID {
+		t.Fatalf("审核队列 total=%d len=%d，期望只含新评论 %d", total, len(queue), comment.ID)
 	}
 }
 
@@ -581,7 +600,7 @@ func TestDeletePostCascadesComments(t *testing.T) {
 	mustCreateComment(t, svc, author.ID, post.ID, "评论二")
 
 	postSvc := NewPostService(repository.NewPostRepository(svc.db))
-	if err := postSvc.Delete(context.Background(), author.ID, post.ID); err != nil {
+	if err := postSvc.Delete(context.Background(), false, author.ID, post.ID); err != nil {
 		t.Fatalf("删除文章失败: %v", err)
 	}
 

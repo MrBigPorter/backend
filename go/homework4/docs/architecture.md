@@ -276,13 +276,13 @@ worker / relay 是独立进程，不随 app 退出：
 
 HTTP 服务器硬超时（`internal/app/server.go`）：`ReadHeaderTimeout=5s`、`ReadTimeout=10s`、`WriteTimeout=45s`、`IdleTimeout=60s`，优雅关闭等待 35s；后两者从 `config.HTTPWriteTimeout` / `HTTPShutdownTimeout` 读取。配置校验保证 `upload_request_timeout + 5s` 不超过这两个上限（当前实际上限 30s），避免 handler 已超时但响应写不出去或被 Shutdown 截断。
 
-### 4.1 公开详情缓存与拦截（迭代 3）
+### 4.1 公开详情缓存与拦截（迭代 3–4）
 
 只覆盖 `GET /api/v1/posts/:id`。列表、搜索、热门、`GET /api/v1/posts/mine/:id` 都不经过缓存，直接查库。
 
 ```
 布隆过滤器（可能不存在 → 直接 404）
-  → 详情快照 blog:v1:post:detail:<id>（命中 → 回填 view_count → 返回）
+  → 详情快照 blog:v1:post:detail:<id>（命中 → 实时补 view_count 与作者资料 → 返回）
   → 负缓存   blog:v1:post:miss:<id>  （命中 → 直接 404）
   → singleflight（同 id 并发合并为一次）
   → 查库 → 回填详情快照 → 返回
@@ -292,7 +292,8 @@ HTTP 服务器硬超时（`internal/app/server.go`）：`ReadHeaderTimeout=5s`�
 |---|---|
 | 详情快照 TTL | `cache_ttl_seconds`（默认 60s）+ 0–15s 随机抖动（`detailTTL()`），避免一批 key 同时过期 |
 | 负缓存 TTL | 10s，只缓存「已确认不存在」，挡住同一 ID 的重复穿透 |
-| 缓存命中 | 快照只存标题/内容等公开字段；`view_count` 每次实时读取，不缓存 |
+| 缓存命中 | 快照只存标题/正文等不常变字段；`view_count` 与作者 `username`/`nickname`/`avatar_url` 每次用一条 `posts JOIN users` 实时读取（`FindPublishedMeta`），命中仍只有 1 次 DB 查询 |
+| 资料一致性 | 用户改昵称/头像**不失效**文章详情缓存；下次命中就从 `users` 读新值，因此无需维护「用户 → 文章」的反向索引 |
 | 缓存故障 | `Get/Set/Del` 报错只记 warn，按 miss 继续查库；响应不因 Redis 故障变 5xx |
 | 未配置 Redis | `REDIS_ADDR` 为空或启动 Ping 失败时注入 `cache.Noop{}`，行为等于每次查库 |
 
@@ -471,11 +472,14 @@ homework4/
 | ffmpeg 命令注入 | 恶意参数执行命令 | 参数数组调用、不经 shell；输入路径由服务端临时目录生成，文件名不来自用户 |
 | Kafka 消息泄露文件内容 | 日志/消息中出现隐私数据 | 消息只含 `job_id/file_id/attempt`；日志不记消息体、签名 URL、R2 密钥 |
 
-## 十、迭代 4 用户体系（已落地部分）
+## 十、迭代 4 用户体系（已落地，2026-12-10 归档）
 
 - 注册、登录、资料接口共用同一份八字段用户视图：`id`、`username`、`email`、`nickname`、`avatar_url`、`role`、`created_at`、`updated_at`；不返回 `password`、`token_version`、`avatar_file_id`、`deleted_at`
-- `GET /api/v1/users/me` 读资料，`PUT /api/v1/users/me` 只更新 `nickname`，`PUT /api/v1/users/me/password` 改密；三者都挂在 `RequireAuth` 之后
+- `GET /api/v1/users/me` 读资料，`PUT /api/v1/users/me` 更新昵称和/或绑定头像，`DELETE /api/v1/users/me/avatar` 解绑头像，`PUT /api/v1/users/me/password` 改密；四者都挂在 `RequireAuth` 之后
 - 昵称规则：trim 后 1–50 个 rune，拒绝 NUL/换行等控制字符；只写 `nickname` 一列，不整行 `Save`
+- 头像绑定只能选本人、`purpose=avatar`、`status=ready` 的文件（来自 presign → 直传 → complete 流程）；昵称与头像在同一个事务里完成：锁 `users` 行、新文件写 `files.attached_at`、旧文件清 `attached_at`、更新 `users.avatar_file_id`/`avatar_url`，失败整体回滚
+- `avatar_url` 由 `R2_PUBLIC_BASE_URL + "/" + files.final_key` 纯字符串拼接，不调用 R2 签名；八字段视图不暴露 `avatar_file_id`
+- 换头像/解绑后，旧文件的记录与公开桶对象在事务提交后 best-effort 清理；失败只记 warn（`cleanup old avatar failed`，带 `file_id`），不影响响应；重复绑定同一文件跳过清理
+- `files.attached_at` 非空的头像受删除保护（`DELETE /files/:id` 返回 409），解绑或换头像后自动清空
 - 改密成功执行 `token_version + 1`，当前 token 在内的所有旧 token 立即失效；响应 `data=null` 且带 `Cache-Control: no-store`
 - `role` 不加入 JWT；`RequireAuth` 每次按 `user_id` 查询 `token_version` 与 `role`，版本不符 401，数据库故障 503；`RequireAdmin` 基于上下文中从数据库读到的角色判断
-- 头像绑定/解绑（`avatar_file_id`、`DELETE /users/me/avatar`）在迭代 4 第 4 组实现，届时 `PUT /users/me` 再接受可选 `avatar_file_id`

@@ -108,11 +108,11 @@
 
 ### 迭代 1 — 评论 + 生产基线
 
-- 评论 service 创建：成功写 `approved` 并返回作者名；内容 trim 后存储；1000 字符成功、1001 字符 400；空白/缺失 400 且不写库；文章不存在 404；内容非法且文章不存在时 400 优先；检查后文章被删的 `23503` 映射 404；数据库断开返回错误
+- 评论 service 创建：成功写 `pending`（迭代 4 起；迭代 1–3 为 `approved`）并返回作者名；内容 trim 后存储；1000 字符成功、1001 字符 400；空白/缺失 400 且不写库；文章不存在 404；内容非法且文章不存在时 400 优先；检查后文章被删的 `23503` 映射 404；数据库断开返回错误
 - 评论 service 列表：空结果为非 nil 空切片；只返回 `approved` 且未软删除；按 `created_at ASC, id ASC`；软删除后 API 不可见但原始行仍存在；文章不存在 404
 - 评论 service 删除：作者软删除成功；非作者 403；不存在/重复删除 404；`RowsAffected=0` 竞态按 404；数据库断开返回错误
 - 评论级联：删除带评论的文章成功，评论随之删除
-- 评论 handler：发表 201 与六字段（无 `status`/`deleted_at`）、伪造 `user_id`/`status` 被忽略；400/401/403/404/500 全矩阵；公开列表无 token 200、带坏 token 仍 200；旧 token 401；删除 200/403/404
+- 评论 handler：发表 201 与九字段（含 `status`，无 `deleted_at`/`email`/`role` 等内部字段）、伪造 `user_id`/`status` 被忽略；400/401/403/404/500 全矩阵；公开列表无 token 200、带坏 token 仍 200；旧 token 401；删除 200/403/404
 - 迁移：空库 up 后三张表、外键、索引、CHECK 齐全；已有库接管不丢数据；down 1 可回退；再 up 一致；未迁移时应用启动快速失败
 - request-id：合法入站值原样回显（响应头、响应体、日志一致）；未带时生成 32 位 hex 且两次不同；非法/超长/空格/尖括号/重复头被替换，响应头只有一个值
 - 结构化日志：`pkg/logger` 的级别/格式解析（非法值报错）、context 往返与回退、`Discard`；访问日志 200 Info、4xx Warn、500 Error，字段含 method/path/status/latency/client_ip/size/request_id；handler 从 context 取到的 logger 带同一 rid。日志敏感信息与异步并发写入在迭代 2 的 logqueue 用例中覆盖
@@ -344,11 +344,138 @@ head -c 1024 /tmp/sample-h264.mp4 > /tmp/truncated.mp4
 
 ### 迭代 4 — 用户体系
 
-- 资料：更新昵称/头像；空昵称 400
-- 改密码：旧密码错 400；新密码可登录、旧密码失败
-- RBAC：user 删他人 403；admin 删他人 200；旧 token 不含 role 仍可鉴权，role 从数据库读取
-- 邮箱唯一：`Test@A.com` 与 `test@a.com` 冲突
-- 迁移：老用户回填 nickname=username、role=user；重复邮箱查重步骤生效
+执行前提同迭代 2，另有四个约定：
+
+- **文件服务用 fake，不启动 R2**：`go test` 不读 `R2_*`，头像用例直接用 `mustCreateAvatarFile` 往 `files` 表写 ready 行，service 层注入内存版 `fakeStore`（记录 `Delete` 调用）或 `storage.Disabled{}`；handler 用例走 `newTestEngine`（默认文件服务启用），关闭场景用 `newTestEngineWithFilesDisabled`。`UPLOAD_ENABLED` 只影响启动装配，测试里用 `WithFileServiceEnabled(false)` 构造关闭态，不需要改环境变量；真实启动验证见 8.1。
+- **缓存同样不连 Redis**：资料一致性用例用 `newTestEngineWithCache(t, newMemCache())`，断言改资料后详情缓存命中、作者字段取库里的新值。
+- **schema 与并发**：service 用 `public`，handlers 用 `handlers_test`（见 2.2）；同一包内数据库用例不加 `t.Parallel()`，不要并行跑两次 `go test ./service`。
+- **命令**：
+
+  ```bash
+  export TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable'
+  go test -race -count=1 ./service ./handlers ./repository ./migrations
+  # 只跑本迭代用例
+  go test -race -count=1 -v \
+    -run 'TestBindAvatar|TestReplaceAvatar|TestDeleteAvatar|TestChangePassword|TestAdmin|TestReviewComment|TestProfile|TestUserHandler|TestUserRepository|TestCommentRepository|TestPostRepositoryAdminOps|TestRequireAdmin' \
+    ./service ./handlers ./repository ./middleware
+  ```
+
+**正例**
+
+- 资料读写：`TestFindProfileByIDService`、`TestUpdateNicknameService`、`TestUserRepositoryFindProfileByID`、`TestUserRepositoryUpdateNickname`、`TestUserRepositoryUpdateProfile`、`TestUserHandlerGetProfile`、`TestUserHandlerUpdateProfile`；GET/PUT `/users/me` 200，返回八字段视图，昵称 trim 后入库
+- 改密：`TestChangePasswordService`、`TestUserHandlerChangePassword`；成功后新密码可登录、旧密码失败、`token_version + 1`、`password_updated_at` 写入
+- 头像绑定/换头像/解绑：`TestBindAvatarService`、`TestReplaceAvatarService`、`TestDeleteAvatarService`、`TestUserRepositoryBindAvatar`、`TestUserRepositoryClearAvatar`、`TestUserHandlerUpdateProfileBindAvatar`、`TestUserHandlerUpdateProfileNicknameAndAvatar`、`TestUserHandlerDeleteAvatar`、`TestUserHandlerReplaceAvatarLeavesSingleAttachment`；用户两列与 `files.attached_at` 一致，换头像清旧 `attached_at`，换完后同一用户只剩 1 个非空 `attached_at`
+- 资料一致性：`TestProfileUpdateVisibleInPostReads` 改昵称/头像后详情（缓存命中）、列表、热门、评论作者字段立即为新值
+- RBAC：`TestPostUpdateDeleteAsAdmin`、`TestPostRepositoryAdminOps`、`TestRequireAdmin`；admin 改删他人文章 200，role 每次请求从数据库读取，旧 token 不含 role 仍按库里角色鉴权
+- 评论审核：`TestAdminCommentQueue`、`TestAdminCommentQueueEmpty`、`TestAdminCommentReview`、`TestCommentRepositoryListByStatus`、`TestCommentRepositoryReview`；新评论默认 `pending`、公开列表不可见，approve 后可见
+- 迁移：`TestMigration000007Backfill`、`TestUsersRoleCheck`、`TestUsersEmailLowerUnique`；见下方「数据量」的准备步骤
+
+**反例**
+
+- 资料：`TestUserHandlerUpdateProfileValidation`（空昵称/超长/控制符/非法 JSON）、`TestUserHandlerUpdateProfileIgnoresProtectedFields`（username/email/role/avatar_url 被忽略）、`TestUserHandlerUpdateProfileEmptyBody`
+- 头像：`TestUserHandlerUpdateProfileAvatarInvalid`（他人文件/已软删/伪造 `file_id=0` 404，attachment/pending/rejected 400，且每个失败子用例都不改 nickname/avatar_file_id）、`TestUserHandlerDeleteBoundAvatarFileConflict`（已绑定头像的文件走 `/files/:id` 删除返回 409）
+- 改密：`TestUserHandlerChangePasswordWrongOld`、`TestUserHandlerChangePasswordInvalid`（旧密码错 400；新密码 <6、>72 字节、与原密码相同 400）
+- RBAC：`TestRequireAdminWithoutRole`、`TestAdminCommentRoutesRequireAdmin`（未登录 401、user 403，含不存在的 id）
+- 审核：`TestAdminCommentReview` 非法 status/id 400、不存在 404、重复审核与终态互转 409、文章软删后 404；`TestReviewCommentLifecycle` 评论/文章先软删后审核 404 与队列排除；`TestAdminCommentQueue` 非法 page 400
+- 邮箱唯一：`TestUsersEmailLowerUnique`；`Test@A.com` 与 `test@a.com` 冲突
+
+**并发**
+
+- 改密：`TestChangePasswordService` 的「50 并发改密只有一个成功」，goroutine 同一 start channel；`TestUserRepositoryChangePassword` 断言条件更新、`TestUserRepositoryIncrementTokenVersionConcurrent`
+- 头像绑定：`TestUserRepositoryBindAvatarConcurrent`（最终只有一个文件 attached 且与 users 行一致）、`TestUserRepositoryBindAvatarVsDelete`
+- 审核：`TestReviewCommentConcurrent` 用 20 goroutine × 50 轮同 start channel 并发审核，断言每轮恰好一个成功；`TestReviewCommentConcurrentMixed` 与 `TestAdminCommentReviewConcurrentMixed` 并发提交 approve/reject 混合，service 层每轮一个成功其余 `ErrCommentAlreadyReviewed`、handler 层每轮 1 个 200 其余 409，终态等于赢家且不能再互转；`TestReviewCommentLifecycle` 覆盖软删与审核交错
+- admin 写：`TestAdminUpdateConcurrent50Rounds`；并发更新同一文章不丢字段
+
+**异常/故障**
+
+- 文件服务关闭：`TestBindAvatarWhenFileServiceDisabled`、`TestUpdateProfileWhenFileServiceDisabled`、`TestDeleteAvatarWhenFileServiceDisabled`、`TestUpdateProfileAvatarWhenFileServiceDisabled`；绑定或带 `avatar_file_id` 更新返回 503/50301 且无半截写入；只改昵称、解绑头像不受影响
+- 数据库不可用：`TestUserHandlerGetProfileDatabaseUnavailable`、`TestUserHandlerUpdateProfileDatabaseUnavailable`、`TestUserHandlerChangePasswordDatabaseUnavailable` 返回 503/50301（鉴权中间件先失败），不泄露细节；`TestUserHandlerAuthDatabaseFailureThenRecovers` 用 GORM 查询回调临时让 `users` 报错，移除回调后同一 token 立即恢复 200
+- 文件仓库不可用：`TestUserHandlerAvatarFileRepoUnavailableThenRecovers` 只让 `files` 表查询报错 → 500/50000，昵称、头像与 `attached_at` 都不变；移除故障后同一请求 200 并成功绑定
+- bcrypt 极端输入：`TestUserHandlerPasswordExtremes`；10KB 密码与 25 个汉字（75 字节）登录、注册、改密全部 400/40000，不出现 500，也不泄露 `bcrypt`/`72`/`bytes`
+- 事务回滚：`TestUserRepositoryBindAvatar` 的「不合法的文件整体回滚」、`TestUserRepositoryUpdateProfile` 的「文件非法时昵称一起回滚」；用户两列与两个文件状态都不变
+- 旧头像清理失败：`TestReplaceAvatarService`、`TestDeleteAvatarService` 让 `fakeStore.Delete` 报错，主流程仍 200，只记 warn
+
+**生命周期**
+
+- 改密后旧 token：`TestChangePasswordService` 断言版本递增与 `password_updated_at`；旧 token 401 复用迭代 0 的登录/中间件用例
+- 绑定/解绑 `attached_at`：`TestUserRepositoryBindAvatar`、`TestUserRepositoryClearAvatar`、`TestUserRepositoryBindAvatarVsDelete`；重复绑定同一文件不把自己清掉
+- 解绑后再删文件：`TestUserHandlerDeleteAvatarThenDeleteFile`；解绑已把文件软删，随后 `/files/:id` 连删两次都按幂等 200，不会因 `attached_at` 已清空而误报 409
+- 迁移 6↔7：`TestMigration000007Backfill` 先 down 1（五列消失、版本回 6），再 up 回填 `nickname=username`、`role=user`、可选列为空；`nickname` NOT NULL；完整 6↔7 生命周期已在 9.4 演练（空库 up、有数据 up、重复邮箱失败、`CONCURRENTLY` 中断恢复、down/up，见下）
+- 迁移演练实测（2026-12-10，独立库）：空库全量 up → 7 干净；2 用户/1 文章/3 评论从 6 up → 7 用时 0.136s；`Dup@Example.com` 与 `dup@example.com` 让 up 失败为 `version=7 dirty=true` + 坏索引，去重并按 runbook 恢复后干净；10 万用户 + 20 万 pending 评论下用 `pg_cancel_backend` 中断 `CREATE UNIQUE INDEX CONCURRENTLY`，恢复后两索引 `indisvalid=t`、行数不变；完整 6→7 计时 1.713s
+- 进程退出：`TestRunGracefulShutdownWithInFlightProfileWrites`（8.2）；在途改密/资料/头像写请求在 SIGTERM 后全部 200、退出码 0、无 panic
+
+**数据量**
+
+- 10 万用户 + 20 万评论的迁移准备（1.6），只对独立演练库执行，**绝不连 `blog`**：
+
+  ```bash
+  # 1) 建演练库（容器名按 docs/runbook.md）
+  docker exec blog-db psql -U blog -d postgres -c "DROP DATABASE IF EXISTS blog_mig007;"
+  docker exec blog-db psql -U blog -d postgres -c "CREATE DATABASE blog_mig007;"
+  export DRILL_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_mig007?sslmode=disable'
+
+  # 2) 升到最新再退一步，得到 000007 之前的版本 6
+  DATABASE_URL="$DRILL_DATABASE_URL" go run ./cmd/migrate up
+  DATABASE_URL="$DRILL_DATABASE_URL" go run ./cmd/migrate down 1
+  DATABASE_URL="$DRILL_DATABASE_URL" go run ./cmd/migrate version   # version=6 dirty=false
+
+  # 3) 造 10 万用户 + 1 篇文章 + 20 万评论
+  psql "$DRILL_DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+  INSERT INTO users (username, email, password)
+  SELECT 'm7_user_' || g, 'm7_user_' || g || '@example.com', 'hash'
+  FROM generate_series(1, 100000) g;
+
+  INSERT INTO posts (title, content, user_id, status, view_count, created_at, updated_at)
+  SELECT 'm7 post', 'content', (SELECT min(id) FROM users), 'published', 0, now(), now();
+
+  INSERT INTO comments (post_id, user_id, content, status, created_at, updated_at)
+  SELECT (SELECT min(id) FROM posts),
+         (SELECT min(id) FROM users) + (g % 100000),
+         'comment ' || g, 'pending',
+         now() - (g || ' seconds')::interval,
+         now() - (g || ' seconds')::interval
+  FROM generate_series(1, 200000) g;
+  SQL
+
+  # 4) 计时迁移到 7
+  time DATABASE_URL="$DRILL_DATABASE_URL" go run ./cmd/migrate up
+
+  # 5) 两个索引必须有效
+  psql "$DRILL_DATABASE_URL" -qAt -c "
+    SELECT c.relname, i.indisvalid
+    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    WHERE c.relname IN ('users_email_lower_uidx', 'idx_comments_pending_created_at_id')
+    ORDER BY 1;"
+  ```
+
+- 迁移前删掉演练库即可重跑；耗时与 `indisvalid=true` 记入 [test-report.md](test-report.md)。
+- 验证 `CREATE INDEX CONCURRENTLY` 不阻塞写入：第 4 步执行时另开终端跑下面的循环，`up` 返回后停掉；每条插入的耗时应保持毫秒级。回填后 `SET NOT NULL` 会短暂持排他锁，这是收紧约束的预期代价，不属于索引阻塞。
+
+  ```bash
+  while :; do
+    psql "$DRILL_DATABASE_URL" -qAt -c \
+      "INSERT INTO users (username, email, password, nickname)
+       VALUES ('m7_probe_' || clock_timestamp()::text,
+               'm7_probe_' || clock_timestamp()::text || '@example.com',
+               'hash', 'probe')" >/dev/null 2>&1 || true   # 加列前失败可忽略
+    sleep 0.05
+  done
+  ```
+- 20 万 pending 评论的审核队列 `EXPLAIN (ANALYZE, BUFFERS)` 与响应字节在 9.5 实测：数据查询命中 `Index Scan using idx_comments_pending_created_at_id`（20 行，0.090ms，`shared hit=6`）；`count(*)` 走 `Parallel Seq Scan`（20.378ms，200k pending 全量计数）；HTTP `size=20` 返回 4313 bytes / 23.9ms，`size=1000` 被夹到 100，返回 20953 bytes / 16.0ms、`total=200000`、`items=100`；同一请求固定 4 条 SQL（鉴权、count、`users` 预加载、列表），无 N+1。这些是手工 drill，不放进 `go test`。
+
+**安全**
+
+- 公开投影：`TestUserQueryOnlySelectsPublicColumns`、`TestUserRepositoryFindProfileByID`；响应与 SQL 日志不出现 password、token_version、role、avatar_file_id、email
+- 越权：`TestUserHandlerUpdateProfileIgnoresProtectedFields`（不能自改 username/email/role/avatar_url）、`TestAdminCommentRoutesRequireAdmin`、`TestPostUpdateDeleteAsAdmin`（user 删他人文章 403）
+- 头像归属：`TestUserHandlerUpdateProfileAvatarInvalid` 他人文件按 404，不泄露文件是否存在
+- 头像 URL：`TestUserHandlerReplaceAvatarLeavesSingleAttachment` 断言 `avatar_url` 只含公开 CDN 前缀与对象键，不含 `incoming/` 临时键、`X-Amz` 签名参数或查询串，响应不暴露对象存储 endpoint/凭据
+- 密码：改密/登录响应不含密码字段，日志不出现明文密码（复用迭代 0 登录用例的断言）
+
+**观测**
+
+- request_id 贯穿：`TestUserObservabilityForbiddenRequestID`、`TestUserObservabilityConflictRequestID`、`TestUserObservabilityUnavailableRequestID`、`TestUserObservabilityPasswordChangeRequestID` 用固定 `X-Request-ID` 驱动 403/409/503/200，断言响应头、响应体、访问日志三处 `request_id` 一致，访问日志级别分别为 WARN/WARN/ERROR/INFO
+- 错误日志：`TestUserObservabilityInternalErrorRequestID` 让 `files` 表查询失败 → 500/50000，`msg=internal_error` 错误日志与访问日志共用同一 `request_id`，响应不含底层错误细节
+- 日志脱敏：上述用例断言日志不含 `secret123`/`newsecret123`、JWT token、`Authorization`/`Bearer`、`old_password`/`new_password`，以及 `incoming/`/`avatars/`/`X-Amz` 等文件凭据
 
 ### 迭代 5 — 标签
 

@@ -6,42 +6,42 @@
 
 | 项 | 值 |
 |---|---|
-| 运行时间 | 2026-12-10 18:22（UTC+8） |
-| 代码基线 | `20e7d9b` + 本次改动（PUT /users/me 支持昵称+头像同事务更新） |
+| 运行时间 | 2026-12-10 22:47（UTC+8） |
+| 代码基线 | `4c48cb2` + 本次改动（第 5–9 组：管理员改删他人文章/草稿；文章 DTO 详情 11/列表 10 并带作者昵称头像；admin 写后缓存失效；评论默认 pending、九字段 DTO、admin 待审核队列与审核接口；迭代 4 权限矩阵、审核混合并发、头像对抗、迁移生命周期与数据量演练、依赖故障、request_id 观测） |
 | 操作系统 | macOS 26.7.2（arm64） |
 | Go | 1.27.4 |
 | 数据库 | PostgreSQL 18.7，宿主端口 5433 |
 | 测试库 | `blog_test`，迁移版本 7；不使用开发库 `blog` |
 | 全量命令 | `TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' go test -race -count=1 -v ./...` |
 | 冒烟命令 | `SMOKE_BASE_URL=http://127.0.0.1:18081 go test -tags smoke -count=1 -v -run '^TestSmoke$' ./smoke` |
-| 全量日志 | `/tmp/homework4-test-report-182216.log`（不提交） |
+| 全量日志 | `/tmp/homework4-test-report-iter4.log`（不提交） |
 | 冒烟日志 | `/tmp/h4-smoke-20261209.log`（不提交） |
 
 第 2–4 节只使用全量与冒烟日志作为执行证据。没有日志支撑的手工操作不写成 PASS。第 8 节的补充实测另有日志，逐项列在对应小节。
 
 ## 2. 结果总览
 
-下面的统计块由 `./scripts/test-report-stats.sh /tmp/homework4-test-report-182216.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
+下面的统计块由 `./scripts/test-report-stats.sh /tmp/homework4-test-report-iter4.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
 
 <!-- stats:begin -->
 | 口径 | 数量 |
 |---|---:|
-| 顶层测试 | 533 |
-| 子测试 | 739 |
-| 合计 RUN | 1272 |
-| PASS | 1255 |
+| 顶层测试 | 574 |
+| 子测试 | 769 |
+| 合计 RUN | 1343 |
+| PASS | 1326 |
 | FAIL | 0 |
 | SKIP | 0 |
 
 | 包 | 顶层用例 | 结果 |
 |---|---:|---|
-| `blog` | 1 | ok |
+| `blog` | 2 | ok |
 | `blog/cmd/migrate` | 2 | ok |
 | `blog/cmd/outbox-relay` | 6 | ok |
 | `blog/cmd/transcode-worker` | 15 | ok |
 | `blog/config` | 17 | ok |
 | `blog/db` | 9 | ok |
-| `blog/handlers` | 113 | ok |
+| `blog/handlers` | 139 | ok |
 | `blog/internal/app` | 26 | ok |
 | `blog/middleware` | 36 | ok |
 | `blog/migrations` | 8 | ok |
@@ -58,16 +58,16 @@
 | `blog/pkg/response` | 5 | ok |
 | `blog/pkg/storage` | 7 | ok |
 | `blog/pkg/token` | 2 | ok |
-| `blog/repository` | 79 | ok |
+| `blog/repository` | 81 | ok |
 | `blog/router` | 8 | ok |
-| `blog/service` | 152 | ok |
+| `blog/service` | 164 | ok |
 | `blog/smoke` | 0 | no test files |
 <!-- stats:end -->
 
 说明：
 
-- 本次全量 0 失败：533 个顶层用例 + 739 个子测试，共 1272 次 RUN；日志中 `--- FAIL` 为 0，26 个有测试的包全部 `ok`。
-- 统计块的 PASS 是 1255，比 RUN 少 17：这 17 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
+- 本次全量 0 失败：574 个顶层用例 + 769 个子测试，共 1343 次 RUN；日志中 `--- FAIL` 为 0，26 个有测试的包全部 `ok`。
+- 统计块的 PASS 是 1326，比 RUN 少 17：这 17 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
 - `blog/smoke` 只在 `smoke` 构建标签下编译，不参与全量。
 - 冒烟是单独一次运行：1 个顶层用例 `TestSmoke` + 12 个子测试，全部 PASS。
 - 本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，普通 `go test` 显示 `[no test files]`，单独运行。`blog` 与 `blog/cmd/migrate` 是入口包，用子进程验证退出码（见 4.7、4.8）。
@@ -191,12 +191,17 @@
 | TC-POST-033 | Preload 只取公开列 | 文章/评论带作者 | 查询后检查 SQL | 只 SELECT 公开作者列，不含密码 | `TestPreloadUserSelectsPublicColumns` | PASS | PASS |
 | TC-POST-034 | 搜索词校验 | 无 | 空串、空白、单字符、200/201 字符、NUL、非法 UTF-8 | 空/空白不过滤；200 可搜索；201/NUL/非法 UTF-8 拒绝 | `TestValidateSearchQuery` | PASS | PASS |
 | TC-POST-035 | 管理员改删文章（仓储） | 文章属于他人/不存在/已软删 | 管理员更新/删除任意文章；重复删除 | 可改他人文章且作者不变；可删他人文章；重复删除与不存在返回 0 行；已删文章不能再更新 | `TestPostRepositoryAdminOps` | PASS | PASS |
+| TC-POST-036 | 管理员改删文章（服务层） | 文章属于他人/草稿/已软删 | `Update/Delete(..., isAdmin=true, ...)`；普通用户对照 | 管理员可改删他人已发布与草稿；已软删/不存在仍 404；普通非作者已发布 403、草稿 404 | `TestPostUpdateDeleteAsAdmin`、`TestUpdatePostForbidden`、`TestUpdatePostVisibility`、`TestDeletePostVisibility` | PASS | PASS |
+| TC-POST-037 | 文章 DTO 字段与作者资料 | 作者改过昵称并绑定头像 | 公开详情/列表、作者详情/列表、热门 | 详情恰好 11 字段、摘要恰好 10 字段；nickname/avatar_url 为新值；列表无 content；无 email/role/avatar_file_id/deleted_at/password | `TestPostDTOAuthorNicknameAndAvatar`、`TestCreatePostHandler`、`TestPublicListEnvelopeAndPaging`、`TestGetMineHandler`、`TestHotPostsHandler` | PASS | PASS |
+| TC-POST-038 | 管理员写后缓存失效 | 公开详情已写缓存 | 管理员更新、再读、再写缓存、管理员删除 | 更新后公开详情读到新标题；删除后公开详情 404 | `TestAdminWriteInvalidatesCache` | PASS | PASS |
+| TC-POST-039 | 权限伪造与并发管理员更新 | 普通用户/作者携带伪造字段；50 轮并发 | 请求体伪造 `user_id`/`role` 更新、删除；两路管理员并发更新不同字段 | 伪造字段被忽略、归属不变；伪造 role 仍 403；50 轮不丢字段、`-race` 无竞争 | `TestUpdatePostForgeFieldsIgnored`、`TestAdminUpdateConcurrent50Rounds` | PASS | PASS |
+| TC-POST-040 | 迭代 4 权限矩阵 | 普通用户、管理员；他人已发布/草稿/不存在/已软删文章 | 普通用户改删他人文章；管理员改删他人草稿与已发布；响应字段检查 | 普通用户已发布 403/`40300`、草稿 404（不暴露存在性）；管理员改删成功且 `status`/`user_id` 不变；不存在与已软删 404；不泄露 email/role/password/avatar_file_id | `TestPostPermissionMatrix` | PASS | PASS |
 
 ### 4.5 评论
 
 | 用例 ID | 场景 | 前置条件 | 输入/步骤 | 预期结果 | 自动化用例 | 本次实际 | 判定 |
 |---|---|---|---|---|---|---|---|
-| TC-CMT-001 | 创建评论成功 | 已登录，文章 published | `POST /api/v1/posts/:id/comments` | 201；评论落库；作者为当前用户 | `TestCreateCommentHandler` | PASS | PASS |
+| TC-CMT-001 | 创建评论成功 | 已登录，文章 published | `POST /api/v1/posts/:id/comments` | 201；评论落库；作者为当前用户；九字段含昵称头像；未审核前公开列表不可见 | `TestCreateCommentHandler`、`TestCommentDTOAuthorProfile` | PASS | PASS |
 | TC-CMT-002 | 创建评论失败路径 | 未登录/文章不存在 | 非法 id、缺 content、空白、超 1000 字、非法 JSON、空体、草稿/软删/不存在文章 | 统一 400/401/404；不落库 | `TestCreateCommentHandlerBadRequest`、`TestCreateCommentHandlerUnauthorized`、`TestCreateCommentHandlerPostNotFound` | PASS | PASS |
 | TC-CMT-003 | 评论列表与分页 | 文章有 approved 评论 | 默认列表、分页、空列表 | 只返回 approved；分页信封正确；空列表 `items=[]` | `TestListCommentsHandler`、`TestListCommentsHandlerPaged`、`TestListCommentsEmptyHandler` | PASS | PASS |
 | TC-CMT-004 | 评论列表参数与文章状态 | 文章草稿/软删/不存在 | page/size 非整数、越界、非法 id | 400；不查库；文章不可见返回 404 | `TestListCommentsHandlerBadRequest`、`TestListCommentsHandlerInvalidParams`、`TestListCommentsHandlerPostNotFound` | PASS | PASS |
@@ -213,6 +218,11 @@
 | TC-CMT-015 | 删除文章级联评论 | 文章有评论 | 删除文章 | 评论随之软删除，不再出现在列表 | `TestDeletePostCascadesComments` | PASS | PASS |
 | TC-CMT-016 | 检查后文章状态变化 | 文章在检查后被软删/删除 | 创建评论 | 返回文章不存在；不落库 | `TestCreateCommentPostSoftDeletedAfterCheck`、`TestCreateCommentPostGoneBeforeInsert` | PASS | PASS |
 | TC-CMT-017 | 评论审核队列（仓储） | pending/approved/rejected；文章或评论已删 | 按状态分页查询；pending→approved/rejected；重复审核 | 只返回指定状态，排除死文章与已删评论；按提交顺序；分页正确；空结果为空切片；重复审核 0 行 | `TestCommentRepositoryListByStatus`、`TestCommentRepositoryReview` | PASS | PASS |
+| TC-CMT-018 | 待审核队列 handler 与鉴权 | pending/approved/rejected、软删评论、软删文章；user/admin/未登录 | `GET /api/v1/admin/comments/pending` 分页、空队列、非法 page | 只含 pending 且两级未删，按 `created_at,id` 升序；六字段信封 + 九字段项；空队列 `[]`；401/403/400 | `TestAdminCommentQueue`、`TestAdminCommentQueueEmpty`、`TestAdminCommentRoutesRequireAdmin` | PASS | PASS |
+| TC-CMT-019 | 审核 handler 状态机 | 评论 pending/已终态/不存在/文章已删；user/admin | `PATCH /api/v1/admin/comments/:id/status`，approve/reject/重复/非法值 | 通过后公开可见、拒绝不可见；重复与终态互转 409；非法 id/status 400；不存在 404；user 403 先于 404 | `TestAdminCommentReview`、`TestAdminCommentRoutesRequireAdmin` | PASS | PASS |
+| TC-CMT-020 | 审核并发与生命周期（服务层） | 同一 pending 评论；评论/文章先软删 | 20 goroutine × 50 轮并发审核；先删再审核；队列复查 | 每轮恰好 1 个成功、其余 `ErrCommentAlreadyReviewed`；落库只变一次；已删评论/文章审核 404 且队列排除；无 500、`-race` 通过 | `TestReviewCommentConcurrent`、`TestReviewCommentLifecycle`、`TestReviewComment` | PASS | PASS |
+| TC-CMT-021 | 审核并发混合状态（服务层与 handler） | 同一 pending 评论；approve/reject 同时提交 | 20 goroutine × 50 轮混合审核（service 直调；handler 走真实路由） | 每轮恰好 1 个成功，其余 `ErrCommentAlreadyReviewed`；handler 每轮 1 个 200 + 19 个 409；落库终态等于赢家，反向再审仍 409 | `TestReviewCommentConcurrentMixed`、`TestAdminCommentReviewConcurrentMixed` | PASS | PASS |
+| TC-CMT-022 | 普通用户访问已存在评论的审核接口 | 评论存在且为 pending | 普通用户 `PATCH /api/v1/admin/comments/{id}/status` | 403/`40300`，评论状态仍 pending（鉴权先于资源查询） | `TestAdminCommentRoutesForbiddenOnExistingComment` | PASS | PASS |
 
 ### 4.6 缓存、分页、布隆与计数
 
@@ -230,6 +240,7 @@
 | TC-CACHE-010 | 缓存故障降级 | 缓存返回错误/坏 JSON/连接失败 | Get/Set/Del | 回源数据库；更新不因 Del 失败而失败；warn 不含正文 | `TestCacheErrorNotFoundStillNotFound`、`TestCacheDelErrorDoesNotFailUpdate`、`TestCacheDownDegradesToDatabase`、`TestCacheWarnHasNoContent`、`TestCacheErrorDegradesToDatabase`、`TestCacheCorruptJSONFallsBackToDatabase` | PASS | PASS |
 | TC-CACHE-011 | 缓存失效与 TTL | 缓存已写入 | 更新/删除/发布、负缓存、详情 TTL、双 key 失效、创建 | 更新/删除/发布后旧值不可见；负缓存和详情会过期；创建不碰缓存 | `TestCacheStaleAfterUpdate`、`TestCacheMissKeyBlocksPublish`、`TestNegativeCacheExpires`、`TestDetailCacheExpires`、`TestInvalidationDeletesBothKeys`、`TestCreateDoesNotTouchCache`、`TestDetailTTLRange`、`TestWithCacheTTL` | PASS | PASS |
 | TC-CACHE-012 | 穿透与布隆联动 | 缓存空、布隆已加载 | 顺序穿透、1000 个不同 ID、同 ID 并发、带布隆的不同 ID | 同 ID 并发只回源一次；布隆拦截已知不存在；不同 ID 仍穿透 | `TestCachePenetration`、`TestCachePenetrationManyDistinctIDs`、`TestCachePenetrationManyDistinctIDsWithFilter`、`TestCachePenetrationConcurrentSameID`、`TestPostCacheMissThenHit`、`TestGetMineBypassesCache`、`TestCacheHitDeletedPostReturnsNotFound` | PASS | PASS |
+| TC-CACHE-013 | 缓存元数据实时补齐 | 详情已写缓存；作者改昵称/头像 | 命中缓存后用 `posts JOIN users` 取 `view_count` 与作者资料；改资料后再读 | 命中仍是 1 次 DB 查询；改昵称/头像后详情、列表、热门、评论立即新值，无需删缓存；草稿/软删/不存在返回 `ErrNotFound` | `TestPostRepositoryFindPublishedMeta`、`TestProfileUpdateVisibleInPostReads` | PASS | PASS |
 
 ### 4.7 健康检查、启动装配与优雅关闭
 
@@ -245,6 +256,7 @@
 | TC-HEALTH-008 | janitor 与日志丢弃上报 | 有 janitor/无 janitor、有/无日志队列 | 启动 janitor、收到 SIGTERM、上报丢弃数 | 信号后停止；nil 立即返回；丢弃数正确上报，nil 队列不 panic | `TestRunFileJanitorStopsOnSignal`、`TestRunFileJanitorNilReturnsImmediately`、`TestReportDroppedLogs`、`TestReportDroppedLogsNilQueue` | PASS | PASS |
 | TC-HEALTH-009 | HTTP 服务生命周期 | 端口可用/不可用、有在途请求 | 启动、关闭、监听失败、在途请求 | 超时保留；SIGTERM 优雅关闭；等待在途请求；`ErrServerClosed` 视为正常；监听错误返回 | `TestNewServerPreservesTimeouts`、`TestServeGracefulShutdown`、`TestServeWaitsForInFlightRequest`、`TestServeErrServerClosedIsNormal`、`TestServeReturnsListenerError` | PASS | PASS |
 | TC-HEALTH-010 | 入口启动失败退出码 | 配置环境名不存在 | 子进程执行 `run()` | 打印「启动失败」并以退出码 1 结束 | `TestRunExitsOneOnStartupFailure` | PASS | PASS |
+| TC-HEALTH-011 | 在途资料写请求的优雅关闭 | 独立 schema；`users` 行被 `FOR UPDATE` 锁住；并发三个资料写请求 | 子进程跑真实 `run()`，SIGTERM 后释放锁 | 三个在途改密/改昵称/绑头像请求全部 200；进程退出码 0；日志有退出信号；无 panic；goroutine 差值 ≤3 | `TestRunGracefulShutdownWithInFlightProfileWrites` | PASS | PASS |
 
 ### 4.8 配置、数据库与迁移
 
@@ -367,9 +379,18 @@
 | TC-PROFILE-012 | 改密服务层 | 已注册用户 | 正确/错误旧密码；非法参数；不存在用户；50 并发改密 | 成功时 bcrypt 校验新密码、版本 +1；错误旧密码与不存在用户统一 `ErrWrongPassword`；非法参数 `ErrInvalidInput`；并发只有 1 个成功 | `TestChangePasswordService` | PASS | PASS |
 | TC-PROFILE-013 | 资料校验函数 | 无 | 昵称长度/空白/控制符/ZWJ emoji；密码 5/6/72/73 字节、新旧相同、旧密码 73 字节 | 昵称 50 rune、去空白、拒绝控制符、放行 ZWJ emoji；密码边界与新旧相同规则正确 | `TestNormalizeNickname`、`TestValidateChangePassword` | PASS | PASS |
 | TC-PROFILE-014 | 修改资料支持头像 | 已登录；本人 `avatar` 且 `ready` 的文件 | `PUT /api/v1/users/me` 只传 `avatar_file_id`；昵称+头像一起传；空请求体 `{}` | 200 且仍为八字段；只换头像时昵称不变、`attached_at` 写入；同时更新两者都生效；空请求体 400/`40000` | `TestUserHandlerUpdateProfileBindAvatar`、`TestUserHandlerUpdateProfileNicknameAndAvatar`、`TestUserHandlerUpdateProfileEmptyBody` | PASS | PASS |
-| TC-PROFILE-015 | 修改资料头像失败路径 | 他人文件 / `attachment` / `pending` / 不存在的文件 | `PUT /api/v1/users/me`，`avatar_file_id` 非法且同时带昵称 | 404/`40400` 或 400/`40001`；昵称与头像都不落库（同事务回滚） | `TestUserHandlerUpdateProfileAvatarInvalid` | PASS | PASS |
+| TC-PROFILE-015 | 修改资料头像失败路径 | 他人文件 / `attachment` / `pending` / `rejected` / 已软删 / `file_id=0` / 不存在 | `PUT /api/v1/users/me`，`avatar_file_id` 非法且同时带昵称 | 他人/已软删/0/不存在 404/`40400`；`attachment`/`pending`/`rejected` 400/`40001`；昵称与头像都不落库（同事务回滚） | `TestUserHandlerUpdateProfileAvatarInvalid` | PASS | PASS |
 | TC-PROFILE-016 | 昵称+头像同事务（仓储） | 已注册用户；两个本人头像文件 | 只改昵称、只换头像、同时更新、非法文件、用户不存在 | 只传的字段生效；换头像清旧文件 `attached_at`；非法文件时昵称一起回滚；用户不存在 `ErrNotFound` | `TestUserRepositoryUpdateProfile` | PASS | PASS |
 | TC-PROFILE-017 | 头像绑定服务层 | 已注册用户；本人 `avatar`/`ready` 文件 | 绑定成功、重复绑定、他人/attachment/pending/rejected/已软删/不存在文件、换头像 | 成功返回八字段并写 `attached_at`；幂等；非法文件不改库；他人/不存在/已软删 404；用途或状态 400/`40001` | `TestBindAvatarService` | PASS | PASS |
+| TC-PROFILE-018 | 解绑头像 | 已登录；已有/没有头像 | `DELETE /api/v1/users/me/avatar`；无头像重复调用；无 token | 200 且八字段、`avatar_url` 空串；`users` 两列清空；文件软删；重复解绑仍 200；无 token 401/`40100` | `TestUserHandlerDeleteAvatar`、`TestUserHandlerDeleteAvatarIdempotent`、`TestUserHandlerDeleteAvatarUnauthorized` | PASS | PASS |
+| TC-PROFILE-019 | 解绑头像服务层 | 已注册用户；有/无头像；文件行已物理删除；对象存储故障 | 解绑、重复解绑、`store.Delete` 失败、文件行不存在、用户不存在 | 事务清两列与 `attached_at`；随后软删文件并删公共桶 `FinalKey`；无头像幂等不碰存储；对象删除失败仍成功；文件行缺失仍成功；用户不存在 `ErrNotFound` | `TestDeleteAvatarService` | PASS | PASS |
+| TC-PROFILE-020 | 绑定与删除竞态（仓储） | 已注册用户；本人 `avatar`/`ready` 文件 | 50 轮：`BindAvatar` 与 `DeleteFile` 同时起跑，奇偶轮错开 2ms | 每轮只有一个赢家：绑定先赢则删除 `ErrFileInUse`、文件未删且 `attached`；删除先赢则绑定 `ErrNotFound`、文件软删、用户不指向它；两种结果均出现 | `TestUserRepositoryBindAvatarVsDelete` | PASS | PASS |
+| TC-PROFILE-021 | 已绑定头像的文件删除 | 已登录；头像已绑定到本人文件 | 绑定后 `DELETE /api/v1/files/{id}` | 409/`40900`，文件未被软删 | `TestUserHandlerDeleteBoundAvatarFileConflict` | PASS | PASS |
+| TC-PROFILE-022 | 换头像清理旧头像 | 已注册用户；本人新旧头像文件 | `BindAvatar`/`UpdateProfile` 换新文件；重复绑定同一文件；对象删除失败；旧文件行已物理删除 | 旧文件软删、`attached_at` 清空、旧对象被删；同文件重绑不删自己；对象删除失败仍成功且 warn 含 `file_id`；只改昵称不碰存储；旧行缺失仍成功 | `TestReplaceAvatarService` | PASS | PASS |
+| TC-PROFILE-023 | 头像生命周期与单附件不变量 | 已登录；头像已绑定 | 绑定→解绑→`DELETE /files/{id}` 连删两次；连续换两个头像 | 解绑后文件软删且状态 `deleted`，重复删文件幂等 200；换头像后全表只剩 1 个非空 `attached_at`，旧文件已软删；公开 `avatar_url` 只含 CDN 前缀，无临时键/签名参数 | `TestUserHandlerDeleteAvatarThenDeleteFile`、`TestUserHandlerReplaceAvatarLeavesSingleAttachment` | PASS | PASS |
+| TC-PROFILE-024 | 依赖故障与恢复 | 文件表查询失败；用户表查询失败；超长密码 | 带故障回调请求资料/头像；移除回调重试；10KB 与 75 字节密码登录/注册/改密 | 文件故障 500/`50000` 且无半截写入，移除后 200；用户表故障鉴权 503/`50301`（不伪装 401），移除后同一 token 200；超长密码全部 400/`40000`，不泄露 `bcrypt`/`72`/`bytes` | `TestUserHandlerAvatarFileRepoUnavailableThenRecovers`、`TestUserHandlerAuthDatabaseFailureThenRecovers`、`TestUserHandlerPasswordExtremes` | PASS | PASS |
+| TC-PROFILE-025 | request_id 贯穿与日志脱敏 | 固定 `X-Request-ID`；注入 `files` 查询故障 | 403/409/503/500/改密 200 各发一次；检查响应头、响应体、访问日志、错误日志 | 四处 `request_id` 一致；访问日志级别 WARN/WARN/ERROR/ERROR/INFO；500 的 `internal_error` 同 rid；日志不含密码、JWT token、`Authorization`、`old_password`/`new_password`、`incoming/`/`avatars/`/`X-Amz` | `TestUserObservabilityForbiddenRequestID`、`TestUserObservabilityConflictRequestID`、`TestUserObservabilityUnavailableRequestID`、`TestUserObservabilityInternalErrorRequestID`、`TestUserObservabilityPasswordChangeRequestID` | PASS | PASS |
+| TC-PROFILE-026 | 文件服务关闭时的资料接口 | `UPLOAD_ENABLED=false` | 读资料、只改昵称、带头像 PUT、解绑头像；service 层绑定/更新/解绑 | 带 `avatar_file_id` 的绑定与更新返回 503/`50301`，且昵称与头像都无半截写入；读资料、只改昵称、解绑仍 200；service 层同一开关返回 `ErrFileServiceUnavailable` | `TestUpdateProfileAvatarWhenFileServiceDisabled`、`TestBindAvatarWhenFileServiceDisabled`、`TestUpdateProfileWhenFileServiceDisabled`、`TestDeleteAvatarWhenFileServiceDisabled` | PASS | PASS |
 
 ### 4.13 冒烟（独立运行）
 
@@ -398,9 +419,9 @@
 
 | 项目 | 结果 |
 |---|---|
-| 全量 `go test -race ./...` | 533 顶层 + 739 子测试；1272 RUN / 0 FAIL / 0 SKIP |
+| 全量 `go test -race ./...` | 574 顶层 + 769 子测试；1343 RUN / 0 FAIL / 0 SKIP |
 | 冒烟 `TestSmoke` | 1 顶层 + 12 子测试全 PASS |
-| 覆盖率 `go test -cover ./...` | 26 个包有数字；`handlers` 89.8%、`service` 84.1%、`repository` 84.3%、`middleware` 93.1%、`blog` 71.4%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
+| 覆盖率 `go test -cover ./...` | 26 个包有数字；`handlers` 88.8%、`service` 85.3%、`repository` 85.5%、`middleware` 93.1%、`blog` 85.7%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
 | `/healthz` 降级 | PASS：停库后 503 / `50301` / 无泄漏，起回恢复 200 |
 | SIGTERM 生命周期 | PASS：relay/worker `exit=0`、`0s` 退出 |
 | 容量 10 万 / 20 万 | PASS：4 个接口 200，15–45 ms |
@@ -421,7 +442,7 @@
 
 `./...` 下的每个包现在都有 `_test.go`，不存在 0.0% 的包：
 
-- `blog`：`main_test.go` 用子进程跑 `run()` 的启动失败分支，覆盖率 71.4%。
+- `blog`：`main_test.go` 用子进程跑 `run()` 的启动失败分支，覆盖率 85.7%。
 - `blog/cmd/migrate`：`cmd/migrate/main_test.go` 用子进程传入无参数/未知命令，验证用法与退出码 2，覆盖率 29.0%。
 - `blog/pkg/kafka`：`kafka_test.go` 用不可达 broker `127.0.0.1:1` 和短超时验证 producer/consumer 的错误路径，不依赖真实 Kafka，覆盖率 62.1%。
 - `blog/pkg/requestid`：`requestid_test.go` 验证 gin.Context 读写，覆盖率 100.0%。
@@ -430,7 +451,7 @@
 
 ### 5.3 代码缺口（不是测试项）
 
-`add-file-upload` 的 tasks.md 已无未勾选项，产品代码缺口清零。13.7 反查期间发现并已修复的缺口，针对性复测见对应小节：
+以下是迭代 3（`add-file-upload`，已归档）13.7 反查期间发现并已修复的缺口，针对性复测见对应小节。迭代 4 第 9 组反查（9.1–9.7）没有发现需要修改产品代码的缺口，补的都是测试与文档：
 
 - 3.7：`DeleteIfUnused` 缺 `status IN ('pending','ready')`（§9）。
 - 5.8：预签名 PUT 未约束实际字节数（§13）。
@@ -443,9 +464,21 @@
 
 ### 5.4 口径限制
 
-- 本报告主体（第 1–4、7 节）覆盖 2026-12-10 18:22 的全量运行，覆盖率数据来自同日的 `go test -cover ./...`；第 8 节补充实测执行于 2026-12-08 15:09–15:27 及后续针对性复测。换代码、换数据库版本、换机器后都需要重新执行。
+- 本报告主体（第 1–4、7 节）覆盖 2026-12-10 22:47 的全量运行，覆盖率数据来自同日的 `go test -cover ./...`；第 8 节补充实测执行于 2026-12-08 15:09–15:27 及后续针对性复测。换代码、换数据库版本、换机器后都需要重新执行。
 - 日志在 `/tmp`，不随仓库提交；复现命令见第 7、8 节。
 - 全量运行使用 `-race`；第 8 节的补充实测未开 `-race`。容量与压测都是本机单机、同一台机器上发请求，不能替代真实压测、故障注入和多实例验证；多实例只验证了限流器独立计数。
+
+### 5.5 迭代 4 明确不适用项
+
+下面五项不在迭代 4 的部署形态和需求范围内。这里只写不适用原因与留待条件，**没有执行任何 probe，也不判定为 PASS**：
+
+| 项目 | 不适用原因 | 何时需要补测 |
+|---|---|---|
+| 分布式锁 | 单实例部署；并发正确性由数据库行锁（`SELECT ... FOR UPDATE`）和条件 `UPDATE ... WHERE status/version = ?` 保证（`TestUserRepositoryBindAvatarConcurrent`、`TestReviewCommentConcurrent`、`TestChangePasswordService`）。没有 Redis 锁，就没有锁续期、锁泄漏、脑裂可测 | 引入跨实例写同一资源且无法用单行条件更新表达时 |
+| 消息队列 | 迭代 4 的资料、改密、审核都是同步数据库事务；现有 Kafka 只服务迭代 3 的转码 outbox，不承载用户体系事件，因此没有消费幂等、乱序、积压或死信场景 | 用户体系改为事件驱动（如异步清理、审核通知）时 |
+| 跨实例会话/缓存 | 登录态是无状态 JWT；`role` 与 `token_version` 每次请求从数据库读（`RequireAuth`），改密/升降权立即生效。缓存与限流器都是进程内实现，只有单实例语义 | 多实例共享会话或共享缓存时（需验证失效传播与时钟偏差） |
+| 多机房/多区域 | 单 VPS + 单 PostgreSQL，没有跨区复制、读写分离或故障切换；副本延迟、区域故障、双写冲突均不存在 | 引入只读副本或多区域部署时 |
+| 敏感词策略 | 需求定义的是评论默认 `pending` + 管理员人工 `approve/reject`，明确不含自动敏感词过滤；因此没有词库更新、误杀申诉、变体绕过等场景。审核并发与状态机已在 9.2 覆盖 | 产品加入自动内容过滤时 |
 
 ## 6. 门禁与静态检查
 
@@ -453,14 +486,10 @@
 
 ```text
 $ make check-matrix ALL=1
-OK: openspec/changes/add-file-upload/tasks.md 测试矩阵 7/7
 OK: openspec/changes/add-user-system/tasks.md 测试矩阵 7/7
 ```
 
 ```text
-$ openspec validate add-file-upload --strict
-Change 'add-file-upload' is valid
-
 $ openspec validate add-user-system --strict
 Change 'add-user-system' is valid
 ```
@@ -476,13 +505,15 @@ $ git diff --check
 # 无输出，退出码 0
 
 $ make check-tests
-OK: 27 个包已检查，无「没有测试文件 / 0% 覆盖率」（service 84.1%；blog/smoke 仅有 smoke 标签）
+OK: 27 个包已检查，无「没有测试文件 / 0% 覆盖率」（service 85.2%；blog/smoke 仅有 smoke 标签）
 
-$ make check-report TEST_LOG=/tmp/homework4-test-report-182216.log
+$ make check-report TEST_LOG=/tmp/homework4-test-report-iter4.log
 OK: 报告与日志一致；日志中的顶层用例全部覆盖；报告中的测试名全部存在
 ```
 
 说明：`Makefile` 中没有 `make check` 目标；迁移验收使用 `go test ./migrations` 或启动时的 `checkSchema`。`make check-tests` 只回答「每个包有没有测试」，测试是否正确仍由 `make test` 负责；本次全量已 0 失败。
+
+上面 `check-matrix` 与 `validate` 的输出来自报告写入时 `add-user-system` 仍是进行中的 change。该 change 已于 2026-12-10 归档到 `openspec/changes/archive/2026-12-10-add-user-system/`；归档后 `make check-matrix ALL=1` 输出「没有需要检查的变更，跳过」，测试矩阵文件随 change 一起归档，不再参与日常门禁。
 
 ## 7. 复现方式与本次实测证据
 
@@ -499,19 +530,19 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 
 退出码：`0`（全部通过）。
 
-本次实测（`/tmp/homework4-test-report-182216.log`，18:22:16 启动，18:25 写完）：
+本次实测（`/tmp/homework4-test-report-iter4.log`，22:47 启动，22:50 写完）：
 
-- 533 个顶层用例 + 739 个子测试，共 1272 次 `=== RUN`；0 FAIL、0 SKIP，26 个有测试的包全部 `ok`。
-- 统计脚本的 PASS 为 1255，少掉的 17 条是缩进 8 个空格的三级嵌套子测试，不是失败（见第 2 节说明）。
+- 574 个顶层用例 + 769 个子测试，共 1343 次 `=== RUN`；0 FAIL、0 SKIP，26 个有测试的包全部 `ok`。
+- 统计脚本的 PASS 为 1326，少掉的 17 条是缩进 8 个空格的三级嵌套子测试，不是失败（见第 2 节说明）。
 - `blog/smoke` 不参与全量。
 
 核对：
 
 ```bash
-LOG=/tmp/homework4-test-report-182216.log
-grep -cE '^=== RUN   Test[^/]+$'   "$LOG"   # 533  顶层用例
-grep -cE '^=== RUN   Test[^/]+/.+$' "$LOG"  # 739  子测试
-grep -cE '^(    )?--- PASS:' "$LOG"        # 1255（另有 17 条 8 空格缩进的嵌套子测试 PASS）
+LOG=/tmp/homework4-test-report-iter4.log
+grep -cE '^=== RUN   Test[^/]+$'   "$LOG"   # 574  顶层用例
+grep -cE '^=== RUN   Test[^/]+/.+$' "$LOG"  # 769  子测试
+grep -cE '^(    )?--- PASS:' "$LOG"        # 1326（另有 17 条 8 空格缩进的嵌套子测试 PASS）
 grep -cE '^(    )?--- FAIL:' "$LOG"        # 0
 grep -cE '^(    )?--- SKIP:' "$LOG"        # 0
 grep -cE '^ok[[:space:]]' "$LOG"           # 26
@@ -523,12 +554,14 @@ grep -cE '^FAIL[[:space:]]+blog/' "$LOG"   # 0
 第 2 节的统计块由该日志生成，并可用下面的命令核对（统计块逐字一致、日志中的顶层用例都出现在报告、报告中的测试名都存在）：
 
 ```bash
-make check-report TEST_LOG=/tmp/homework4-test-report-182216.log
+make check-report TEST_LOG=/tmp/homework4-test-report-iter4.log
 ```
 
 ### 7.2 失败包单独复跑
 
 本次全量 0 失败，没有需要单独复跑的问题包。修复前的 3.7 红项与复跑证据保留在 §9。
+
+过程记录：2026-12-10 20:24 的一次全量运行中 `blog/cmd/transcode-worker` 的 `TestProcessKillsTimedOutFFmpeg` 在并发负载下超时失败（`ctx 结束后进程组未被及时杀死`）；该用例单独复跑 3 次全部通过（每次 `ok`，0.8–1.1 s），确认是既有用例的时序抖动，与第 5 组改动无关；随后 20:26 重跑全量得到干净日志，本次 20:54 全量再次通过（该用例 2.29 s PASS），均未放宽任何断言。2026-12-10 22:45 的一次全量运行中 `TestPostWriteInternalError` 在登录步骤收到 504：27 个包并行 + `-race` 时 bcrypt 超过默认 3s。该用例不验证超时中间件，已将 handler 测试引擎的请求/上传超时放宽到 30s/60s（`handlers/auth_test.go`），超时映射仍由 `middleware`/`router` 用例覆盖；22:47 重跑全量 0 失败。
 
 ### 7.3 冒烟
 
@@ -575,7 +608,7 @@ DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
 
 ## 8. 补充实测（2026-12-08 15:09–15:27；覆盖率于 2026-12-10 重跑）
 
-第 2–4 节以 2026-12-10 18:22 的 `go test ./...` 为准（`TestSmoke` 冒烟仍为 2026-12-09 单独一次运行）；本节保留 2026-12-08 对覆盖率、`/healthz` 降级、SIGTERM 生命周期、容量、真实 R2 + Kafka 转码链路、多实例限流、并发压测、R2 5xx、ffmpeg 重试进入死信、Kafka 不可用的补充实测，覆盖率表按 2026-12-10 的代码重跑更新。全部在 `blog_test` 上执行；结束后测试数据已清零，`blog-transcode-worker` 已恢复运行，18080–18082 端口已释放。
+第 2–4 节以 2026-12-10 22:47 的 `go test ./...` 为准（`TestSmoke` 冒烟仍为 2026-12-09 单独一次运行）；本节保留 2026-12-08 对覆盖率、`/healthz` 降级、SIGTERM 生命周期、容量、真实 R2 + Kafka 转码链路、多实例限流、并发压测、R2 5xx、ffmpeg 重试进入死信、Kafka 不可用的补充实测，以及 2026-12-10 的头像文档走查；覆盖率表按 2026-12-10 的代码重跑更新。全部在 `blog_test` 上执行；结束后测试数据已清零，`blog-transcode-worker` 已恢复运行，18080–18082 端口已释放。
 
 ### 8.1 覆盖率
 
@@ -584,22 +617,22 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
   go test -count=1 -cover ./...
 ```
 
-日志 `/tmp/homework4-cover.log`。
+日志 `/tmp/homework4-cover-iter4.log`。
 
 | 包 | 覆盖率 | 包 | 覆盖率 |
 |---|---:|---|---:|
-| `blog` | 71.4% | `blog/pkg/kafka` | 62.1% |
+| `blog` | 85.7% | `blog/pkg/kafka` | 62.1% |
 | `blog/cmd/migrate` | 29.0% | `blog/pkg/kafka/kafkatest` | 86.3% |
 | `blog/cmd/outbox-relay` | 22.6% | `blog/pkg/logger` | 100.0% |
 | `blog/cmd/transcode-worker` | 52.9% | `blog/pkg/logqueue` | 100.0% |
 | `blog/config` | 96.2% | `blog/pkg/pagination` | 96.2% |
 | `blog/db` | 76.2% | `blog/pkg/requestid` | 100.0% |
-| `blog/handlers` | 89.8% | `blog/pkg/response` | 52.4% |
-| `blog/internal/app` | 61.7% | `blog/pkg/storage` | 82.8% |
+| `blog/handlers` | 88.8% | `blog/pkg/response` | 52.4% |
+| `blog/internal/app` | 61.9% | `blog/pkg/storage` | 82.8% |
 | `blog/middleware` | 93.1% | `blog/pkg/token` | 90.0% |
-| `blog/migrations` | 56.2% | `blog/repository` | 84.3% |
-| `blog/models` | 25.0% | `blog/router` | 74.5% |
-| `blog/pkg/bloom` | 85.7% | `blog/service` | 84.1% |
+| `blog/migrations` | 56.2% | `blog/repository` | 85.5% |
+| `blog/models` | 25.0% | `blog/router` | 75.0% |
+| `blog/pkg/bloom` | 85.7% | `blog/service` | 85.3% |
 | `blog/pkg/cache` | 93.3% | `blog/pkg/counter` | 100.0% |
 
 26 个包全部有数字且全部 `ok`，没有 0.0% 的包；`blog/smoke` 只有 `smoke` 构建标签，`go test ./...` 下显示 `[no test files]`，不计入上表。覆盖率按语句统计。
@@ -816,9 +849,21 @@ id=14 attempts=3 published=t
 
 `last_error` 仍保留最后一次失败原因（成功发布后不清空），排查时需结合 `published_at` 判断。relay 日志 `/tmp/h4-dlq2-relay.log` 第 75/78/81 行是三次 `attempts+1`，第 84 行是 `published_at=now()`。结论：API 路径不依赖 Kafka，Kafka 故障只影响异步转码的启动时间，恢复后 outbox 自动补发。
 
+### 8.11 头像文档走查（2026-12-10 20:00）
+
+按 `docs/api.md` 的「头像绑定/解绑」与 `docs/runbook.md` §1.10，在 `blog_test` 上用真实 R2 走一遍完整流程（服务 `PORT=18080`，日志 `/tmp/h4-46-app.log`；请求/响应留在 `/tmp/h4-46-*.json`）：
+
+1. `POST /uploads/presign`（`purpose=avatar`，70 字节 PNG）→ 客户端 `PUT upload_url` 返回 200 → `POST /uploads/1/complete` 返回 `200`、`status=ready`、`width=1`、`height=1`；
+2. `PUT /users/me {"avatar_file_id":1}` 返回 200，`avatar_url` 为 `https://img.joyminis.com/avatars/1/1`（公开桶地址，未签名）；
+3. `DELETE /files/1` 返回 `409`/`40900`，message `文件正在使用或转码中，无法删除`（`attached_at` 删除保护）；
+4. `DELETE /users/me/avatar` 返回 200，`avatar_url` 为空字符串；
+5. 解绑后再查 `GET /files/1` 返回 `404`/`40400`，确认文件记录已软删。
+
+结论：文档描述的 `avatar_file_id` 获取方式、绑定事务、`attached_at` 删除保护与解绑清理顺序均可复现。
+
 ## 9. 3.7 修复后复测（16:50）
 
-第 1–4、7.1 节现以 2026-12-10 18:22 的全量为基线（533 顶层 + 739 子测试，0 失败），本节保留 3.7 修复时的针对性复测作为过程证据。
+第 1–4、7.1 节现以 2026-12-10 22:47 的全量为基线（574 顶层 + 769 子测试，0 失败），本节保留 3.7 修复时的针对性复测作为过程证据。
 
 修复内容：`repository.DeleteIfUnused` 增加 `status IN ('pending','ready')`，`rejected` 行不再被用户 DELETE 改写；`DeletedAt` 已置的行仍走「重复删除幂等」，`queued`/`processing` 仍由 `NOT EXISTS` 子查询挡住。
 
@@ -1047,3 +1092,137 @@ TEST_DATABASE_URL=... go test -race -count=1 -v -run 'TestFileServiceHLSManifest
 | `TestFileServiceHLSManifestStatus` / `TestFileServiceHLSManifestFailures` | PASS | 状态与存储失败路径无回归 |
 
 包级回归（`ok`，退出码 0，日志 `/tmp/h4-1011-svc-20261208-191659.log`）：`go test -race -count=1 ./service ./handlers`，`blog/service 26.8s`、`blog/handlers 75.5s`，全部通过。
+
+## 9. 迭代 4 验收（9.1–9.8，2026-12-10）
+
+本节是 `add-user-system` 第 9 组的逐项证据。自动化用例跑在 `blog_test`（schema 隔离）上；迁移与数据量演练只连独立演练库 `blog_mig_life`、`blog_mig_dup`、`blog_vol`，**从未连接开发库 `blog`**。命令可直接复现，手工 drill 的数字来自当次终端输出。
+
+### 9.1 权限矩阵
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  go test -race -count=1 -run 'TestPostPermissionMatrix|TestAdminCommentRoutesForbiddenOnExistingComment' ./handlers -v
+# ok blog/handlers 9.4s
+```
+
+| 用例 | 结果 | 断言 |
+|---|---|---|
+| `TestPostPermissionMatrix` | PASS | 普通用户改删他人已发布 403/`40300`、他人草稿 404（不暴露存在性）；admin 改删他人草稿/已发布 200 且 `status`/`user_id` 不变；admin 改删不存在/已软删 404；响应不含 email/role/password/avatar_file_id/deleted_at |
+| `TestAdminCommentRoutesForbiddenOnExistingComment` | PASS | 评论真实存在时普通用户仍 403，落库状态保持 pending |
+
+伪造 `role`/`status`/`user_id`、改密后旧 token 401 复用既有用例（`TestUpdatePostForgeFieldsIgnored`、`TestCreateCommentIgnoresForgedFields`、`TestUserHandlerUpdateProfileIgnoresProtectedFields`、`TestUserHandlerChangePassword`）。
+
+### 9.2 审核状态机并发
+
+```bash
+TEST_DATABASE_URL='...' go test -race -count=1 -run 'TestReviewCommentConcurrentMixed|TestAdminCommentReviewConcurrentMixed' ./service ./handlers -v
+# blog/service 3.0s，blog/handlers 7.3s，均为 ok
+```
+
+| 用例 | 结果 | 断言 |
+|---|---|---|
+| `TestReviewCommentConcurrentMixed` | PASS | 20 goroutine × 50 轮 approve/reject 混合；每轮恰好 1 个成功，其余 `ErrCommentAlreadyReviewed`；库内终态等于赢家，反向再审仍失败 |
+| `TestAdminCommentReviewConcurrentMixed` | PASS | 真实 router 每轮 1 个 200 + 19 个 409，无其他状态码；无 DATA RACE |
+
+### 9.3 头像绑定对抗
+
+```bash
+TEST_DATABASE_URL='...' go test -race -count=1 -run 'TestUserHandlerUpdateProfileAvatarInvalid|TestUserHandlerDeleteAvatarThenDeleteFile|TestUserHandlerReplaceAvatarLeavesSingleAttachment' ./handlers -v
+# ok blog/handlers 143.6s（同次还跑了 ./service ./repository：67.2s / 20.8s）
+```
+
+| 用例 | 结果 | 断言 |
+|---|---|---|
+| `TestUserHandlerUpdateProfileAvatarInvalid` | PASS | 他人文件、`attachment`/`pending`/`rejected`、已软删、`file_id=0`、不存在文件分别 404/400；每个子用例都断言 nickname 与 `avatar_file_id` 未被半截写入 |
+| `TestUserHandlerDeleteAvatarThenDeleteFile` | PASS | 绑定→解绑→`/files/{id}` 连删两次均 200；文件行已软删且 `status=deleted` |
+| `TestUserHandlerReplaceAvatarLeavesSingleAttachment` | PASS | 连续换两个头像后全表只剩 1 个非空 `attached_at`；旧文件软删；`avatar_url` 只含公开 CDN 前缀，无 `incoming/`、`X-Amz` 或查询串 |
+
+### 9.4 迁移生命周期
+
+演练库：`blog_mig_life`（空库与带数据 up/down）、`blog_mig_dup`（重复邮箱失败）、`blog_vol`（10 万用户 + 20 万 pending 评论与中断恢复）。主要命令：
+
+```bash
+export DRILL_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_mig_life?sslmode=disable'
+DATABASE_URL="$DRILL_DATABASE_URL" go run ./cmd/migrate up
+DATABASE_URL="$DRILL_DATABASE_URL" go run ./cmd/migrate version   # version=7 dirty=false
+DATABASE_URL="$DRILL_DATABASE_URL" go run ./cmd/migrate down 1
+# 造 2 用户（含大小写邮箱）/1 文章/3 评论（2 pending）后：
+DATABASE_URL="$DRILL_DATABASE_URL" go run ./cmd/migrate up        # 0.136s
+
+# 重复邮箱：blog_mig_dup 在版本 6 先造 Dup@Example.com 与 dup@example.com
+DATABASE_URL="$DRILL_DUP_URL" go run ./cmd/migrate up             # exit=1
+DATABASE_URL="$DRILL_DUP_URL" go run ./cmd/migrate version        # version=7 dirty=true
+# 按 docs/runbook.md §3.3 恢复：
+#   DROP INDEX CONCURRENTLY IF EXISTS users_email_lower_uidx;
+#   go run ./cmd/migrate force 6
+#   go run ./cmd/migrate up
+```
+
+| 场景 | 结果 |
+|---|---|
+| 空库全量 up | `version=7 dirty=false`；`nickname`/`role` NOT NULL、`users_role_check` 存在；`users_email_lower_uidx`、`idx_comments_pending_created_at_id` 均 `indisvalid=t`；旧 `idx_users_email` 已删 |
+| 版本 6 带数据 up | 0.136s 到 7；`nickname=username`、`role=user`、可选列为空、0 行 NULL |
+| 重复大小写邮箱 | up 退出 1、`version=7 dirty=true`、`users_email_lower_uidx indisvalid=f`；去重并按 runbook 恢复后 7 干净、两索引 `t`；再插 `DUP@example.com` 被唯一索引拒绝 |
+| `CONCURRENTLY` 中断 | 执行中按 `pg_locks` 的 `ShareUpdateExclusiveLock` 定位后端并用 `pg_cancel_backend` 取消 → 退出 1、7 dirty、`idx_users_email=t`/`users_email_lower_uidx=f`；恢复后两索引 `t`，行数保持 100000/200000、0 行 NULL |
+| down/up | `down 1` 回到 6 且数据保留、旧索引恢复；`up` 再回 7。`blog_vol` 完整 6→7 计时 **1.713s** |
+
+### 9.5 数据量
+
+`blog_vol`（10 万用户 + 20 万 pending 评论）上执行 `EXPLAIN (ANALYZE, BUFFERS)`，查询与 GORM 生成的一致（含 `deleted_at IS NULL` 与 `EXISTS posts` 过滤）：
+
+| 查询/接口 | 结果 |
+|---|---|
+| 审核队列数据查询 | `Index Scan using idx_comments_pending_created_at_id`，20 行，`Execution Time: 0.090 ms`，`shared hit=6` |
+| `count(*)` | `Parallel Seq Scan`，**20.378 ms**（20 万 pending 全量计数，已登记为已知成本） |
+| `GET /admin/comments/pending?page=1&size=20` | 200，4313 bytes，23.9 ms |
+| `GET /admin/comments/pending?size=1000` | size 夹到 100：200，20953 bytes，16.0 ms，`total=200000`，`items=100` |
+| SQL 条数 | 每个队列请求恰好 4 条（鉴权 token_version/role、count、`users` 预加载 IN、评论列表），与 page size 无关，无 N+1 |
+
+启动方式：`PORT=18081 UPLOAD_ENABLED=false DATABASE_URL=... go run .`，注册后手动 `UPDATE users SET role='admin'` 提权；日志在 `/tmp/vol-app.log`。
+
+### 9.6 依赖故障
+
+```bash
+TEST_DATABASE_URL='...' go test -race -count=1 \
+  -run 'TestUserHandlerAvatarFileRepoUnavailableThenRecovers|TestUserHandlerAuthDatabaseFailureThenRecovers|TestUserHandlerPasswordExtremes' \
+  ./handlers -v
+# ok blog/handlers 6.417s
+```
+
+| 用例 | 结果 | 断言 |
+|---|---|---|
+| `TestUserHandlerAvatarFileRepoUnavailableThenRecovers` | PASS | GORM 查询回调只让 `files` 报错 → 500/`50000`，响应不含 SQL/错误细节；nickname、`avatar_file_id`、`attached_at` 均不变；移除回调后同一请求 200 并成功绑定 |
+| `TestUserHandlerAuthDatabaseFailureThenRecovers` | PASS | `users` 查询失败 → 受保护接口 503/`50301`（不伪装 401），无泄漏；移除回调后同一 token 立即 200 |
+| `TestUserHandlerPasswordExtremes` | PASS | 10KB 密码登录/注册/改密（旧、新）全部 400/`40000`；25 个汉字（75 字节）登录 400；不泄露 `bcrypt`/`72`/`bytes` |
+
+### 9.7 观测（request_id 与日志脱敏）
+
+```bash
+TEST_DATABASE_URL='...' go test -race -count=1 \
+  -run 'TestUserObservabilityForbiddenRequestID|TestUserObservabilityConflictRequestID|TestUserObservabilityUnavailableRequestID|TestUserObservabilityInternalErrorRequestID|TestUserObservabilityPasswordChangeRequestID' \
+  ./handlers -v
+# 5 个用例全 PASS，包内合计 9.790s
+
+TEST_DATABASE_URL='...' go test -race -count=1 ./handlers ./router ./middleware
+# blog/handlers 148.994s、blog/router 4.163s、blog/middleware 5.096s，全部 ok
+```
+
+| 用例 | 场景 | 结果 |
+|---|---|---|
+| `TestUserObservabilityForbiddenRequestID` | 403 非管理员队列 | PASS：响应头、响应体、访问日志三处 `request_id` 一致；WARN；无密码/token |
+| `TestUserObservabilityConflictRequestID` | 409 删除已绑定头像文件 | PASS：三处一致；WARN；日志无 `incoming/`、`avatars/`、`X-Amz` |
+| `TestUserObservabilityUnavailableRequestID` | 503 文件服务关闭绑头像 | PASS：三处一致；ERROR |
+| `TestUserObservabilityInternalErrorRequestID` | 500 `files` 查询故障 | PASS：`msg=internal_error` 错误日志与访问日志同 rid；响应不含 `files db down` |
+| `TestUserObservabilityPasswordChangeRequestID` | 200 改密成功 | PASS：三处一致；INFO；日志无新旧密码、token、`old_password`/`new_password` |
+
+### 9.8 不适用项
+
+见 §5.5：分布式锁、MQ、跨实例会话/缓存、多机房、敏感词策略均写明不适用原因与补测条件；未执行任何 probe，也未判定为 PASS。
+
+### 9.9 已知边界
+
+- 9.4/9.5 是手工 drill，不进入 `go test`；数据库版本、数据分布或部署形态变化后需要重跑。
+- 审核队列的 `count(*)` 在 20 万 pending 下约 20 ms，分页越深总耗时越接近这个数；未做 keyset 分页或计数缓存。
+- 9.7 只验证单进程同步日志；异步队列（`logqueue`）满时丢弃与 5xx 同步写的既有用例见 TC-MW-008–010，本轮未重复压测。
+- handler 测试引擎把请求超时放宽到 30s、上传超时放宽到 60s（`handlers/auth_test.go`）。handler 用例不验证超时中间件，全量并行跑时 bcrypt 偶尔会超过默认 3s，曾把 `TestPostWriteInternalError` 的登录步骤误伤成 504；超时映射本身仍由 `middleware`/`router` 的既有用例覆盖。
+- §5.5 所列能力没有实现，因此也没有对应的 probe 或测试。

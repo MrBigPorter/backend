@@ -308,7 +308,7 @@ func TestListMine(t *testing.T) {
 	draft := mustCreateDraftPost(t, svc, owner.ID, "我的草稿", "草稿内容")
 	published := mustCreatePost(t, svc, owner.ID, "我的已发布", "发布内容")
 	deleted := mustCreateDraftPost(t, svc, owner.ID, "将删除", "内容")
-	if err := svc.Delete(context.Background(), owner.ID, deleted.ID); err != nil {
+	if err := svc.Delete(context.Background(), false, owner.ID, deleted.ID); err != nil {
 		t.Fatalf("删除辅助文章失败: %v", err)
 	}
 	mustCreatePost(t, svc, other.ID, "别人的文章", "内容")
@@ -402,7 +402,7 @@ func TestGetMine(t *testing.T) {
 	draft := mustCreateDraftPost(t, svc, owner.ID, "我的草稿", "草稿内容")
 	published := mustCreatePost(t, svc, owner.ID, "我的已发布", "发布内容")
 	deleted := mustCreatePost(t, svc, owner.ID, "将删除", "内容")
-	if err := svc.Delete(context.Background(), owner.ID, deleted.ID); err != nil {
+	if err := svc.Delete(context.Background(), false, owner.ID, deleted.ID); err != nil {
 		t.Fatalf("删除辅助文章失败: %v", err)
 	}
 
@@ -489,7 +489,7 @@ func TestUpdatePostPartial(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			post := mustCreatePost(t, svc, user.ID, "旧标题", "旧内容")
 
-			updated, err := svc.Update(context.Background(), user.ID, post.ID, tt.title, tt.content)
+			updated, err := svc.Update(context.Background(), false, user.ID, post.ID, tt.title, tt.content)
 			if err != nil {
 				t.Fatalf("更新失败: %v", err)
 			}
@@ -529,13 +529,13 @@ func TestUpdatePostConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, errTitle = svc.Update(context.Background(), user.ID, post.ID, strPtr("新标题"), nil)
+			_, errTitle = svc.Update(context.Background(), false, user.ID, post.ID, strPtr("新标题"), nil)
 		}()
 
 		go func() {
 			defer wg.Done()
 			<-start
-			_, errContent = svc.Update(context.Background(), user.ID, post.ID, nil, strPtr("新内容"))
+			_, errContent = svc.Update(context.Background(), false, user.ID, post.ID, nil, strPtr("新内容"))
 		}()
 
 		// 两个 goroutine 都准备好后再同时放行，尽量缩小启动时间差。
@@ -580,7 +580,7 @@ func TestUpdatePostInvalid(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			post := mustCreatePost(t, svc, user.ID, "原标题", "原内容")
 
-			_, err := svc.Update(context.Background(), user.ID, post.ID, tt.title, tt.content)
+			_, err := svc.Update(context.Background(), false, user.ID, post.ID, tt.title, tt.content)
 			if !errors.Is(err, ErrInvalidInput) {
 				t.Fatalf("err = %v, 期望 ErrInvalidInput", err)
 			}
@@ -602,7 +602,7 @@ func TestUpdatePostForbidden(t *testing.T) {
 	other := mustCreateUser(t, svc, "other")
 	post := mustCreatePost(t, svc, owner.ID, "原标题", "原内容")
 
-	_, err := svc.Update(context.Background(), other.ID, post.ID, strPtr("篡改"), nil)
+	_, err := svc.Update(context.Background(), false, other.ID, post.ID, strPtr("篡改"), nil)
 	if !errors.Is(err, ErrForbidden) {
 		t.Fatalf("err = %v, 期望 ErrForbidden", err)
 	}
@@ -621,7 +621,7 @@ func TestUpdatePostNotFound(t *testing.T) {
 	user := mustCreateUser(t, svc, "porter")
 
 	// 文章不存在时优先 404，即使请求者也不是作者。
-	_, err := svc.Update(context.Background(), user.ID, 99999, strPtr("新标题"), nil)
+	_, err := svc.Update(context.Background(), false, user.ID, 99999, strPtr("新标题"), nil)
 	if !errors.Is(err, ErrPostNotFound) {
 		t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
 	}
@@ -636,7 +636,7 @@ func TestUpdatePostVisibility(t *testing.T) {
 	t.Run("非作者更新草稿返回 404", func(t *testing.T) {
 		post := mustCreateDraftPost(t, svc, owner.ID, "草稿标题", "草稿内容")
 
-		_, err := svc.Update(context.Background(), other.ID, post.ID, strPtr("篡改"), nil)
+		_, err := svc.Update(context.Background(), false, other.ID, post.ID, strPtr("篡改"), nil)
 		if !errors.Is(err, ErrPostNotFound) {
 			t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
 		}
@@ -646,7 +646,7 @@ func TestUpdatePostVisibility(t *testing.T) {
 	t.Run("非作者更新已发布返回 403", func(t *testing.T) {
 		post := mustCreatePost(t, svc, owner.ID, "发布标题", "发布内容")
 
-		_, err := svc.Update(context.Background(), other.ID, post.ID, strPtr("篡改"), nil)
+		_, err := svc.Update(context.Background(), false, other.ID, post.ID, strPtr("篡改"), nil)
 		if !errors.Is(err, ErrForbidden) {
 			t.Fatalf("err = %v, 期望 ErrForbidden", err)
 		}
@@ -656,7 +656,7 @@ func TestUpdatePostVisibility(t *testing.T) {
 	t.Run("作者更新自己的草稿", func(t *testing.T) {
 		post := mustCreateDraftPost(t, svc, owner.ID, "草稿标题", "草稿内容")
 
-		updated, err := svc.Update(context.Background(), owner.ID, post.ID, strPtr("新标题"), nil)
+		updated, err := svc.Update(context.Background(), false, owner.ID, post.ID, strPtr("新标题"), nil)
 		if err != nil {
 			t.Fatalf("更新失败: %v", err)
 		}
@@ -688,7 +688,7 @@ func TestDeletePost(t *testing.T) {
 	t.Run("作者删除", func(t *testing.T) {
 		post := mustCreatePost(t, svc, owner.ID, "待删除", "内容")
 
-		if err := svc.Delete(context.Background(), owner.ID, post.ID); err != nil {
+		if err := svc.Delete(context.Background(), false, owner.ID, post.ID); err != nil {
 			t.Fatalf("删除失败: %v", err)
 		}
 		if _, err := svc.Get(context.Background(), post.ID); !errors.Is(err, ErrPostNotFound) {
@@ -699,7 +699,7 @@ func TestDeletePost(t *testing.T) {
 	t.Run("非作者删除", func(t *testing.T) {
 		post := mustCreatePost(t, svc, owner.ID, "别人的文章", "内容")
 
-		err := svc.Delete(context.Background(), other.ID, post.ID)
+		err := svc.Delete(context.Background(), false, other.ID, post.ID)
 		if !errors.Is(err, ErrForbidden) {
 			t.Fatalf("err = %v, 期望 ErrForbidden", err)
 		}
@@ -709,7 +709,7 @@ func TestDeletePost(t *testing.T) {
 	})
 
 	t.Run("删除不存在的文章", func(t *testing.T) {
-		err := svc.Delete(context.Background(), owner.ID, 99999)
+		err := svc.Delete(context.Background(), false, owner.ID, 99999)
 		if !errors.Is(err, ErrPostNotFound) {
 			t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
 		}
@@ -718,10 +718,10 @@ func TestDeletePost(t *testing.T) {
 	t.Run("重复删除", func(t *testing.T) {
 		post := mustCreatePost(t, svc, owner.ID, "重复删除", "内容")
 
-		if err := svc.Delete(context.Background(), owner.ID, post.ID); err != nil {
+		if err := svc.Delete(context.Background(), false, owner.ID, post.ID); err != nil {
 			t.Fatalf("第一次删除失败: %v", err)
 		}
-		err := svc.Delete(context.Background(), owner.ID, post.ID)
+		err := svc.Delete(context.Background(), false, owner.ID, post.ID)
 		if !errors.Is(err, ErrPostNotFound) {
 			t.Fatalf("第二次删除 err = %v, 期望 ErrPostNotFound", err)
 		}
@@ -737,7 +737,7 @@ func TestDeletePostVisibility(t *testing.T) {
 	t.Run("非作者删除草稿返回 404", func(t *testing.T) {
 		post := mustCreateDraftPost(t, svc, owner.ID, "草稿标题", "草稿内容")
 
-		err := svc.Delete(context.Background(), other.ID, post.ID)
+		err := svc.Delete(context.Background(), false, other.ID, post.ID)
 		if !errors.Is(err, ErrPostNotFound) {
 			t.Fatalf("err = %v, 期望 ErrPostNotFound", err)
 		}
@@ -748,7 +748,7 @@ func TestDeletePostVisibility(t *testing.T) {
 	t.Run("非作者删除已发布返回 403", func(t *testing.T) {
 		post := mustCreatePost(t, svc, owner.ID, "发布标题", "发布内容")
 
-		err := svc.Delete(context.Background(), other.ID, post.ID)
+		err := svc.Delete(context.Background(), false, other.ID, post.ID)
 		if !errors.Is(err, ErrForbidden) {
 			t.Fatalf("err = %v, 期望 ErrForbidden", err)
 		}
@@ -758,7 +758,7 @@ func TestDeletePostVisibility(t *testing.T) {
 	t.Run("作者删除自己的草稿", func(t *testing.T) {
 		post := mustCreateDraftPost(t, svc, owner.ID, "待删除草稿", "内容")
 
-		if err := svc.Delete(context.Background(), owner.ID, post.ID); err != nil {
+		if err := svc.Delete(context.Background(), false, owner.ID, post.ID); err != nil {
 			t.Fatalf("删除失败: %v", err)
 		}
 		if _, err := svc.GetMine(context.Background(), owner.ID, post.ID); !errors.Is(err, ErrPostNotFound) {
@@ -793,7 +793,7 @@ func TestDeletePostConcurrentDelete(t *testing.T) {
 	}
 
 	// 查到文章 → 作者校验通过 → 条件删除影响 0 行 → 兜底返回 404。
-	err = svc.Delete(context.Background(), owner.ID, post.ID)
+	err = svc.Delete(context.Background(), false, owner.ID, post.ID)
 	if !errors.Is(err, ErrPostNotFound) {
 		t.Fatalf("err = %v, 期望 ErrPostNotFound（RowsAffected == 0）", err)
 	}
@@ -876,7 +876,7 @@ func TestUpdatePostSaveError(t *testing.T) {
 		t.Fatalf("注册更新回调失败: %v", err)
 	}
 
-	updated, err := svc.Update(context.Background(), user.ID, post.ID, strPtr("新标题"), nil)
+	updated, err := svc.Update(context.Background(), false, user.ID, post.ID, strPtr("新标题"), nil)
 	if err == nil {
 		t.Fatal("Save 失败却返回成功")
 	}
@@ -910,7 +910,7 @@ func TestDeletePostDeleteError(t *testing.T) {
 		t.Fatalf("注册删除回调失败: %v", err)
 	}
 
-	err := svc.Delete(context.Background(), owner.ID, post.ID)
+	err := svc.Delete(context.Background(), false, owner.ID, post.ID)
 	if err == nil {
 		t.Fatal("DELETE 失败却返回成功")
 	}
@@ -952,10 +952,10 @@ func TestPostDatabaseError(t *testing.T) {
 	_, err = svc.Get(context.Background(), post.ID)
 	assertDBError("Get", err)
 
-	_, err = svc.Update(context.Background(), user.ID, post.ID, strPtr("新标题"), nil)
+	_, err = svc.Update(context.Background(), false, user.ID, post.ID, strPtr("新标题"), nil)
 	assertDBError("Update", err)
 
-	err = svc.Delete(context.Background(), user.ID, post.ID)
+	err = svc.Delete(context.Background(), false, user.ID, post.ID)
 	assertDBError("Delete", err)
 
 	err = svc.Publish(context.Background(), user.ID, post.ID)

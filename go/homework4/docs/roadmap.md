@@ -11,7 +11,7 @@
 | 2 | 文章生命周期 | 草稿/发布、软删除、浏览量 | 状态机、GORM 软删除、atomic 计数+Ticker、异步日志、超时中间件 | 加列+默认值+回填、数据迁移、索引 | 可交付 |
 | 3 | 规模与查询 | 公开/作者列表分页、评论分页、标题搜索、热门文章 | 六字段分页信封、`pg_trgm` 搜索、热门 Top N、Redis 缓存（TTL 抖动/负缓存/singleflight/布隆）、IP 令牌桶限流 | 索引、`pg_trgm` 扩展、并发建索引的坑 | 已交付并归档（2026-12-05） |
 | 3.5 | 文件上传、HLS 与转码 Kafka | 头像/附件预签名直传、校验、文件生命周期；视频异步转码与 HLS | R2 直传、暂存+CopyObject、事务性 outbox、Kafka consumer group、独立 ffmpeg worker、分组超时与按用户限流 | 000006 三张新表、up/down、对象存储不随迁移删除 | 已完成并归档（2026-12-08） |
-| 4 | 用户体系 | 昵称、头像绑定、角色、改密码、评论审核/管理员 | RBAC（DB 权威 role，不入 JWT）、RequireAdmin、评论审核状态机 | 加列回填、`avatar_file_id` 外键、大小写不敏感唯一索引 | 可交付（迁移 000007） |
+| 4 | 用户体系 | 昵称、头像绑定、角色、改密码、评论审核/管理员 | RBAC（DB 权威 role，不入 JWT）、RequireAdmin、评论审核状态机 | 加列回填、`avatar_file_id` 外键、大小写不敏感唯一索引 | 已完成并归档（2026-12-10，迁移 000007） |
 | 4.5 | 异步邮件/通知 | 注册欢迎/验证、登录提醒、改密通知、评论审核结果 | 复用事务性 outbox 与 Kafka，`mail-worker` + SMTP，失败重试与死信 | 通知投递表、唯一事件键 | 规划占位，迭代 4 后另开 change |
 | 5 | 标签系统 | 标签、按标签筛选 | GORM many2many | 关联表、复合主键、唯一约束 | 可交付 |
 | 6 | 生产化收尾 | 无新业务 | Prometheus、Swagger、CORS、CI、lint、全量测试、日志采集（Vector/Alloy → Loki → Grafana）、发布演练 | 版本升级演练、兼容旧代码发布 | 可交付 |
@@ -43,6 +43,14 @@
 
 **边界**：单节点 KRaft、PLAINTEXT；不做多码率、DRM、HLS 加密、缩略图、病毒扫描、分片上传。异步邮件与日志 Kafka 缓冲不在本 change 内。
 
+## 迭代 4 — 用户体系（已完成，已归档 2026-12-10）
+
+`add-user-system` 交付 `user-profile` 与 `comment-moderation` 两个 capability，并修改 `user-auth`、`posts`、`comments`、`user-data-access`、`production-baseline`。迁移 000007 增加 `users.nickname`（回填为 username）、`avatar_file_id`/`avatar_url`（绑定 `files`）、`role`（DB 权威，不进 JWT）、`password_updated_at`，以及 email 大小写不敏感唯一索引和 pending 评论部分索引。
+
+已实现：资料八字段（注册/登录/查询共用）、昵称与头像绑定（`users` 两列 + `files.attached_at` 同事务，换头像后 best-effort 清理旧文件）、`RequireAdmin`（改库后下一请求立即生效）、改密码（`token_version + 1`，旧 token 全失效）、评论创建默认 `pending` 与管理员分页审核队列（条件更新，重复审核 409）、admin 改删任意文章、详情缓存命中用一条 `posts JOIN users` 实时补 `view_count` 与作者资料、文件服务关闭时头像绑定 503、SIGTERM 在途写请求回归。
+
+**边界**：不做敏感词过滤、异步通知、头像上传本身（归 `add-file-upload`）、多实例共享限流/布隆。第 9 组验收已通过：权限矩阵、审核混合并发、头像对抗、迁移生命周期（含 `CONCURRENTLY` 中断恢复）、10 万用户/20 万 pending 数据量 `EXPLAIN`、依赖故障与 `request_id` 可观测性；测试报告见 `docs/test-report.md` 第 9 节。change 已归档到 `openspec/changes/archive/2026-12-10-add-user-system/`。
+
 ## 迭代 4.5 — 异步邮件/通知（规划占位）
 
 迭代 4 完成后另开 `add-notification-pipeline`：topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费并通过 SMTP 发信；注册欢迎/验证、登录提醒、改密通知、评论审核结果都走事务性 outbox。邮件失败按 1m/5m/15m 重试，耗尽进死信；`notification_deliveries` 用唯一 `event_id` 去重。邮箱+密码登录本身是同步鉴权，不走 Kafka；邮箱验证码登录另开 `add-email-otp`，Kafka 只负责发信。
@@ -57,9 +65,9 @@
 
 | 项目 | 安排 | 依赖 / 说明 |
 |---|---|---|
-| 评论审核接口（approve/reject） | 迭代 4 | 复用 `status` 列：`pending → approved/rejected`，终态不可再改，重复审核 409 |
-| 管理员身份 | 迭代 4 | `users.role`（数据库权威，不入 JWT）；复用 `RequireAuth`，新增 `RequireAdmin` |
-| 审核队列 | 迭代 4 | 管理员分页查看 pending 评论；与评论分页共用分页方案 |
+| 评论审核接口（approve/reject） | 迭代 4（已完成） | 复用 `status` 列：`pending → approved/rejected`，终态不可再改，重复审核 409 |
+| 管理员身份 | 迭代 4（已完成） | `users.role`（数据库权威，不入 JWT）；复用 `RequireAuth`，新增 `RequireAdmin` |
+| 审核队列 | 迭代 4（已完成） | 管理员分页查看 pending 评论；与评论分页共用分页方案 |
 | 评论分页 | 迭代 3（已完成） | `page/size` + 六字段信封，默认 1/10、上限 100；与文章分页共用 `pkg/pagination` |
 | 敏感词过滤 | 未排期（迭代 4 非目标） | 审核配套；命中可转 `pending` 或直接 `rejected` |
 | 楼中楼回复 | 未排期（候选「互动增强」） | 需迁移加 `parent_id`，先定层级上限与父评论删除策略 |

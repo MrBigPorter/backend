@@ -20,7 +20,7 @@ func TestCacheStaleAfterUpdate(t *testing.T) {
 		t.Fatalf("首次 Get 失败: %v", err)
 	}
 
-	if _, err := env.Update(ctx, user.ID, post.ID, strPtr("新标题"), nil); err != nil {
+	if _, err := env.Update(ctx, false, user.ID, post.ID, strPtr("新标题"), nil); err != nil {
 		t.Fatalf("Update 失败: %v", err)
 	}
 

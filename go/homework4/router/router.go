@@ -28,7 +28,7 @@ type PostRouter interface {
 
 // 评论路由
 type CommentRouter interface {
-	CommentRoutes(public, protected *gin.RouterGroup)
+	CommentRoutes(public, protected, admin *gin.RouterGroup)
 }
 
 // 上传路由（presign/complete/files），全部需要登录。
@@ -169,6 +169,10 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 		middleware.RequireAuth(db, jwtSecret),
 	)
 
+	// 管理组：在鉴权之上再要求 admin 角色。role 每次请求从数据库读，
+	// 用户被提权/降权后旧 token 立即按新角色处理。
+	admin := protected.Group("/admin", middleware.RequireAdmin())
+
 	// 上传组：鉴权 → 30s → 按用户限流。超时必须由本组自己挂，
 	// 全局 3s 无法通过子组延长。
 	uploadMW := []gin.HandlerFunc{
@@ -188,7 +192,7 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 	h.Health.HealthRoutes(r)
 	h.Auth.AuthRoutes(public)
 	h.Post.PostRoutes(public, protected)
-	h.Comment.CommentRoutes(public, protected)
+	h.Comment.CommentRoutes(public, protected, admin)
 	// 上传全部走受保护组：presign/complete/files 都要求登录。
 	if h.Upload != nil {
 		h.Upload.UploadRoutes(upload)

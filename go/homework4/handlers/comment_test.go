@@ -15,13 +15,16 @@ import (
 	"gorm.io/gorm"
 )
 
-// commentBody 对应公开响应契约的 6 个字段；不含 status / deleted_at。
+// commentBody 对应迭代 4 起评论响应的 9 个字段；不含 deleted_at 等内部字段。
 type commentBody struct {
 	ID        uint      `json:"id"`
 	PostID    uint      `json:"post_id"`
 	UserID    uint      `json:"user_id"`
 	Username  string    `json:"username"`
+	Nickname  string    `json:"nickname"`
+	AvatarURL string    `json:"avatar_url"`
 	Content   string    `json:"content"`
+	Status    string    `json:"status"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -57,15 +60,37 @@ func createCommentByToken(t *testing.T, engine *gin.Engine, token string, postID
 	return comment
 }
 
-func assertCommentHasNoStatus(t *testing.T, data json.RawMessage) {
+// assertCommentFields 断言评论 data 恰好 9 个字段，并校验 status 与内部字段。
+func assertCommentFields(t *testing.T, data json.RawMessage, wantStatus string) {
 	t.Helper()
 
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		t.Fatalf("解析评论 data 失败: %v", err)
 	}
-	if _, ok := fields["status"]; ok {
-		t.Fatal("公开响应不应暴露 status 字段")
+	wantKeys := []string{
+		"id", "post_id", "user_id", "username", "nickname",
+		"avatar_url", "content", "status", "created_at",
+	}
+	if len(fields) != len(wantKeys) {
+		t.Fatalf("评论字段数 = %d, 期望 %d: %v", len(fields), len(wantKeys), fields)
+	}
+	for _, k := range wantKeys {
+		if _, ok := fields[k]; !ok {
+			t.Fatalf("评论缺少字段 %q: %v", k, fields)
+		}
+	}
+	var status string
+	if err := json.Unmarshal(fields["status"], &status); err != nil {
+		t.Fatalf("status 不是字符串: %v", err)
+	}
+	if status != wantStatus {
+		t.Fatalf("status = %q, 期望 %q", status, wantStatus)
+	}
+	for _, k := range []string{"deleted_at", "email", "role", "avatar_file_id", "password"} {
+		if _, ok := fields[k]; ok {
+			t.Fatalf("评论泄露了内部字段 %q: %v", k, fields)
+		}
 	}
 }
 
@@ -101,7 +126,10 @@ func TestCreateCommentHandler(t *testing.T) {
 	if comment.CreatedAt.IsZero() {
 		t.Fatal("created_at 未返回")
 	}
-	assertCommentHasNoStatus(t, resp.Data)
+	if comment.Status != models.CommentStatusPending {
+		t.Fatalf("创建评论 status = %q, 期望 pending", comment.Status)
+	}
+	assertCommentFields(t, resp.Data, models.CommentStatusPending)
 }
 
 func TestCreateCommentHandlerBadRequest(t *testing.T) {
@@ -161,6 +189,17 @@ func TestListCommentsHandler(t *testing.T) {
 	first := createCommentByToken(t, engine, aliceToken, post.ID, "第一条")
 	second := createCommentByToken(t, engine, bobToken, post.ID, "第二条")
 
+	// 6.1：新建评论默认 pending，公开列表立刻看不到。
+	emptyRec := sendJSON(t, engine, http.MethodGet, commentPath(post.ID), "", "")
+	emptyResp := assertStatus(t, emptyRec, http.StatusOK, 0)
+	var emptyPage commentListEnvelope
+	if err := json.Unmarshal(emptyResp.Data, &emptyPage); err != nil {
+		t.Fatalf("解析空列表失败: %v", err)
+	}
+	if emptyPage.Total != 0 || len(emptyPage.Items) != 0 {
+		t.Fatalf("审核前公开列表 total=%d items=%d，期望 0", emptyPage.Total, len(emptyPage.Items))
+	}
+
 	// 审核中与已拒绝的评论不应出现在公开列表。
 	pending := models.Comment{
 		PostID:  post.ID,
@@ -170,6 +209,22 @@ func TestListCommentsHandler(t *testing.T) {
 	}
 	if err := conn.Create(&pending).Error; err != nil {
 		t.Fatalf("写入待审核评论失败: %v", err)
+	}
+
+	// 两条 API 创建的评论先确认 pending，再审核通过。
+	var approvedCount int64
+	if err := conn.Model(&models.Comment{}).
+		Where("id IN ? AND status = ?", []uint{first.ID, second.ID}, models.CommentStatusPending).
+		Count(&approvedCount).Error; err != nil {
+		t.Fatalf("统计 pending 失败: %v", err)
+	}
+	if approvedCount != 2 {
+		t.Fatalf("新建评论 pending 数量 = %d，期望 2", approvedCount)
+	}
+	if err := conn.Model(&models.Comment{}).
+		Where("id IN ?", []uint{first.ID, second.ID}).
+		Update("status", models.CommentStatusApproved).Error; err != nil {
+		t.Fatalf("审核通过失败: %v", err)
 	}
 
 	rec := sendJSON(t, engine, http.MethodGet, commentPath(post.ID), "", "")
@@ -193,7 +248,7 @@ func TestListCommentsHandler(t *testing.T) {
 		t.Fatalf("username 错误: %q, %q", page.Items[0].Username, page.Items[1].Username)
 	}
 
-	// items 每项恰好六字段，不能带 status。
+	// items 每项恰好九字段，公开列表的 status 恒为 approved。
 	var raw struct {
 		Items []map[string]json.RawMessage `json:"items"`
 	}
@@ -201,24 +256,40 @@ func TestListCommentsHandler(t *testing.T) {
 		t.Fatalf("解析原始 items 失败: %v", err)
 	}
 	for i, item := range raw.Items {
-		if len(item) != 6 {
-			t.Fatalf("第 %d 条评论字段数 = %d, want 6: %v", i, len(item), item)
+		if len(item) != 9 {
+			t.Fatalf("第 %d 条评论字段数 = %d, want 9: %v", i, len(item), item)
 		}
-		if _, ok := item["status"]; ok {
-			t.Fatalf("第 %d 条评论暴露了 status 字段", i)
+		var itemStatus string
+		if err := json.Unmarshal(item["status"], &itemStatus); err != nil {
+			t.Fatalf("第 %d 条 status 解析失败: %v", i, err)
+		}
+		if itemStatus != models.CommentStatusApproved {
+			t.Fatalf("第 %d 条 status = %q, 期望 approved", i, itemStatus)
+		}
+		for _, k := range []string{"deleted_at", "email", "role", "avatar_file_id", "password"} {
+			if _, ok := item[k]; ok {
+				t.Fatalf("第 %d 条评论泄露了内部字段 %q: %v", i, k, item)
+			}
 		}
 	}
 }
 
 // 5.3：评论列表分页窗口、越界页与默认参数。
 func TestListCommentsHandlerPaged(t *testing.T) {
-	engine, _ := newTestEngine(t)
+	engine, conn := newTestEngine(t)
 	token, _ := registerAndLogin(t, engine, "alice")
 	post := createPostByToken(t, engine, token, "文章", "正文")
 
 	first := createCommentByToken(t, engine, token, post.ID, "第一条")
 	second := createCommentByToken(t, engine, token, post.ID, "第二条")
 	third := createCommentByToken(t, engine, token, post.ID, "第三条")
+
+	// 迭代 4 / 6.1：新评论默认 pending，先审核通过再验证公开分页。
+	if err := conn.Model(&models.Comment{}).
+		Where("id IN ?", []uint{first.ID, second.ID, third.ID}).
+		Update("status", models.CommentStatusApproved).Error; err != nil {
+		t.Fatalf("审核通过失败: %v", err)
+	}
 
 	t.Run("第二页按 size 截取", func(t *testing.T) {
 		rec := sendJSON(t, engine, http.MethodGet, commentPath(post.ID)+"?page=2&size=2", "", "")
@@ -382,5 +453,65 @@ func TestDeleteCommentHandler(t *testing.T) {
 	}
 	if page.Items == nil || len(page.Items) != 0 || page.Total != 0 {
 		t.Fatalf("删除后列表应为 items=[] total=0，得到 %s", resp.Data)
+	}
+}
+
+// 迭代 4 / 6.2：评论响应带作者当前昵称与头像。
+// 创建响应显示 pending；审核通过后公开列表显示 approved，作者字段一致。
+func TestCommentDTOAuthorProfile(t *testing.T) {
+	engine, conn := newTestEngine(t)
+	token, userID := registerAndLogin(t, engine, "alice")
+	post := createPostByToken(t, engine, token, "文章", "正文")
+
+	file := models.File{
+		UserID:       userID,
+		Purpose:      models.FilePurposeAvatar,
+		Status:       models.FileStatusReady,
+		IncomingKey:  fmt.Sprintf("incoming/%d.png", userID),
+		FinalBucket:  "blog-public",
+		FinalKey:     fmt.Sprintf("avatars/%d/%d.png", userID, userID),
+		OriginalName: "a.png",
+		ContentType:  "image/png",
+		SizeBytes:    70,
+	}
+	if err := conn.Create(&file).Error; err != nil {
+		t.Fatalf("插入头像文件失败: %v", err)
+	}
+	body := fmt.Sprintf(`{"nickname":"Alice 新昵称","avatar_file_id":%d}`, file.ID)
+	assertStatus(t, sendJSON(t, engine, http.MethodPut, "/api/v1/users/me", body, token), http.StatusOK, 0)
+
+	const wantNickname = "Alice 新昵称"
+	wantAvatar := "https://cdn.example.com/" + file.FinalKey
+
+	comment := createCommentByToken(t, engine, token, post.ID, "带资料")
+	if comment.Status != models.CommentStatusPending {
+		t.Fatalf("创建评论 status = %q, 期望 pending", comment.Status)
+	}
+	if comment.Nickname != wantNickname || comment.AvatarURL != wantAvatar {
+		t.Fatalf("创建评论作者字段 = (%q, %q), want (%q, %q)",
+			comment.Nickname, comment.AvatarURL, wantNickname, wantAvatar)
+	}
+
+	if err := conn.Model(&models.Comment{}).Where("id = ?", comment.ID).
+		Update("status", models.CommentStatusApproved).Error; err != nil {
+		t.Fatalf("审核通过失败: %v", err)
+	}
+
+	rec := sendJSON(t, engine, http.MethodGet, commentPath(post.ID), "", "")
+	resp := assertStatus(t, rec, http.StatusOK, 0)
+	var page commentListEnvelope
+	if err := json.Unmarshal(resp.Data, &page); err != nil {
+		t.Fatalf("解析评论列表失败: %v", err)
+	}
+	if len(page.Items) != 1 {
+		t.Fatalf("len(items) = %d, want 1", len(page.Items))
+	}
+	got := page.Items[0]
+	if got.Status != models.CommentStatusApproved {
+		t.Fatalf("列表 status = %q, 期望 approved", got.Status)
+	}
+	if got.Nickname != wantNickname || got.AvatarURL != wantAvatar {
+		t.Fatalf("列表作者字段 = (%q, %q), want (%q, %q)",
+			got.Nickname, got.AvatarURL, wantNickname, wantAvatar)
 	}
 }

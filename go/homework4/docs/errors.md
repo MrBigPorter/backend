@@ -117,9 +117,10 @@ HTTP 状态与 code 相同，但触发场景和文案不同：
 | 他人文章（作者详情） | — | — | — | — | — | — | — | ✓ | 404 | 40400 | `资源不存在` |
 | 他人草稿（更新/删除/发布） | — | — | — | ✓ | ✓ | ✓ | — | — | 404 | 40400 | `资源不存在` |
 | 他人已发布文章（更新/删除/发布） | — | — | — | ✓ | ✓ | ✓ | — | — | 403 | 40300 | `无权限` |
+| admin 更新/删除他人已发布文章或他人草稿 | — | — | — | ✓ | ✓ | — | — | — | 200 | 0 | `ok`（`PATCH publish` 不属于越权范围，admin 发布他人草稿仍 404） |
 | 数据库错误 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | 500 | 50000 | `服务器内部错误` |
 
-判断顺序固定：查文章（不存在/已删 404）→ 判作者 → 写库。草稿对非作者一律 404，避免探测；已发布文章本就公开，非作者写操作返回 403。公开的列表/详情不读取 `Authorization`，带坏 token 仍按公开接口处理；公开详情只返回 `published`，作者带 token 看自己的草稿仍是 404。
+判断顺序固定：查文章（不存在/已删 404）→ 判作者 → 写库。草稿对非作者一律 404，避免探测；已发布文章本就公开，非作者写操作返回 403。`role=admin` 只跳过作者校验，不跳过 404：已软删或不存在的文章对 admin 仍是 404，请求体里的 `role`/`user_id`/`status` 不能改变权限与归属。公开的列表/详情不读取 `Authorization`，带坏 token 仍按公开接口处理；公开详情只返回 `published`，作者带 token 看自己的草稿仍是 404。
 
 ## 七、评论接口错误矩阵
 
@@ -141,6 +142,22 @@ HTTP 状态与 code 相同，但触发场景和文案不同：
 
 判断顺序：发表评论时内容校验（400）先于文章存在性（404）；删除评论时评论存在性（404）先于作者判断（403）。公开列表不读取 `Authorization`，只返回 `approved` 且未软删除的评论。
 
+### 7.1 评论审核接口错误矩阵（迭代 4）
+
+`GET /api/v1/admin/comments/pending` 与 `PATCH /api/v1/admin/comments/:id/status`。401/403 由鉴权中间件返回，文案与第五节一致。
+
+| 情况 | 队列 | 审核 | HTTP | code | message |
+|---|---|---|---|---|---|
+| 成功 | ✓ | ✓ | 200 | 0 | `ok` |
+| `page`/`size` 非法，或 `:id`、JSON、`status` 非法 | ✓ | ✓ | 400 | 40000 | `参数不合法` |
+| 未登录 / token 失效 | ✓ | ✓ | 401 | 40100 | `登录已失效，请重新登录` |
+| 已登录但不是 admin | ✓ | ✓ | 403 | 40300 | `无权限` |
+| 评论不存在、已软删，或所属文章已软删 | — | ✓ | 404 | 40400 | `资源不存在` |
+| 评论已是终态（重复审核、approved↔rejected 互转） | — | ✓ | 409 | 40900 | `评论已审核` |
+| 数据库错误 | ✓ | ✓ | 500 | 50000 | `服务器内部错误` |
+
+判断顺序固定：鉴权（401/403）→ 参数（400）→ 资源与状态（404/409）。普通用户即使请求不存在的评论 id 也先得到 403，不能借 404 探测资源；`status` 只接受 `approved`/`rejected`，`pending` 不是审核动作，传了也是 400。审核用条件 UPDATE（`WHERE status='pending'` 且文章未软删）完成，并发审核只有一个 200。
+
 ## 八、用户资料与改密错误矩阵
 
 `/api/v1/users/me`（GET/PUT）与 `/api/v1/users/me/password`（PUT）。401/503 由鉴权中间件返回，文案与第五节一致。
@@ -156,6 +173,7 @@ HTTP 状态与 code 相同，但触发场景和文案不同：
 | 旧密码不正确 | — | — | ✓ | 400 | 40000 | `旧密码不正确` |
 | 未登录 / token 失效 | ✓ | ✓ | ✓ | 401 | 40100 | `登录已失效，请重新登录` |
 | 鉴权时数据库不可用 | ✓ | ✓ | ✓ | 503 | 50301 | `服务暂时不可用，请稍后重试` |
+| 更新带 `avatar_file_id` 但上传功能关闭 | — | ✓ | — | 503 | 50301 | `上传功能暂不可用` |
 | token 有效但用户行已不存在 | ✓ | ✓ | — | 404 | 40400 | `用户不存在` |
 | 数据库错误 | ✓ | ✓ | ✓ | 500 | 50000 | `服务器内部错误` |
 
@@ -227,7 +245,7 @@ Content-Type: application/json
 | 来源 | 例子 | 映射 |
 |---|---|---|
 | 请求绑定 | 非法 JSON、缺字段 | handler 直接 `response.BadRequest` |
-| service 哨兵错误 | `ErrInvalidInput`、`ErrInvalidStatus`、`ErrInvalidCredentials`、`ErrWrongPassword`、`ErrPostNotFound`、`ErrCommentNotFound`、`ErrForbidden` | handler 用 `errors.Is` 映射；`ErrInvalidStatus` → 400/`40001`，`ErrWrongPassword` → 400 + `旧密码不正确`；`ErrAvatarFileInvalid`、`ErrCommentAlreadyReviewed`、`ErrRoleForbidden` 已在 `service/errors.go` 定义，映射随头像绑定与审核 handler 落地 |
+| service 哨兵错误 | `ErrInvalidInput`、`ErrInvalidStatus`、`ErrInvalidCredentials`、`ErrWrongPassword`、`ErrPostNotFound`、`ErrCommentNotFound`、`ErrForbidden`、`ErrCommentAlreadyReviewed`、`ErrAvatarFileInvalid`、`ErrFileServiceUnavailable` | handler 用 `errors.Is` 映射；`ErrInvalidStatus` → 400/`40001`，`ErrWrongPassword` → 400 + `旧密码不正确`，`ErrCommentAlreadyReviewed` → 409/`40900` + `评论已审核`，`ErrAvatarFileInvalid` → 400/`40001`，`ErrFileServiceUnavailable` → 503/`50301` + `上传功能暂不可用`；`ErrRoleForbidden` 保留给 service 层角色判断，当前 admin 拦截由 `middleware.RequireAdmin` 统一返回 403/`40300` |
 | 数据库/其他 | 连接失败、未知约束冲突、`context.DeadlineExceeded` | 记日志，返回 500；deadline 到期映射 504/`50400`；评论创建只把文章外键 `23503` 映射为 404 |
 | 全局中间件 | 未知路由、方法不允许、panic、请求超时 | `NoRoute`/`NoMethod`、`middleware.Recovery` 与 `middleware.Timeout` 输出统一 JSON |
 

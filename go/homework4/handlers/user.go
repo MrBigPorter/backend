@@ -29,6 +29,7 @@ func NewUserHandler(auth *service.AuthService, users *service.UserService) *User
 func (h *UserHandler) UserRoutes(protected *gin.RouterGroup) {
 	protected.GET("/users/me", h.GetProfile)
 	protected.PUT("/users/me", h.UpdateProfile)
+	protected.DELETE("/users/me/avatar", h.DeleteAvatar)
 	protected.PUT("/users/me/password", h.ChangePassword)
 }
 
@@ -56,7 +57,7 @@ func (h *UserHandler) GetProfile(c *gin.Context) {
 }
 
 // UpdateProfile 处理 PUT /api/v1/users/me。
-// 目前只接受 nickname；格式校验在 service，成功后返回更新后的完整资料。
+// 昵称和头像都可选、可同时传；格式校验在 service，成功后返回更新后的完整资料。
 func (h *UserHandler) UpdateProfile(c *gin.Context) {
 	var req UpdateProfileRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -79,6 +80,11 @@ func (h *UserHandler) UpdateProfile(c *gin.Context) {
 			response.BusinessBadRequest(c, "文件状态不对")
 			return
 		}
+		// 上传功能被关闭：头像绑定依赖对象存储，按服务不可用返回，而不是 404/400。
+		if errors.Is(err, service.ErrFileServiceUnavailable) {
+			response.Unavailable(c, "上传功能暂不可用")
+			return
+		}
 		if errors.Is(err, repository.ErrNotFound) {
 			response.NotFound(c, "用户不存在")
 			return
@@ -89,6 +95,31 @@ func (h *UserHandler) UpdateProfile(c *gin.Context) {
 		}
 		logger.FromContext(c.Request.Context()).Error("update profile failed", "err", err)
 		respondInternal(c, err, "服务器内部错误")
+		return
+	}
+
+	response.Ok(c, toProfileResponse(profile))
+}
+
+// DeleteAvatar 处理 DELETE /api/v1/users/me/avatar。
+// 没有头像时也返回 200（幂等）；成功返回解绑后的完整资料。
+func (h *UserHandler) DeleteAvatar(c *gin.Context) {
+	userID, ok := currentUserID(c)
+	if !ok {
+		return
+	}
+
+	profile, err := h.users.DeleteAvatar(c.Request.Context(), userID)
+	if err != nil {
+		switch {
+		case errors.Is(err, repository.ErrNotFound):
+			response.NotFound(c, "用户不存在")
+		case errors.Is(err, repository.ErrFileInUse):
+			response.Conflict(c, "文件正在使用或转码中，无法删除")
+		default:
+			logger.FromContext(c.Request.Context()).Error("delete avatar failed", "err", err)
+			respondInternal(c, err, "服务器内部错误")
+		}
 		return
 	}
 

@@ -97,7 +97,7 @@ func TestHotPostsHandler(t *testing.T) {
 		}
 	})
 
-	t.Run("items 恰好八字段且不含 content", func(t *testing.T) {
+	t.Run("items 恰好 10 字段且不含 content", func(t *testing.T) {
 		rec := sendJSON(t, engine, http.MethodGet, "/api/v1/posts/hot?limit=1", "", "")
 		resp := parseRaw(t, rec)
 
@@ -107,8 +107,8 @@ func TestHotPostsHandler(t *testing.T) {
 		if err := json.Unmarshal(resp.Data, &data); err != nil {
 			t.Fatalf("解析 items 失败: %v", err)
 		}
-		if len(data.Items) != 1 || len(data.Items[0]) != 8 {
-			t.Fatalf("items 数字段 = %d, want 8: %+v", len(data.Items[0]), data.Items[0])
+		if len(data.Items) != 1 || len(data.Items[0]) != 10 {
+			t.Fatalf("items 数字段 = %d, want 10: %+v", len(data.Items[0]), data.Items[0])
 		}
 		if _, ok := data.Items[0]["content"]; ok {
 			t.Fatal("热门项不应包含 content")

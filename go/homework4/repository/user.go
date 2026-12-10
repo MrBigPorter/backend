@@ -57,6 +57,7 @@ type UserRepository interface {
 
 	// ClearAvatar 在一个事务里解绑头像：清 users 的两列 + 清文件的 attached_at。
 	// 返回被解绑的文件 ID；本来就没有头像返回 nil，不报错。
+	// 文件记录与对象存储的清理不在这里做，由 service 在事务提交后 best-effort 完成。
 	ClearAvatar(ctx context.Context, userID uint) (oldFileID *uint, err error)
 
 	// ChangePassword 条件更新密码：只有当前哈希仍等于 oldHash 才写入新哈希，
@@ -332,7 +333,7 @@ func (r *userRepository) ClearAvatar(ctx context.Context, userID uint) (oldFileI
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var user models.User
 		err := tx.
-			Select("id", "avatar_file_id").
+			Select("id", "avatar_file_id", "avatar_url").
 			Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ?", userID).
 			First(&user).Error
@@ -342,7 +343,9 @@ func (r *userRepository) ClearAvatar(ctx context.Context, userID uint) (oldFileI
 		if err != nil {
 			return err
 		}
-		if user.AvatarFileID == nil {
+		// 两列都空才算“没有头像”。只清 file_id 不够：物理删除文件时外键
+		// ON DELETE SET NULL 会留下孤儿 avatar_url，这里必须顺手清掉。
+		if user.AvatarFileID == nil && user.AvatarURL == nil {
 			return nil
 		}
 
@@ -355,15 +358,17 @@ func (r *userRepository) ClearAvatar(ctx context.Context, userID uint) (oldFileI
 			return err
 		}
 
-		// 只清 attached_at，不删文件和对象存储里的对象：
-		// 文件还能被用户自己复用或在文件列表里看到。
-		if err := tx.Model(&models.File{}).
-			Where("id = ? AND user_id = ?", *user.AvatarFileID, userID).
-			Update("attached_at", nil).Error; err != nil {
-			return err
+		// 只清 attached_at，不在这里删文件：
+		// 对象存储调用不能进事务，文件与对象的清理由 service 在提交后 best-effort 完成。
+		// file_id 为空时（孤儿 avatar_url）没有文件行要清。
+		if user.AvatarFileID != nil {
+			if err := tx.Model(&models.File{}).
+				Where("id = ? AND user_id = ?", *user.AvatarFileID, userID).
+				Update("attached_at", nil).Error; err != nil {
+				return err
+			}
+			oldFileID = user.AvatarFileID
 		}
-
-		oldFileID = user.AvatarFileID
 		return nil
 	})
 	if err != nil {

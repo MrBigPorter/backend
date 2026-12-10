@@ -55,8 +55,11 @@
 | 3.5 | GET | /api/v1/files/:id/hls/index.m3u8 | 是 | HLS manifest，ready 后（规划） |
 | 3.5 | DELETE | /api/v1/files/:id | 是 | 删除文件（已实现） |
 | 4 | GET | /api/v1/users/me | 是 | 当前用户资料 |
-| 4 | PUT | /api/v1/users/me | 是 | 更新昵称/头像 |
+| 4 | PUT | /api/v1/users/me | 是 | 更新昵称/绑定或更换头像 |
+| 4 | DELETE | /api/v1/users/me/avatar | 是 | 解绑头像（无头像幂等 200） |
 | 4 | PUT | /api/v1/users/me/password | 是 | 修改密码 |
+| 4 | GET | /api/v1/admin/comments/pending | 是（admin） | 待审核评论队列 |
+| 4 | PATCH | /api/v1/admin/comments/:id/status | 是（admin） | 审核评论：通过/拒绝 |
 | 5 | POST | /api/v1/posts | 是 | 创建文章时带 `tags: ["go","gorm"]` |
 
 ## 三、关键接口示例
@@ -156,20 +159,58 @@ GET /api/v1/users/me
 {"code":0,"message":"ok","data":{"id":1,"username":"porter","email":"porter@example.com","nickname":"porter","avatar_url":"","role":"user","created_at":"2026-11-28T10:00:00Z","updated_at":"2026-12-09T12:00:00Z"}}
 ```
 
-#### 更新资料
+#### 更新资料（昵称/头像）
 
 ```http
 PUT /api/v1/users/me
 Content-Type: application/json
 
-{"nickname":"Porter"}
+{"nickname":"Porter","avatar_file_id":42}
 ```
 
 | 字段 | 规则 |
 |---|---|
-| nickname | 必填；trim 后 1–50 个 rune；拒绝 NUL、换行等控制字符 |
+| nickname | 可选；trim 后 1–50 个 rune；拒绝 NUL、换行等控制字符 |
+| avatar_file_id | 可选；必须是本人、`purpose=avatar`、`status=ready` 且未删除的文件 |
 
-当前只接受 `nickname`。`username`、`email`、`role`、`avatar_file_id` 等字段不会参与更新（头像绑定在迭代 4 后续小任务加入）。成功返回 200 和更新后的八字段资料。
+两个字段至少传一个，空体 `{}` 返回 400/`40000`；`username`、`email`、`role`、`avatar_url` 等字段不参与更新。成功返回 200 和更新后的八字段资料（`avatar_url` 为公共桶地址）。
+
+**头像 `file_id` 从哪来**：先走「文件上传」流程，`purpose` 传 `avatar`——`POST /uploads/presign` → 客户端 PUT `upload_url` → `POST /uploads/{id}/complete`，成功响应里的 `file_id` 就是这里要的 `avatar_file_id`。只有 `ready` 的头像文件能绑定。
+
+**绑定事务**：昵称与头像在同一个数据库事务里完成——锁定 `users` 行 → 新的 `files` 行写 `attached_at` → 旧的 `files` 行清空 `attached_at` → 更新 `users.avatar_file_id` 与 `avatar_url`。任何一步失败整体回滚，不会出现「昵称改了、头像没换上」。
+
+**换头像后的清理**：事务提交后，旧头像的文件记录与公开桶对象会被 best-effort 删除；删除失败只记 warn 日志（`cleanup old avatar failed`，带 `file_id`），不影响本次请求结果，旧文件 `attached_at` 已清空、可再手动删除。重复绑定同一个文件不会把它删掉。
+
+**上传功能关闭时**（`upload_enabled=false`）：请求里带 `avatar_file_id` 返回 503/`50301`，校验在事务之前失败，昵称也不会被半截更新；只改昵称、解绑头像不依赖对象存储，照常可用。
+
+字段错误：
+
+| 状态 | code | 场景 |
+|---|---|---|
+| 400 | 40000 | 空请求体、昵称长度/空白/控制字符非法 |
+| 400 | 40001 | 文件用途不是 `avatar`，或状态不是 `ready` |
+| 401 | 40100 | 未登录或 token 已失效 |
+| 404 | 40400 | 用户不存在；文件不存在、非本人或已删除 |
+| 409 | 40900 | 文件正在使用或转码中，无法绑定 |
+| 503 | 50301 | 请求带 `avatar_file_id` 但上传功能已关闭；鉴权时数据库不可用 |
+
+#### 解绑头像
+
+```http
+DELETE /api/v1/users/me/avatar
+Authorization: Bearer <token>
+```
+
+成功 200，`data` 为更新后的八字段资料，`avatar_url` 为空字符串。没有头像时同样返回 200（幂等）。服务端先在一个事务里清空 `users.avatar_file_id`、`users.avatar_url` 和旧文件的 `attached_at`，提交后再 best-effort 软删文件记录并删除公开桶对象；对象删除失败只记 warn，不影响响应。
+
+失败返回：
+
+| 状态 | code | 场景 |
+|---|---|---|
+| 401 | 40100 | 未登录或 token 已失效 |
+| 404 | 40400 | 用户不存在 |
+| 409 | 40900 | 文件正在使用或转码中，无法删除 |
+| 503 | 50301 | 鉴权时数据库不可用 |
 
 #### 修改密码
 
@@ -197,9 +238,9 @@ Content-Type: application/json
 
 完整矩阵见 [errors.md](errors.md) 的「用户资料与改密错误矩阵」。
 
-### 文章响应字段（迭代 2）
+### 文章响应字段（迭代 4 起 11 字段）
 
-创建、公开详情、更新和作者详情成功返回的 `data` 恰好包含九个字段，多一个都没有（发布与删除成功时只返回 `code`/`message`，不带 `data`）：
+创建、公开详情、更新和作者详情成功返回的 `data` 恰好包含十一个字段，多一个都没有（发布与删除成功时只返回 `code`/`message`，不带 `data`）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -208,12 +249,14 @@ Content-Type: application/json
 | content | 字符串 | 正文；列表类接口不返回 |
 | user_id | 整数 | 作者用户 ID |
 | username | 字符串 | 作者归一化后的用户名 |
+| nickname | 字符串 | 作者当前昵称（实时读取 `users.nickname`，不取 JWT 里的旧值） |
+| avatar_url | 字符串 | 作者当前头像公开地址；未设置时为空字符串 |
 | status | 字符串 | `draft` 或 `published` |
 | view_count | 整数 | 浏览量 |
 | created_at | 时间字符串 | 创建时间 |
 | updated_at | 时间字符串 | 更新时间 |
 
-列表类接口（公开列表、作者列表）返回不含 `content` 的八字段摘要。响应不包含 `email`、`password`、`token_version`、`deleted_at`。
+列表类接口（公开列表、作者列表、搜索、热门）返回不含 `content` 的十字段摘要。响应不包含 `email`、`password`、`token_version`、`role`、`avatar_file_id`、`deleted_at`。
 
 ### 文章列表（迭代 3，公开，分页 + 搜索）
 
@@ -230,7 +273,7 @@ GET /api/v1/posts?page=1&size=10&q=并发
 ```json
 {"code":0,"message":"ok","data":{
   "items":[
-    {"id":2,"title":"第二篇","user_id":1,"username":"porter","status":"published","view_count":12,"created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"}
+    {"id":2,"title":"第二篇","user_id":1,"username":"porter","nickname":"Porter","avatar_url":"https://img.example.com/avatars/1/1.png","status":"published","view_count":12,"created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"}
   ],
   "page":1,
   "size":10,
@@ -251,7 +294,7 @@ GET /api/v1/posts?page=1&size=10&q=并发
 GET /api/v1/posts/hot?limit=10
 ```
 
-- 200：`data` 为 `{items, limit}`，`items` 是不含 `content` 的八字段摘要，按 `view_count` 倒序、同浏览量按 `id` 倒序
+- 200：`data` 为 `{items, limit}`，`items` 是不含 `content` 的十字段摘要，按 `view_count` 倒序、同浏览量按 `id` 倒序
 - 只包含 `status=published` 且未软删除的文章；没有数据时 `items` 是 `[]`，不是 404
 - `limit`：默认 10；空或 `<1` 归一化为 10；`>50` 截断为 50；非整数（`abc`、`2.5`、超大数）返回 400/`40000`，不查库
 - 500：数据库错误（`code=50000`）
@@ -259,7 +302,7 @@ GET /api/v1/posts/hot?limit=10
 ```json
 {"code":0,"message":"ok","data":{
   "items":[
-    {"id":9,"title":"最热","user_id":1,"username":"porter","status":"published","view_count":100,"created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"}
+    {"id":9,"title":"最热","user_id":1,"username":"porter","nickname":"Porter","avatar_url":"https://img.example.com/avatars/1/1.png","status":"published","view_count":100,"created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"}
   ],
   "limit":10
 }}
@@ -273,12 +316,14 @@ GET /api/v1/posts/hot?limit=10
 GET /api/v1/posts/1
 ```
 
-- 200：data 为单个文章，比列表多一个 `content` 字段，包含 `status` 与 `view_count`
+- 200：data 为单个文章，比列表多一个 `content` 字段，包含 `status`、`view_count` 与作者 `nickname`/`avatar_url`
 - 400：`:id` 为 `0`、负数、非数字或超大数（`code=40000`），不查库
 - 404：文章不存在、已软删除，或目标是草稿（`code=40400`，「资源不存在」）
 - 500：数据库错误（`code=50000`）
 
 公开接口只返回 `published` 且未删除的文章；即使带上作者本人的 token，草稿仍返回 404，公开语义不因身份改变。浏览量计数在 tasks 5.2 接入：公开详情成功返回时计数，作者入口和 404 不计数。
+
+**缓存说明（迭代 4）**：详情读取经过 Redis 快照 `blog:v1:post:detail:<id>`，快照只存标题、正文等不常变字段。`view_count` 与作者 `username`/`nickname`/`avatar_url` 在缓存命中时用一条 `posts JOIN users` 实时查询，所以用户改昵称/头像后，下一次详情请求立即返回新值，不需要等快照过期；标题/正文的修改仍由写成功后删除快照保证。列表、热门、评论本来就直接查库，不受快照影响。
 
 ### 创建文章（迭代 0，需登录）
 
@@ -312,7 +357,7 @@ Authorization: Bearer <token>
 - 503 鉴权时数据库不可用（`code=50301`）
 - 500 数据库错误（`code=50000`）
 
-### 更新文章（迭代 0，需登录，仅作者）
+### 更新文章（迭代 0，需登录，作者或 admin）
 
 ```http
 PUT /api/v1/posts/1
@@ -321,29 +366,31 @@ Authorization: Bearer <token>
 {"title":"新标题"}
 ```
 
-局部更新：`title`、`content` 至少传一个；传了就必须非空。未传的字段保持不变。请求体里的 `user_id`、`status` 会被忽略，作者和状态不会被改写。
+局部更新：`title`、`content` 至少传一个；传了就必须非空。未传的字段保持不变。请求体里的 `user_id`、`status`、`role` 一律忽略，作者、状态和权限不会被改写。
 
-- 200：data 为更新后的九字段文章
+迭代 4 起 `role=admin` 的用户可以更新任意未删除文章（包括他人已发布文章和他人草稿）；普通用户仍只能改自己的文章。判断顺序不变：先查文章（不存在/已软删 404），再交给作者校验；admin 跳过作者校验。
+
+- 200：data 为更新后的十一字段文章
 - 400 两个字段都没传 / 传了空值 / 非法 JSON / `:id` 为 `0`、负数、非数字或超大数（`code=40000`），数据不变
 - 401 未登录或 token 失效（`code=40100`）
-- 403 文章已发布但不是作者（`code=40300`，「无权限」），数据不变
-- 404 文章不存在、已软删除（优先于作者判断），或目标是他人的草稿（`code=40400`）
+- 403 普通用户改他人已发布文章（`code=40300`，「无权限」），数据不变
+- 404 文章不存在、已软删除（优先于作者判断），或普通用户改他人草稿（返回 404 避免探测）
 - 500 数据库错误（`code=50000`）
 
-### 删除文章（迭代 0，需登录，仅作者）
+### 删除文章（迭代 0，需登录，作者或 admin）
 
 ```http
 DELETE /api/v1/posts/1
 Authorization: Bearer <token>
 ```
 
-软删除：数据行保留并写入 `deleted_at`；删除后公开列表、公开详情和作者入口都不再可见，评论行保留。重复删除返回 404。
+软删除：数据行保留并写入 `deleted_at`；删除后公开列表、公开详情和作者入口都不再可见，评论行保留。重复删除返回 404。迭代 4 起 `role=admin` 可删除任意未删除文章（含他人草稿）；判断顺序同样是先 404、再作者校验，admin 跳过作者校验。
 
 - 200：`{"code":0,"message":"ok"}`，统一结构，不使用 204
 - 400 `:id` 为 `0`、负数、非数字或超大数（`code=40000`）
 - 401 未登录或 token 失效（`code=40100`）
-- 403 文章已发布但不是作者（`code=40300`，「无权限」）
-- 404 文章不存在、已删除，或目标是他人的草稿（`code=40400`）
+- 403 普通用户删他人已发布文章（`code=40300`，「无权限」）
+- 404 文章不存在、已删除，或普通用户删他人草稿（`code=40400`）
 - 500 数据库错误（`code=50000`）
 
 ### 发布文章（迭代 2，需登录，仅作者）
@@ -353,7 +400,7 @@ PATCH /api/v1/posts/1/publish
 Authorization: Bearer <token>
 ```
 
-把草稿置为 `published`。只接受状态迁移 `draft → published`；对已发布文章重复调用返回 200，不报 409。
+把草稿置为 `published`。只接受状态迁移 `draft → published`；对已发布文章重复调用返回 200，不报 409。发布不属于 admin 的越权范围：admin 也不能发布他人的草稿（仍按非作者返回 404）。
 
 成功返回 200、`code=0`，响应体只有 `code`/`message`（`data` 省略，与删除接口一致）。发布后文章立即出现在公开列表与公开详情。
 
@@ -373,12 +420,12 @@ Authorization: Bearer <token>
 
 返回当前用户未删除文章，**包含草稿**，不包含他人文章。`data` 是[分页信封](#分页迭代-3)，按 `created_at DESC, id DESC` 排序；无文章时 `items` 为 `[]`。**BREAKING**：迭代 2 的 `data` 是裸数组，客户端改为从 `data.items` 取列表。
 
-每项是不含 `content` 的八字段摘要，包含 `status` 与 `view_count`：
+每项是不含 `content` 的十字段摘要，包含 `status`、`view_count` 与作者 `nickname`/`avatar_url`：
 
 ```json
 {"code":0,"message":"ok","data":{
   "items":[
-    {"id":3,"title":"草稿","user_id":1,"username":"porter","status":"draft","view_count":0,"created_at":"2026-11-29T11:00:00Z","updated_at":"2026-11-29T11:00:00Z"}
+    {"id":3,"title":"草稿","user_id":1,"username":"porter","nickname":"Porter","avatar_url":"https://img.example.com/avatars/1/1.png","status":"draft","view_count":0,"created_at":"2026-11-29T11:00:00Z","updated_at":"2026-11-29T11:00:00Z"}
   ],
   "page":1,
   "size":10,
@@ -401,9 +448,9 @@ GET /api/v1/users/me/posts/1
 Authorization: Bearer <token>
 ```
 
-作者查看自己的文章，草稿也返回完整九字段内容。访问他人文章一律 404，响应不包含标题或内容；发布与查看作者详情都不增加 `view_count`。
+作者查看自己的文章，草稿也返回完整十一字段内容。访问他人文章一律 404，响应不包含标题或内容；发布与查看作者详情都不增加 `view_count`。
 
-- 200：data 为九字段完整文章，含 `status`；已发布文章还带当前 `view_count`
+- 200：data 为十一字段完整文章，含 `status`、作者 `nickname`/`avatar_url`；已发布文章还带当前 `view_count`
 - 400 `:id` 为 `0`、负数、非数字或超大数（`code=40000`），不查库
 - 401 未登录或 token 失效（`code=40100`）
 - 404 文章不存在、已软删除，或属于他人（`code=40400`）
@@ -417,12 +464,12 @@ GET /api/v1/posts/1/comments?page=1&size=10
 
 成功返回 200，`data` 是[分页信封](#分页迭代-3)：`items` 按 `created_at` 升序、同一时间按 `id` 升序；无评论时 `items` 是 `[]`。只返回已通过（`status=approved`）且未删除的评论。**BREAKING**：迭代 1 的 `data` 是裸数组，客户端改为从 `data.items` 取列表。
 
-每项是六字段评论 DTO，**不包含 `status`**：
+每项是九字段评论 DTO，含作者昵称头像与审核状态（迭代 4 起）：
 
 ```json
 {"code":0,"message":"ok","data":{
   "items":[
-    {"id":1,"post_id":1,"user_id":2,"username":"alice","content":"写得不错","created_at":"2026-11-30T10:00:00Z"}
+    {"id":1,"post_id":1,"user_id":2,"username":"alice","nickname":"Alice","avatar_url":"https://cdn.example.com/avatars/2/2.png","content":"写得不错","status":"approved","created_at":"2026-11-30T10:00:00Z"}
   ],
   "page":1,
   "size":10,
@@ -431,6 +478,8 @@ GET /api/v1/posts/1/comments?page=1&size=10
   "has_next":false
 }}
 ```
+
+公开列表的 `status` 恒为 `approved`；不包含 `deleted_at`、`email`、`role`、`avatar_file_id`、`password` 等内部字段。
 
 - 200：公开接口，不读取 `Authorization`；带无效或旧 token 仍返回 200；页越界时 `items: []`，`total` 仍是真实总数
 - 400：`:id` 为 `0`、负数或非数字，或 `page`/`size` 非法（`code=40000`），不查库
@@ -451,10 +500,10 @@ Authorization: Bearer <token>
 | content | 必填；trim 后按字符（rune）计 1–1000；存 trim 后的值 |
 | user_id / status | 不接受，传了也忽略；作者取自 token，状态由服务端决定 |
 
-阶段 1 没有审核流程，创建即记为 `approved`，立即出现在公开列表。成功返回 201：
+迭代 1 创建即记为 `approved`；迭代 4 起创建记为 `pending`，**不会**出现在公开列表，管理员在审核队列通过后才可见。成功返回 201，`data` 为九字段评论 DTO：
 
 ```json
-{"code":0,"message":"ok","data":{"id":1,"post_id":1,"user_id":2,"username":"alice","content":"写得不错","created_at":"2026-11-30T10:00:00Z"}}
+{"code":0,"message":"ok","data":{"id":1,"post_id":1,"user_id":2,"username":"alice","nickname":"Alice","avatar_url":"https://cdn.example.com/avatars/2/2.png","content":"写得不错","status":"pending","created_at":"2026-11-30T10:00:00Z"}}
 ```
 
 - 400 内容为空/超长/非法 JSON / `:id` 非法 / body 超过 1MB（`code=40000`）；内容校验先于文章存在性
@@ -478,6 +527,67 @@ Authorization: Bearer <token>
 - 403 评论存在但不是作者（`code=40300`，「无权限」）
 - 404 评论不存在或已删除（`code=40400`）
 - 500 数据库错误（`code=50000`）
+
+### 待审核评论队列（迭代 4，需 admin）
+
+```http
+GET /api/v1/admin/comments/pending?page=1&size=10
+Authorization: Bearer <admin-token>
+```
+
+成功返回 200，`data` 复用[分页信封](#分页迭代-3)，`items` 为九字段评论 DTO。过滤与排序：
+
+- 只含 `status=pending`、评论未软删除、所属文章未软删除的评论
+- 按 `created_at ASC, id ASC`，先提交的排在前面
+- 无数据时 `items` 是 `[]`，`total` 为 0
+
+```json
+{"code":0,"message":"ok","data":{
+  "items":[
+    {"id":7,"post_id":1,"user_id":2,"username":"alice","nickname":"Alice","avatar_url":"","content":"待审核","status":"pending","created_at":"2026-12-10T10:00:00Z"}
+  ],
+  "page":1,
+  "size":10,
+  "total":1,
+  "total_pages":1,
+  "has_next":false
+}}
+```
+
+- 200：管理员查询成功
+- 400：`page`/`size` 非法（`code=40000`），不查库
+- 401：未登录或 token 失效（`code=40100`）
+- 403：已登录但不是 admin（`code=40300`），鉴权先于任何资源判断
+- 500：数据库错误（`code=50000`）
+
+### 审核评论（迭代 4，需 admin）
+
+```http
+PATCH /api/v1/admin/comments/7/status
+Authorization: Bearer <admin-token>
+
+{"status":"approved"}
+```
+
+| 字段 | 规则 |
+|---|---|
+| status | 必填；只能是 `approved` 或 `rejected`；`pending` 与其他值一律 400 |
+
+成功返回 200，`data` 为更新后的九字段评论 DTO（`status` 已是终态）：
+
+```json
+{"code":0,"message":"ok","data":{"id":7,"post_id":1,"user_id":2,"username":"alice","nickname":"Alice","avatar_url":"","content":"待审核","status":"approved","created_at":"2026-12-10T10:00:00Z"}}
+```
+
+- 200：审核成功；`approved` 后立即出现在公开列表，`rejected` 永不出现
+- 400：`:id` 非法、JSON 非法或 `status` 不是 `approved`/`rejected`（`code=40000`），不查库
+- 401：未登录或 token 失效（`code=40100`）
+- 403：已登录但不是 admin（`code=40300`）；即使评论 id 不存在也先 403
+- 404：评论不存在、评论已软删，或所属文章已软删（`code=40400`）
+- 409：评论已是终态（重复审核、approved↔rejected 互转，`code=40900`，「评论已审核」）
+- 500：数据库错误（`code=50000`）
+
+状态流转用条件更新完成：`WHERE id=? AND status='pending'` 且文章未软删；两个管理员同时审核同一条评论时只有一个返回 200，其余 409。判断顺序固定：鉴权（401/403）→ 参数（400）→ 资源与状态（404/409）。
 
 ### 文件上传（迭代 3.5）
 
@@ -720,6 +830,8 @@ Authorization: Bearer <token>
 | 404 | 40400 | 文件不存在、非本人、已删除但删除未成功（已删除按幂等 200 处理） |
 | 409 | 40900 | 头像已绑定（`attached_at` 非空），或转码状态为 `queued`/`processing` |
 | 500 | 50000 | 数据库错误 |
+
+> 头像文件的删除保护由 `files.attached_at` 决定：头像仍绑定在用户身上时删除返回 409。先 `DELETE /users/me/avatar` 解绑，或在 `PUT /users/me` 换一个新头像（旧文件 `attached_at` 会被清空），之后即可删除。解绑和换头像都会由服务端自动清理旧文件与对象，通常不需要再手动删。
 
 ### 分页（迭代 3）
 

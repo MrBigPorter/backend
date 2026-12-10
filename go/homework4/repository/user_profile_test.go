@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"blog/models"
 	"blog/repository"
@@ -356,6 +357,86 @@ func TestUserRepositoryBindAvatarConcurrent(t *testing.T) {
 	if attached != 1 {
 		t.Fatalf("attached 文件数 = %d, 期望 1", attached)
 	}
+}
+
+// 绑定与文件删除同时到达：只允许两种结局，且都不能留下「文件已删、用户还挂着它」。
+//   - 绑定先赢：删除返回 ErrFileInUse（handler 映射 409），文件仍是用户头像；
+//   - 删除先赢：绑定返回 ErrNotFound，文件已软删，用户不再指向它。
+//
+// 不要求两种结局都出现：goroutine 调度可能一边倒，这里只逐轮校验不变量。
+func TestUserRepositoryBindAvatarVsDelete(t *testing.T) {
+	repo, conn := newTestEnv(t)
+	files := repository.NewFileRepository(conn)
+	alice := createUser(t, conn, "alice")
+	ctx := context.Background()
+
+	const rounds = 50
+	boundWins, deleteWins := 0, 0
+	for i := 0; i < rounds; i++ {
+		file := mustCreateAvatarFile(t, conn, alice.ID)
+
+		var (
+			bindErr error
+			delErr  error
+			wg      sync.WaitGroup
+		)
+		// 两路各有一个起跑信号：偶数轮同时放行（删除通常先赢），
+		// 奇数轮让绑定先跑 2ms（确保至少覆盖一次「绑定先赢 → 删除 ErrFileInUse」）。
+		bindStart := make(chan struct{})
+		deleteStart := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-bindStart
+			_, bindErr = repo.BindAvatar(ctx, alice.ID, file.ID, "u")
+		}()
+		go func() {
+			defer wg.Done()
+			<-deleteStart
+			delErr = files.DeleteFile(ctx, file.ID, alice.ID)
+		}()
+		close(bindStart)
+		if i%2 == 1 {
+			time.Sleep(2 * time.Millisecond)
+		}
+		close(deleteStart)
+		wg.Wait()
+
+		stored := mustFindFile(t, conn, file.ID)
+		user := mustReadUser(t, conn, alice.ID)
+
+		switch {
+		case bindErr == nil:
+			// 绑定先提交：attached_at 已写入，删除必须被挡下。
+			if !errors.Is(delErr, repository.ErrFileInUse) {
+				t.Fatalf("第 %d 轮：绑定成功但删除 err = %v，期望 ErrFileInUse", i, delErr)
+			}
+			if stored.DeletedAt.Valid || stored.AttachedAt == nil {
+				t.Fatalf("第 %d 轮：绑定成功后文件状态不对: deleted=%v attached=%v",
+					i, stored.DeletedAt.Valid, stored.AttachedAt)
+			}
+			if user.AvatarFileID == nil || *user.AvatarFileID != file.ID {
+				t.Fatalf("第 %d 轮：users.avatar_file_id = %v，期望 %d", i, user.AvatarFileID, file.ID)
+			}
+			boundWins++
+		case errors.Is(bindErr, repository.ErrNotFound):
+			// 删除先提交：绑定看不到未删除的文件，必须失败且不留下指针。
+			if delErr != nil {
+				t.Fatalf("第 %d 轮：删除先赢时删除 err = %v，期望 nil", i, delErr)
+			}
+			if !stored.DeletedAt.Valid {
+				t.Fatalf("第 %d 轮：删除先赢但文件未被软删", i)
+			}
+			if user.AvatarFileID != nil && *user.AvatarFileID == file.ID {
+				t.Fatalf("第 %d 轮：文件已删但用户仍指向它", i)
+			}
+			deleteWins++
+		default:
+			t.Fatalf("第 %d 轮：绑定返回意外错误 %v（删除 err = %v）", i, bindErr, delErr)
+		}
+	}
+
+	t.Logf("50 轮中绑定先赢 %d 轮，删除先赢 %d 轮", boundWins, deleteWins)
 }
 
 func TestUserRepositoryClearAvatar(t *testing.T) {

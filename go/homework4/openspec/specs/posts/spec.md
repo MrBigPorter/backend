@@ -276,7 +276,7 @@
 
 ### Requirement: 文章公开读取
 
-`GET /api/v1/posts` 与 `GET /api/v1/posts/:id` MUST 允许未登录访问，只返回 `status=published` 且未软删除的文章，并 MUST 忽略 `Authorization` 头。列表 MUST 支持 `page`/`size` 分页与 `q` 标题搜索，按 `created_at` 倒序、同一时间按 `id` 倒序，返回六字段分页信封；无数据时 `items` MUST 为 `[]`。详情 MUST 返回完整文章内容与作者信息。草稿、已删除与不存在的文章 MUST 一律返回 404。
+`GET /api/v1/posts` 与 `GET /api/v1/posts/:id` MUST 允许未登录访问，只返回 `status=published` 且未软删除的文章，并 MUST 忽略 `Authorization` 头。列表 MUST 支持 `page`/`size` 分页与 `q` 标题搜索，按 `created_at` 倒序、同一时间按 `id` 倒序，返回六字段分页信封；无数据时 `items` MUST 为 `[]`。详情 MUST 返回完整文章内容与作者信息，作者信息 MUST 包含 `nickname` 与 `avatar_url`。草稿、已删除与不存在的文章 MUST 一律返回 404。
 
 #### Scenario: 列表公开且按时间倒序
 
@@ -301,7 +301,7 @@
 #### Scenario: 查看详情
 
 - **WHEN** 未登录用户请求存在的已发布文章 `GET /api/v1/posts/1`
-- **THEN** 返回 200、`code=0`，data 含文章内容、作者信息与 `view_count`
+- **THEN** 返回 200、`code=0`，data 含文章内容、作者信息与 `view_count`，作者信息含 nickname 与 avatar_url
 
 #### Scenario: 文章不存在
 
@@ -332,6 +332,11 @@
 
 - **WHEN** 请求 `GET /api/v1/posts?q=Go&page=2&size=5`
 - **THEN** 返回 200，`items` 为匹配搜索且按时间倒序的第 6–10 条，`total` 为匹配总数
+
+#### Scenario: 作者昵称与头像
+
+- **WHEN** 文章作者设置了昵称与头像，客户端请求公开列表或详情
+- **THEN** 响应中的作者字段包含最新 `nickname` 与 `avatar_url`，不是 JWT 或缓存中的旧值
 
 ### Requirement: 文章可见性与作者入口
 
@@ -399,7 +404,7 @@
 
 ### Requirement: 文章局部更新
 
-作者 SHALL 通过 `PUT /api/v1/posts/:id` 局部更新自己的文章。请求体 MUST 至少包含 `title`、`content` 之一；提供的字段 MUST 非空；请求体中的 `user_id`、`status` MUST 被忽略。文章不存在或已软删除 MUST 返回 404；草稿对非作者 MUST 返回 404；已发布文章对非作者 MUST 返回 403。每次更新 MUST 只写入本次请求提供的字段；并发更新同一文章的不同字段 MUST NOT 互相覆盖。
+文章作者 SHALL 通过 `PUT /api/v1/posts/:id` 局部更新自己的文章；role 为 `admin` 的用户 SHALL 能更新任意未软删除文章，包括他人草稿。请求体 MUST 至少包含 `title`、`content` 之一；提供的字段 MUST 非空。文章不存在或已软删除 MUST 返回 404；对普通用户，草稿目标 MUST 返回 404，已发布但非作者 MUST 返回 403。管理员 MUST 跳过作者判断，但 MUST 仍遵守存在性与软删除规则。每次更新 MUST 只写入本次请求提供的字段；并发更新同一文章的不同字段 MUST NOT 互相覆盖。
 
 #### Scenario: 只更新标题
 
@@ -410,11 +415,6 @@
 
 - **WHEN** 作者提交 `{"content":"新内容"}`
 - **THEN** 返回 200、`code=0`，内容更新，标题保持不变
-
-#### Scenario: 更新请求体伪造 user_id 或 status 被忽略
-
-- **WHEN** 作者提交 `{"title":"新标题","user_id":999,"status":"published"}` 更新自己的草稿
-- **THEN** 返回 200，标题更新，作者仍为 token 对应的用户，`status` 保持原值，伪造字段不落库
 
 #### Scenario: 并发更新不同字段
 
@@ -461,9 +461,19 @@
 - **WHEN** `PUT /api/v1/posts/:id` 的 id 为 `0`、负数、非数字或超大数
 - **THEN** 返回 400、`code=40000`，且不查询数据库
 
+#### Scenario: 管理员更新他人文章
+
+- **WHEN** 管理员提交 `{"title":"管理员修改"}` 更新他人已发布文章
+- **THEN** 返回 200，标题更新，作者仍是原作者
+
+#### Scenario: 管理员更新他人草稿
+
+- **WHEN** 管理员更新他人 `draft` 文章
+- **THEN** 返回 200，不因非作者返回 403 或 404
+
 ### Requirement: 文章删除
 
-作者 SHALL 通过 `DELETE /api/v1/posts/:id` 软删除自己的文章。成功 MUST 返回 200 与统一成功结构，数据行保留并写入 `deleted_at`。文章不存在或已被删除 MUST 返回 404；草稿对非作者 MUST 返回 404；已发布文章对非作者 MUST 返回 403。
+文章作者 SHALL 通过 `DELETE /api/v1/posts/:id` 软删除自己的文章；role 为 `admin` 的用户 SHALL 能删除任意未软删除文章，包括他人草稿。成功 MUST 返回 200 与统一成功结构，数据行保留并写入 `deleted_at`。文章不存在或已被删除 MUST 返回 404；对普通用户，草稿目标 MUST 返回 404，已发布但非作者 MUST 返回 403。管理员 MUST 跳过作者判断，但 MUST 仍遵守存在性与软删除规则。
 
 #### Scenario: 删除成功
 
@@ -494,6 +504,16 @@
 
 - **WHEN** 请求不带 `Authorization` 头
 - **THEN** 返回 401、`code=40100`
+
+#### Scenario: 管理员删除他人文章
+
+- **WHEN** 管理员删除他人的已发布文章
+- **THEN** 返回 200，文章被软删除，随后公开入口返回 404
+
+#### Scenario: 管理员删除他人草稿
+
+- **WHEN** 管理员删除他人的 `draft` 文章
+- **THEN** 返回 200，文章被软删除，不返回 403 或 404
 
 ### Requirement: 文章软删除
 
@@ -570,22 +590,27 @@
 
 ### Requirement: 文章响应契约
 
-文章详情、创建、更新、发布与作者详情入口的响应 MUST 只包含 `id`、`title`、`content`、`user_id`、`username`、`status`、`view_count`、`created_at`、`updated_at` 九个字段；公开列表、作者列表、搜索与热门的每个 `items` 项 MUST 只包含除 `content` 外的八个字段。所有文章响应 MUST NOT 包含密码、`token_version`、`deleted_at` 等内部字段。创建用 201，列表、详情、更新、删除、发布成功用 200。
+文章详情、创建、更新、发布与作者入口的响应 MUST 只包含 `id`、`title`、`content`、`user_id`、`username`、`nickname`、`avatar_url`、`status`、`view_count`、`created_at`、`updated_at` 十一个字段；列表、搜索与热门的每个 `items` 项 MUST 只包含除 `content` 外的十个字段。所有文章响应 MUST NOT 包含密码、`token_version`、`role`、`avatar_file_id`、`deleted_at` 等内部字段。创建用 201，列表、详情、更新、删除、发布成功用 200。
 
 #### Scenario: 响应字段固定
 
 - **WHEN** 创建、详情、更新、发布或作者入口成功返回
-- **THEN** data 的字段集合与上述九个字段一致，`username` 为作者归一化后的用户名
+- **THEN** data 的字段集合与上述十一个字段一致，`username` 为作者归一化后的用户名，`nickname` 与 `avatar_url` 为作者当前公开资料
 
 #### Scenario: 列表响应字段固定
 
-- **WHEN** 公开列表、作者列表、搜索或热门接口成功返回
-- **THEN** 每个 `items` 项的字段集合与上述八个字段一致，不包含 `content`
+- **WHEN** 分页列表、搜索或热门接口成功返回
+- **THEN** 每个 `items` 项的字段集合与上述十个字段一致，不包含 `content`
+
+#### Scenario: 作者公开字段
+
+- **WHEN** 作者修改昵称或头像后，客户端再次请求文章响应
+- **THEN** 响应中的 `nickname`、`avatar_url` 为新值，不出现 `email`、`role` 或 `avatar_file_id`
 
 #### Scenario: 不泄露关联用户内部字段
 
 - **WHEN** 响应包含文章与作者信息
-- **THEN** 不出现 `email`、`password`、`token_version`、`deleted_at`
+- **THEN** 不出现 `email`、`password`、`token_version`、`role`、`avatar_file_id`、`deleted_at`
 
 #### Scenario: 草稿状态可见
 

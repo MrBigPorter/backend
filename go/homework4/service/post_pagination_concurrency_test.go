@@ -102,7 +102,7 @@ func TestConcurrentPaginationAndWrites(t *testing.T) {
 	for _, id := range toDelete {
 		id := id
 		writeOps = append(writeOps, func() error {
-			return env.Delete(ctx, user.ID, id)
+			return env.Delete(ctx, false, user.ID, id)
 		})
 	}
 	for i, op := range writeOps {

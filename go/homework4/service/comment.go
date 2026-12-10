@@ -46,7 +46,7 @@ func (s *CommentService) Create(ctx context.Context, userID uint, postID uint, c
 		Content: content,
 		PostID:  postID,
 		UserID:  userID,
-		Status:  models.CommentStatusApproved, //默认审核通过
+		Status:  models.CommentStatusPending, // 迭代 4 起新评论默认待审核
 	}
 	//保存评论
 	if err := s.comments.Create(ctx, comment); err != nil {
@@ -122,4 +122,60 @@ func (s *CommentService) Delete(ctx context.Context, userID, commentID uint) err
 		return ErrCommentNotFound
 	}
 	return nil
+}
+
+// ListPending 返回待审核评论队列（管理端）。
+// 过滤与排序都由 repository 完成：只含 pending、评论未软删、文章未软删，
+// 按 created_at ASC, id ASC，早提交的排在前面。
+func (s *CommentService) ListPending(ctx context.Context, params pagination.Params) (pagination.Page[models.Comment], error) {
+	comments, total, err := s.comments.ListByStatus(ctx, models.CommentStatusPending, params.Limit, params.Offset)
+	if err != nil {
+		return pagination.Page[models.Comment]{}, fmt.Errorf("query pending comments: %w", err)
+	}
+	return pagination.Page[models.Comment]{
+		Items: comments,
+		Total: total,
+		Page:  params.Page,
+		Size:  params.Size,
+	}, nil
+}
+
+// ReviewComment 把一条待审核评论改成 approved 或 rejected。
+// 状态流转用条件 UPDATE 完成，两个管理员同时审核时只有一个能成功；
+// 失败后再查一次，区分「404 不存在/已删」与「409 已被审过」。
+func (s *CommentService) ReviewComment(ctx context.Context, commentID uint, status string) (*models.Comment, error) {
+	// 只允许两个终态；pending 不是审核动作，其他值一律非法。
+	if status != models.CommentStatusApproved && status != models.CommentStatusRejected {
+		return nil, ErrInvalidInput
+	}
+	rows, err := s.comments.Review(ctx, commentID, models.CommentStatusPending, status)
+	if err != nil {
+		return nil, fmt.Errorf("review comment: %w", err)
+	}
+	if rows == 0 {
+		// 条件更新没命中，区分两种情况：
+		// 评论或所属文章不存在/已软删 -> 404；评论还在但已是终态 -> 409。
+		existing, err := s.comments.FindByID(ctx, commentID)
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrCommentNotFound
+		}
+		if err != nil {
+			return nil, fmt.Errorf("query comment: %w", err)
+		}
+		if _, err := s.posts.FindForAuth(ctx, existing.PostID); errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrCommentNotFound
+		} else if err != nil {
+			return nil, fmt.Errorf("query post: %w", err)
+		}
+		return nil, ErrCommentAlreadyReviewed
+	}
+	reviewed, err := s.comments.FindByID(ctx, commentID)
+	if errors.Is(err, repository.ErrNotFound) {
+		// 更新与重新加载之间被作者软删：对外等价于评论不存在。
+		return nil, ErrCommentNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load comment: %w", err)
+	}
+	return reviewed, nil
 }

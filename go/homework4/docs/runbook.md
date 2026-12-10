@@ -204,7 +204,38 @@ rclone delete r2:<私有桶>/incoming --min-age 24h
 
 > 不要用 `rclone purge` 或整前缀删除：会把用户正在上传的对象一起删掉。手工删对象不会改数据库；对应 `pending` 行由 janitor 标 `rejected`，或保留在表里人工核对。
 
-### 1.10 outbox relay 与 Kafka（异步投递）
+### 1.10 头像生命周期（绑定 / 换头像 / 解绑）
+
+头像对象放在公开桶 `avatars/{userID}/{fileID}`。正常路径：
+
+1. `POST /api/v1/uploads/presign`（`purpose=avatar`）→ 客户端 PUT → `POST /api/v1/uploads/{id}/complete`，文件变 `ready`；
+2. `PUT /api/v1/users/me` 带 `avatar_file_id` 绑定：一个事务里新文件写 `attached_at`、旧文件清 `attached_at`、更新 `users.avatar_file_id`/`avatar_url`；
+3. 事务提交后自动清理被换下的旧文件：软删 `files` 行并删公开桶对象，失败只 warn；
+4. `DELETE /api/v1/users/me/avatar` 解绑：先事务清空用户两列与旧文件 `attached_at`，提交后再 best-effort 软删文件与删对象；没有头像时幂等 200。
+
+**删除保护**：`files.attached_at` 非空表示头像仍绑定，`DELETE /api/v1/files/{id}` 返回 409/`40900`。解绑或换头像会清空它，之后才能删。不要手工把 `attached_at` 改成 NULL 绕过保护，那会留下指向不存在文件的 `avatar_url`。
+
+**清理失败怎么查**：换头像/解绑后对象删除失败时，日志有一条：
+
+```text
+level=WARN msg="cleanup old avatar failed" file_id=42 err="..."
+```
+
+文件行已经软删、对象可能还在。按 `file_id` 查出 key 后手工删：
+
+```sql
+SELECT id, user_id, final_key, status, deleted_at
+FROM files
+WHERE id = 42;
+```
+
+```bash
+rclone deletefile r2:<公开桶>/avatars/<userID>/<fileID>
+```
+
+对象删除本身是幂等的，重复删不会报错。若手工删掉了仍在使用的对象（`attached_at` 非空），用户头像会显示裂图：让用户重新上传并把 `avatar_file_id` 换成新文件即可，数据库不需要回滚。
+
+### 1.11 outbox relay 与 Kafka（异步投递）
 
 视频 complete 不直接发 Kafka：同一事务先写 `outbox` 表，`cmd/outbox-relay` 把到点未发布的行发出去。API 进程不连 Kafka；relay 挂了只影响消息晚到，不影响上传成功。
 

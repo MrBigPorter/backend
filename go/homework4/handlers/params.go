@@ -3,6 +3,7 @@ package handlers
 import (
 	"strconv"
 
+	"blog/models"
 	"blog/pkg/response"
 
 	"github.com/gin-gonic/gin"
@@ -36,4 +37,10 @@ func currentUserID(c *gin.Context) (uint, bool) {
 		return 0, false
 	}
 	return userID, true
+}
+
+// currentIsAdmin 读取 RequireAuth 写入上下文的角色；取不到或不是 admin 一律 false。
+// 角色来自数据库而不是 JWT，改库升降权后下一次请求立即生效。
+func currentIsAdmin(c *gin.Context) bool {
+	return c.GetString("role") == models.RoleAdmin
 }

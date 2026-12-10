@@ -53,11 +53,12 @@
 - 非目标：多码率、DRM、HLS 加密、缩略图、病毒扫描、EXIF 清理、分片上传、文章附件绑定
 
 ### 迭代 4 — 用户体系
-- 用户资料：昵称、头像绑定（复用 `file-upload` 的 `avatar_file_id`，不重复实现上传）
-- 角色：admin / user；admin 可管理任意文章
-- 评论审核：管理员查看 pending 队列，approve/reject，重复审核 409
-- 敏感词过滤：迭代 4 非目标，留待后续（命中可转 pending 或 rejected）
-- 修改密码（校验旧密码）
+- 用户资料：昵称、头像绑定（复用 `file-upload` 的 `avatar_file_id`，不重复实现上传；上传本身归 `add-file-upload`）
+- 角色：admin / user；`role` 以数据库为准、不进 JWT，admin 可管理任意文章
+- 首个 admin 由运维执行一次 SQL 指定，之后下一请求立即生效：`UPDATE users SET role='admin' WHERE username='<用户名>';`
+- 评论审核：普通用户创建评论默认 `pending`；管理员查看 pending 队列，approve/reject，重复审核 409
+- 修改密码（校验旧密码，`token_version + 1` 使旧 token 全部失效）
+- 非目标：敏感词过滤（留待后续，命中可转 pending 或 rejected）、异步邮件/通知（迭代 4.5）、头像上传实现（归 `add-file-upload`）
 
 ### 迭代 4.5 — 异步邮件/通知（规划占位）
 - 注册欢迎/验证、登录提醒、改密通知、评论审核结果通过 outbox → Kafka → `mail-worker` 异步发送

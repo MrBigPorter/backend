@@ -1,8 +1,8 @@
 # Blog 后端 — 设计文档
 
-Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 3.5「文件上传、HLS 与转码 Kafka」已完成并归档**（`openspec/changes/archive/2026-12-08-add-file-upload`，迁移 000006）：预签名直传 R2、`files` 状态机与配额、`video_transcodes` + 事务性 `outbox`、Kafka `video.transcode.jobs`、独立 `transcode-worker`（ffmpeg 单码率 HLS）、outbox relay、按用户限流与 HLS manifest 接口；集成验收 13.1–13.7 全部通过；变更已归档（2026-12-08）。迭代 3「规模与查询」已归档（2026-12-05）；迭代 2 文章生命周期、迭代 1 评论与生产基线、迭代 0（注册、登录、鉴权、文章 CRUD）、用户数据访问收口与审计修复均已归档。
+Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 4「用户体系」已完成并归档**（2026-12-10，`openspec/changes/archive/2026-12-10-add-user-system/`，迁移 000007）：昵称/头像绑定（复用 `file-upload` 的 `avatar_file_id`）、DB 权威角色与 `RequireAdmin`、改密码（`token_version` 全失效）、评论默认 pending + 管理员审核队列、admin 改删任意文章、详情缓存命中实时补作者资料。迭代 3.5「文件上传、HLS 与转码 Kafka」已归档（2026-12-08）；迭代 3、2、1、0 与用户数据访问收口、审计修复均已归档。
 
-迭代 3.5 已全部收尾并归档（86/86 任务、全量 497 顶层 + 655 子测试零失败）。下一步是开始迭代 4「用户体系」（`openspec/changes/add-user-system`，迁移 000007，头像改为绑定 `files`）；迭代 4.5「异步邮件/通知」与迭代 7 的日志 Kafka 缓冲作为后续独立 change。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
+迭代 4 任务 1.1–9.9 已全部完成（迁移、模型、repository、service、handler、审核队列、缓存一致性、文件服务关闭 503、SIGTERM 在途写回归、TESTING 文档、权限矩阵、审核并发、头像对抗、迁移生命周期、10 万/20 万数据量 `EXPLAIN`、依赖故障、`request_id` 可观测性与测试报告），规格已同步为 `user-profile`、`comment-moderation`、`user-auth`、`posts`、`comments`、`user-data-access`、`production-baseline` 七个主规格。迭代 4.5「异步邮件/通知」与迭代 7 的日志 Kafka 缓冲作为后续独立 change。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
 
 ## 文档
 
@@ -71,9 +71,15 @@ set -a; source .env; set +a
 | PATCH | `/api/v1/posts/:id/publish` | 是 | 草稿发布，重复发布幂等 |
 | GET | `/api/v1/users/me/posts?page=&size=` | 是 | 作者列表，含草稿 |
 | GET | `/api/v1/users/me/posts/:id` | 是 | 作者详情，含草稿 |
+| GET | `/api/v1/users/me` | 是 | 当前用户资料（八字段） |
+| PUT | `/api/v1/users/me` | 是 | 更新昵称 / 绑定或更换头像 |
+| DELETE | `/api/v1/users/me/avatar` | 是 | 解绑头像，无头像幂等 200 |
+| PUT | `/api/v1/users/me/password` | 是 | 修改密码，旧 token 全部失效 |
 | GET | `/api/v1/posts/:id/comments?page=&size=` | 否 | 评论列表，分页 |
-| POST | `/api/v1/posts/:id/comments` | 是 | 发表评论 |
+| POST | `/api/v1/posts/:id/comments` | 是 | 发表评论（默认 `pending`，审核通过后公开） |
 | DELETE | `/api/v1/comments/:id` | 是 | 删除评论，仅评论作者 |
+| GET | `/api/v1/admin/comments/pending?page=&size=` | 是（admin） | 待审评论队列，分页 |
+| PATCH | `/api/v1/admin/comments/:id/status` | 是（admin） | 审核评论：`approved` / `rejected`，重复审核 409 |
 
 分页响应用六字段信封（`items/total/page/size/total_pages/has_next`），默认 `page=1&size=10`，`size` 上限 100。请求/响应示例与错误码见 [docs/api.md](docs/api.md)、[docs/errors.md](docs/errors.md)。
 
@@ -89,7 +95,7 @@ openspec show user-auth                      # 查看注册规格
 openspec list                                # 进行中的变更
 ```
 
-当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 已完成并归档（2026-11-29）。`add-post-crud` 已完成并归档（2026-11-30）：规格并入 `openspec/specs/posts/`，5 个文章接口、作者校验与端到端冒烟全部通过。`harden-user-data-access` 已完成并归档（2026-12-01）：`UserPublic` 类型隔离、`repository/` 层与 context 贯通，规格并入 `openspec/specs/user-data-access/`。`fix-audit-findings` 已完成并归档（2026-12-02）：并发丢更新、`(created_at, id)` 索引、gin 运行模式、trusted proxies、启动校验、`make test` 守卫、`.env` 脱管；posts 增量并入 `openspec/specs/posts/`，并新建 `openspec/specs/runtime-hardening/`。迭代 1 的 `add-comments-and-production-baseline` 已完成并归档（2026-12-02）：评论接口、版本化迁移、迁移测试、测试建库约定、Request-ID、slog 结构化日志、统一 404/405/panic、`/healthz`、优雅关闭与 HTTP 超时；规格并入 `openspec/specs/comments/` 与 `openspec/specs/production-baseline/`。迭代 2 的 `add-post-lifecycle` 已完成并归档（2026-12-04）：draft/published 状态机、发布、软删除、浏览量内存计数与批量落库、异步访问日志、优雅关闭与关闭顺序；规格并入 `openspec/specs/posts/` 与 `openspec/specs/production-baseline/`。迭代 3 的 `add-scale-and-query` 已完成并归档（2026-12-05）：分页、搜索、热门、查询索引、Redis 缓存、布隆过滤与 IP 限流；规格并入 `openspec/specs/posts/`、`openspec/specs/comments/` 与 `openspec/specs/production-baseline/`。迭代 3.5 的 `add-file-upload` 已完成并归档（2026-12-08）：规格并入 `openspec/specs/file-upload/` 与 `openspec/specs/video-hls/`。进行中的变更：`add-user-system`（迭代 4，规划，迁移 000007）。后续独立变更：`add-notification-pipeline`（迭代 4.5，异步邮件）与 `add-log-pipeline`（迭代 6/7，日志 Kafka 缓冲）。
+当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 已完成并归档（2026-11-29）。`add-post-crud` 已完成并归档（2026-11-30）：规格并入 `openspec/specs/posts/`，5 个文章接口、作者校验与端到端冒烟全部通过。`harden-user-data-access` 已完成并归档（2026-12-01）：`UserPublic` 类型隔离、`repository/` 层与 context 贯通，规格并入 `openspec/specs/user-data-access/`。`fix-audit-findings` 已完成并归档（2026-12-02）：并发丢更新、`(created_at, id)` 索引、gin 运行模式、trusted proxies、启动校验、`make test` 守卫、`.env` 脱管；posts 增量并入 `openspec/specs/posts/`，并新建 `openspec/specs/runtime-hardening/`。迭代 1 的 `add-comments-and-production-baseline` 已完成并归档（2026-12-02）：评论接口、版本化迁移、迁移测试、测试建库约定、Request-ID、slog 结构化日志、统一 404/405/panic、`/healthz`、优雅关闭与 HTTP 超时；规格并入 `openspec/specs/comments/` 与 `openspec/specs/production-baseline/`。迭代 2 的 `add-post-lifecycle` 已完成并归档（2026-12-04）：draft/published 状态机、发布、软删除、浏览量内存计数与批量落库、异步访问日志、优雅关闭与关闭顺序；规格并入 `openspec/specs/posts/` 与 `openspec/specs/production-baseline/`。迭代 3 的 `add-scale-and-query` 已完成并归档（2026-12-05）：分页、搜索、热门、查询索引、Redis 缓存、布隆过滤与 IP 限流；规格并入 `openspec/specs/posts/`、`openspec/specs/comments/` 与 `openspec/specs/production-baseline/`。迭代 3.5 的 `add-file-upload` 已完成并归档（2026-12-08）：规格并入 `openspec/specs/file-upload/` 与 `openspec/specs/video-hls/`。迭代 4 的 `add-user-system` 已完成并归档（2026-12-10）：任务 1.1–9.9 全部完成，规格并入 `openspec/specs/user-profile/`、`openspec/specs/comment-moderation/`、`openspec/specs/user-auth/`、`openspec/specs/posts/`、`openspec/specs/comments/`、`openspec/specs/user-data-access/` 与 `openspec/specs/production-baseline/`。后续独立变更：`add-notification-pipeline`（迭代 4.5，异步邮件）与 `add-log-pipeline`（迭代 6/7，日志 Kafka 缓冲）。
 
 ## 实施状态
 
@@ -98,7 +104,7 @@ openspec list                                # 进行中的变更
 - **迭代 2（已归档，2026-12-04）**：草稿/发布状态机、软删除、浏览量内存计数与批量落库、异步访问日志、请求超时、GORM 请求级日志、连接池有界、日志排空超时与关闭顺序；规格见 `openspec/specs/posts/` 与 `openspec/specs/production-baseline/`
 - **迭代 3（已完成，已归档 2026-12-05）**：`add-scale-and-query` 已完成文章/作者/评论分页、标题搜索、热门文章、查询索引迁移 000005、Redis 缓存（TTL 抖动 + 负缓存 + singleflight + 布隆过滤）、按 IP 令牌桶限流；第 9 节集成与对抗性验收通过。已知边界：分页基于 `OFFSET`（深分页会变慢，未引入游标）；热门按内存计数的 `view_count` 近似排序（最多滞后一个落库周期）；限流器是进程内 `map`，仅在单实例语义下准确（多实例各自计数，NAT 共享 IP 会互相影响）
 - **迭代 3.5（已完成，已归档 2026-12-08）**：`add-file-upload` 完成预签名直传 R2（`Content-Length` 约束实际字节数）、`files` 状态机与校验/配额、`video_transcodes` + 事务性 `outbox`、Kafka `video.transcode.jobs`/DLQ、独立 `transcode-worker`（ffmpeg 单码率 HLS、进程组 kill、磁盘检查）、outbox relay（SKIP LOCKED、stale 回收、部分索引）、HLS manifest 签名改写与切片数上限、上传组 3s/30s 分组超时与按用户限流；迁移 000006。13.1–13.7 集成与对抗性验收全部通过；规格见 `openspec/specs/file-upload/`、`openspec/specs/video-hls/` 与 `openspec/specs/production-baseline/`
-- **迭代 4（进行中，依赖 3.5）**：`add-user-system` 的迁移 000007 与第 1–2 组（模型、公开投影、repository）已完成，全量测试通过；剩余 service、handler、审核队列与缓存一致性
+- **迭代 4（已完成，已归档 2026-12-10）**：`add-user-system` 迁移 000007 完成——资料八字段（注册/登录/查询共用）、昵称与头像绑定（同事务写 `users` + `files.attached_at`，换头像后清理旧文件）、DB 权威 `role` 与 `RequireAdmin`（不进 JWT，改库后下一请求生效）、改密码（`token_version + 1` 使旧 token 全失效）、评论默认 `pending` + 管理员分页审核队列、admin 改删任意文章、详情缓存命中用一条 `posts JOIN users` 实时补 `view_count` 与作者昵称/头像（改资料无需删缓存）、文件服务关闭时头像绑定返回 503；第 9 组权限矩阵、审核并发、头像对抗、迁移生命周期、10 万/20 万数据量 `EXPLAIN`、依赖故障与 `request_id` 可观测性验收全部通过，测试报告见 [docs/test-report.md](docs/test-report.md) 第 9 节；已知边界：`count(*)` 在 20 万 pending 下约 20 ms、迁移恢复为手工演练、异步日志队列本轮未复测
 - **用户数据访问收口（2026-12-01，已归档）**：`UserPublic` 类型隔离、`repository/` 数据访问层、SQL 列投影与 context 透传；`Preload("User")` 只出现在 `repository/`，规格见 `openspec/specs/user-data-access/`
 - **审计修复（2026-12-02，已归档）**：并发丢更新、`(created_at, id)` 列表索引、gin release 模式、`SetTrustedProxies(nil)`、启动配置校验、`make test` 守卫、`.env` 不再入库；规格并入 `openspec/specs/posts/` 并新建 `openspec/specs/runtime-hardening/`
 - 运行说明见 [docs/runbook.md](docs/runbook.md)；测试结果见 [docs/test-report.md](docs/test-report.md)；每轮更新本文件
@@ -111,16 +117,16 @@ homework4/
 ├── internal/app/            # 启动编排、依赖装配、HTTP 生命周期、结构检查
 ├── config/                  # Viper 配置：config.go + dev/prod yaml
 ├── db/                      # PostgreSQL 连接（迭代 1 起不再 AutoMigrate）
-├── migrations/              # 版本化 SQL 迁移（已实现 000001–000006；规划 000007_user_profile）+ 嵌入入口
+├── migrations/              # 版本化 SQL 迁移（已实现 000001–000007）+ 嵌入入口
 ├── cmd/migrate/             # 迁移命令（up / down / version / force）
 ├── cmd/outbox-relay/        # outbox → Kafka 发布循环（SKIP LOCKED、stale 回收、7 天清理）
 ├── cmd/transcode-worker/    # Kafka 消费 + ffprobe/ffmpeg + HLS 上传 R2
 ├── models/                  # GORM 模型（User、UserPublic、Post、Comment、File、VideoTranscode、Outbox）
 ├── repository/              # 数据访问层：用户/文章/评论/文件/转码/outbox，公开列投影 + ErrNotFound 翻译 + context
-├── service/                 # 业务逻辑：auth、post、comment、file、janitor、validate、errors
-├── handlers/                # HTTP 层：请求绑定、DTO、错误映射（auth/post/comment/upload）
-├── middleware/              # Gin 中间件：BodyLimit、RequireAuth、RequestID、AccessLog、Recovery、Timeout、RateLimit（含按用户 key）
-├── router/                  # gin.Engine、全局中间件、路由注册（public/protected/upload 分组）
+├── service/                 # 业务逻辑：auth、user、post、comment、file、janitor、validate、errors
+├── handlers/                # HTTP 层：请求绑定、DTO、错误映射（auth/user/post/comment/upload）
+├── middleware/              # Gin 中间件：BodyLimit、RequireAuth、RequireAdmin、RequestID、AccessLog、Recovery、Timeout、RateLimit（含按用户 key）
+├── router/                  # gin.Engine、全局中间件、路由注册（public/protected/admin/upload 分组）
 ├── pkg/
 │   ├── response/            # 统一响应结构（code/message/data/request_id）
 │   ├── logger/              # log/slog 初始化与 context 传递
@@ -136,8 +142,8 @@ homework4/
 ├── smoke/                   # 端到端冒烟测试（//go:build smoke，需先起服务）
 ├── docs/                    # 设计、运行手册、错误码、测试报告
 ├── openspec/
-│   ├── specs/               # 已归档的能力规格（user-auth、posts、user-data-access、runtime-hardening、comments、production-baseline、file-upload、video-hls）
-│   └── changes/             # 进行中的变更（add-user-system）与 archive/ 归档（含 2026-12-08-add-file-upload）
+│   ├── specs/               # 已归档的能力规格（user-auth、user-profile、user-data-access、runtime-hardening、posts、comments、comment-moderation、production-baseline、file-upload、video-hls）
+│   └── changes/             # 进行中的变更与 archive/ 归档（最新 2026-12-10-add-user-system）
 ├── Makefile                 # 常用命令：migrate-up / test / verify / db-drill / seed-large / kafka-up / worker / outbox-relay
 ├── docker-compose.yml       # db / redis / kafka / kafka-init / outbox-relay / transcode-worker
 ├── scripts/                 # 迁移演练、10 万条造数、测试矩阵门禁、SIGTERM 生命周期验收

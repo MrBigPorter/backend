@@ -362,11 +362,11 @@ func TestGetMineHandler(t *testing.T) {
 		t.Fatalf("草稿 view_count = %d, 期望 0", got.ViewCount)
 	}
 
-	// 响应必须正好 9 个键（4.1 的契约）。
+	// 响应必须正好 11 个键（4.1 的契约 + 迭代 4 的昵称头像）。
 	var fields map[string]any
 	decodeData(t, rec, &fields)
 	wantKeys := []string{
-		"id", "title", "content", "user_id", "username",
+		"id", "title", "content", "user_id", "username", "nickname", "avatar_url",
 		"status", "view_count", "created_at", "updated_at",
 	}
 	if len(fields) != len(wantKeys) {

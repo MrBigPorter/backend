@@ -16,6 +16,15 @@ type PostListOptions struct {
 	Offset int
 }
 
+// PostCacheMeta 是详情缓存命中后仍需实时读取的可变字段：
+// 浏览数随时变化，作者资料可能被用户修改，都不能留在快照里。
+type PostCacheMeta struct {
+	ViewCount int64
+	Username  string
+	Nickname  string
+	AvatarURL string
+}
+
 // PostRepository 收口 posts 表的读写。
 type PostRepository interface {
 	// Create 插入文章；成功后 GORM 会把自增 ID 回填到 post.ID。
@@ -43,8 +52,9 @@ type PostRepository interface {
 	//把所有已发布文章的 id 一次列出来
 	ListPublishedIDs(ctx context.Context) ([]uint, error)
 
-	// FindPublishedViewCount 只查已发布文章的 view_count 单列，命中缓存时用。
-	FindPublishedViewCount(ctx context.Context, id uint) (int64, error)
+	// FindPublishedMeta 查已发布文章的浏览数与作者公开资料，命中缓存时用；
+	// 文章不可公开时返回 ErrNotFound。
+	FindPublishedMeta(ctx context.Context, id uint) (*PostCacheMeta, error)
 
 	// FindForAuth 只查 id、user_id，用于 404 和 403 判断。
 	// 不加载作者，也不读正文，减少不必要的数据。
@@ -171,22 +181,23 @@ func (r *postRepository) ListPublishedIDs(ctx context.Context) ([]uint, error) {
 	return ids, err
 }
 
-// FindPublishedViewCount 只查已发布且未删除文章的 view_count，命中缓存时用。
-// 不读正文、不加载作者，避免为了一个计数把整行拖出来。
-func (r *postRepository) FindPublishedViewCount(ctx context.Context, id uint) (int64, error) {
-	var post models.Post
-
+// FindPublishedMeta 只查命中缓存后必须实时的列：view_count 与作者公开资料。
+// 不读正文、不加载整行；文章不可公开时返回 ErrNotFound。
+func (r *postRepository) FindPublishedMeta(ctx context.Context, id uint) (*PostCacheMeta, error) {
+	var meta PostCacheMeta
 	err := r.db.WithContext(ctx).
-		Select("view_count").
-		Where("id = ? AND status = ?", id, models.PostStatusPublished).
-		First(&post).Error
+		Table("posts").
+		Select("posts.view_count, users.username, users.nickname, users.avatar_url").
+		Joins("JOIN users ON users.id = posts.user_id").
+		Where("posts.id = ? AND posts.status = ? AND posts.deleted_at IS NULL", id, models.PostStatusPublished).
+		Take(&meta).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return 0, ErrNotFound
+		return nil, ErrNotFound
 	}
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return post.ViewCount, nil
+	return &meta, nil
 }
 func (r *postRepository) ListByAuthor(ctx context.Context, userID uint, limit, offset int) ([]models.Post, int64, error) {
 

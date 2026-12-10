@@ -724,8 +724,8 @@
           <g class="node ok">
             <rect class="box" x="560" y="288" width="400" height="104" rx="10"/>
             <text class="title" x="580" y="316">命中：仍要确认文章仍在</text>
-            <text class="detail-mono" x="580" y="340">JSON 解析 → FindPublishedViewCount</text>
-            <text class="detail" x="580" y="358">成功 → 200，浏览量取最新库值</text>
+            <text class="detail-mono" x="580" y="340">JSON 解析 → FindPublishedMeta</text>
+            <text class="detail" x="580" y="358">成功 → 200，浏览量/作者取最新库值</text>
             <text class="detail" x="580" y="376">解析失败 / 查询失败 → 回源</text>
           </g>
           <path class="edge edge-return" d="M560 376 H490 V424 H452" marker-end="url(#arrow-return)"/>
@@ -808,7 +808,7 @@
       </div>
       <p class="figcaption">
         中间件全部通过后才进入 handler。布隆判定为 false 时直接 404，不读 Redis、不查库；
-        缓存命中也要用 <code>FindPublishedViewCount</code> 确认文章没被删或下线，并拿最新浏览量。
+        缓存命中也要用 <code>FindPublishedMeta</code> 确认文章没被删或下线，并拿最新浏览量及作者昵称/头像。
       </p>
     </div>
 
@@ -910,7 +910,7 @@
           <li><span class="t-step">3</span><span class="t-key">布隆</span><span class="t-val">Test(42) = <span class="hl">true</span></span></li>
           <li><span class="t-step">4</span><span class="t-key">详情缓存</span><span class="t-val"><span class="hl">HIT</span>，读到快照 JSON</span></li>
           <li><span class="t-step">5</span><span class="t-key">解析</span><span class="t-val">JSON → postSnapshot</span></li>
-          <li><span class="t-step">6</span><span class="t-key">确认</span><span class="t-val">FindPublishedViewCount(42) → 136</span></li>
+          <li><span class="t-step">6</span><span class="t-key">确认</span><span class="t-val">FindPublishedMeta(42) → view_count 136 + 作者资料</span></li>
           <li><span class="t-step">7</span><span class="t-key">计数</span><span class="t-val">内存 +1，Pending = 1</span></li>
           <li><span class="t-step">8</span><span class="t-key">返回</span><span class="t-val"><span class="hl">200</span>，view_count = 137</span></li>
         </ol>
@@ -969,7 +969,7 @@
 
       <article class="edge-card">
         <h3><i class="dot"></i>写后失效</h3>
-        <p>Update / Delete / Publish 成功后删除 <code>detail</code> 和 <code>miss</code> 两个 key。删除后即使旧详情仍被读到，<code>FindPublishedViewCount</code> 也会失败并触发回源，最终 404。</p>
+        <p>Update / Delete / Publish 成功后删除 <code>detail</code> 和 <code>miss</code> 两个 key。删除后即使旧详情仍被读到，<code>FindPublishedMeta</code> 也会失败并触发回源，最终 404。</p>
       </article>
 
       <article class="edge-card">
