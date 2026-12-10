@@ -30,8 +30,8 @@
 - [x] 3.4 `middleware/auth.go` 查询改为 `Select("token_version", "role")` 并 `ctx.Set("role", ...)`；新增 `middleware.RequireAdmin`。验证：middleware 测试覆盖 user 403、admin 放行、无 role 403、无 token 401、数据库故障 503；提升/降权后旧 token 立即按新 role 判断。
 - [x] 3.5 新增 `handlers/user_dto.go` 八字段 `userResponse`、`handlers/user.go` 与 `/users/me` 三个路由；资料更新返回八字段，改密返回 data null 且 `Cache-Control: no-store`。验证：handler 测试断言字段集合、400/401/503 映射（403 当前无触发路径，4.2 头像绑定补）、改密响应头。
 - [x] 3.6 更新注册/登录 handler 与 `handlers/auth_dto.go` 为八字段；更新既有字段集合断言。验证：`go test ./handlers ./service` 通过，`grep` 响应示例与新 DTO 一致。已完成：`userResponse` 复用 `ProfileResponse` 八字段，`toUserResponse` 补齐 nickname/avatar_url/role/updated_at；注册与登录测试断言字段集合恰好八个且不含 password。`go build ./...`、`go test ./handlers ./service` 通过。
-- [ ] 3.7 `router.Handlers` 增加 `User`，`main.go` 装配 `FileRepository → FileService → UserRepository → UserService → UserHandler`。验证：路由测试断言三个资料路由存在；`go build ./...` 与 smoke 注册/登录/资料读取通过。
-- [ ] 3.8 更新 `docs/api.md`、`docs/architecture.md`、`docs/errors.md`：资料字段、改密失效规则、role 不入 JWT、403/400 场景。验证：文档字段与 handler 测试输出一致，`grep -rn "role.*claim" docs/` 指向「不加入 claim」的说明。
+- [x] 3.7 `router.Handlers` 增加 `User`，`main.go` 装配 `FileRepository → FileService → UserRepository → UserService → UserHandler`。验证：路由测试断言三个资料路由存在；`go build ./...` 与 smoke 注册/登录/资料读取通过。已完成：`internal/app/build.go` 已装配 `NewUserHandler(authSvc)` 并注入 `Handlers.User`；`router/router_test.go` 新增 `stubUser` 与 `TestRouterUserRoutes`，断言 GET/PUT `/api/v1/users/me`、PUT `/api/v1/users/me/password` 挂在 protected 组（无 token 返回 401 而非 404）。`go test ./router` 通过。
+- [x] 3.8 更新 `docs/api.md`、`docs/architecture.md`、`docs/errors.md`：资料字段、改密失效规则、role 不入 JWT、403/400 场景。验证：文档字段与 handler 测试输出一致，`grep -rn "role.*claim" docs/` 指向「不加入 claim」的说明。已完成：`docs/api.md` 注册/登录示例改为八字段并新增「当前用户资料」章节（GET/PUT `/users/me`、PUT 密码、昵称 1–50 rune、改密后全 token 失效）；`docs/errors.md` 新增「八、用户资料与改密错误矩阵」并顺延后续章节；`docs/architecture.md` §十 改为已落地的用户体系说明。`grep -rn 'role.*claim' docs/` 命中 `architecture.md` 与 `api.md` 的「不加入 claims」。
 
 ## 4. 头像绑定与解绑
 

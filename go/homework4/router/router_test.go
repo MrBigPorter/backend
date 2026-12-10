@@ -36,6 +36,15 @@ type stubComment struct{}
 
 func (stubComment) CommentRoutes(_, _ *gin.RouterGroup) {}
 
+// stubUser 只注册资料路由，用来断言 router 把 User 契约挂到了 protected 组。
+type stubUser struct{}
+
+func (stubUser) UserRoutes(rg *gin.RouterGroup) {
+	rg.GET("/users/me", func(c *gin.Context) { response.Ok(c, nil) })
+	rg.PUT("/users/me", func(c *gin.Context) { response.Ok(c, nil) })
+	rg.PUT("/users/me/password", func(c *gin.Context) { response.Ok(c, nil) })
+}
+
 type stubHealth struct{}
 
 func (stubHealth) HealthRoutes(r *gin.Engine) {
@@ -55,6 +64,7 @@ func newTestEngine(t *testing.T) *gin.Engine {
 		Auth:    stubAuth{},
 		Post:    stubPost{},
 		Comment: stubComment{},
+		User:    stubUser{},
 		Health:  stubHealth{},
 	}, nil, "test-secret")
 }
@@ -103,6 +113,30 @@ func TestRouterMethodNotAllowed(t *testing.T) {
 	body := decodeBody(t, rec)
 	if body["code"] != float64(40500) {
 		t.Fatalf("业务码 = %v，想要 40500", body["code"])
+	}
+}
+
+func TestRouterUserRoutes(t *testing.T) {
+	engine := newTestEngine(t)
+	cases := []struct {
+		name   string
+		method string
+		path   string
+	}{
+		{"读取资料", http.MethodGet, "/api/v1/users/me"},
+		{"更新资料", http.MethodPut, "/api/v1/users/me"},
+		{"修改密码", http.MethodPut, "/api/v1/users/me/password"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// 不带 token：鉴权中间件返回 401，说明路由已注册；
+			// 若路由不存在会是 404。
+			rec := doRequest(t, engine, tc.method, tc.path)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("状态码 = %d，想要 401（路由未注册或未挂到 protected）", rec.Code)
+			}
+		})
 	}
 }
 

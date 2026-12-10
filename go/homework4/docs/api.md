@@ -81,8 +81,10 @@ Content-Type: application/json
 成功返回 201：
 
 ```json
-{"code":0,"message":"ok","data":{"id":1,"username":"porter","email":"porter@example.com","created_at":"2026-11-28T10:00:00Z"}}
+{"code":0,"message":"ok","data":{"id":1,"username":"porter","email":"porter@example.com","nickname":"porter","avatar_url":"","role":"user","created_at":"2026-11-28T10:00:00Z","updated_at":"2026-11-28T10:00:00Z"}}
 ```
+
+注册成功后 `nickname` 默认等于 `username`，`avatar_url` 为空字符串，`role` 为 `user`。
 
 - 400 缺字段 / 长度或字符不合法 / 邮箱格式错误 / body 不是合法 JSON（`code=40000`）
 - 409 用户名或邮箱已被注册，统一提示「用户名或邮箱已被注册」，不区分具体字段（`code=40900`）
@@ -109,9 +111,11 @@ Content-Type: application/json
 ```json
 {"code":0,"message":"ok","data":{
   "token":"eyJ...",
-  "user":{"id":1,"username":"porter","email":"porter@example.com","created_at":"2026-11-28T10:00:00Z"}
+  "user":{"id":1,"username":"porter","email":"porter@example.com","nickname":"porter","avatar_url":"","role":"user","created_at":"2026-11-28T10:00:00Z","updated_at":"2026-11-28T10:00:00Z"}
 }}
 ```
+
+登录与注册返回同一份八字段用户视图；`role` 只用于前端展示，JWT 中没有该字段，鉴权时以数据库为准。
 
 错误：
 
@@ -122,6 +126,76 @@ Content-Type: application/json
 **单端登录**：同一账号再次登录成功后，之前签发的 token 立即失效（受保护接口返回 401「登录已失效，请重新登录」）。登录失败不会影响现有 token。
 
 完整错误码见 [errors.md](errors.md)。
+
+### 当前用户资料（迭代 4）
+
+三个接口都需要 `Authorization: Bearer <token>`。用户对象恰好八个字段，和注册/登录返回的结构一致：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| id | 整数 | 用户 ID |
+| username | 字符串 | 归一化后的用户名 |
+| email | 字符串 | 归一化后的邮箱 |
+| nickname | 字符串 | 昵称，默认等于 username |
+| avatar_url | 字符串 | 头像地址；无头像时为空字符串，不是 null |
+| role | 字符串 | `user` 或 `admin`；不入 JWT，鉴权时查库 |
+| created_at | 时间字符串 | 创建时间 |
+| updated_at | 时间字符串 | 最后更新时间 |
+
+响应不包含 `password`、`token_version`、`avatar_file_id`、`deleted_at`。
+
+#### 获取资料
+
+```http
+GET /api/v1/users/me
+```
+
+成功返回 200，响应头带 `Cache-Control: no-store`：
+
+```json
+{"code":0,"message":"ok","data":{"id":1,"username":"porter","email":"porter@example.com","nickname":"porter","avatar_url":"","role":"user","created_at":"2026-11-28T10:00:00Z","updated_at":"2026-12-09T12:00:00Z"}}
+```
+
+#### 更新资料
+
+```http
+PUT /api/v1/users/me
+Content-Type: application/json
+
+{"nickname":"Porter"}
+```
+
+| 字段 | 规则 |
+|---|---|
+| nickname | 必填；trim 后 1–50 个 rune；拒绝 NUL、换行等控制字符 |
+
+当前只接受 `nickname`。`username`、`email`、`role`、`avatar_file_id` 等字段不会参与更新（头像绑定在迭代 4 后续小任务加入）。成功返回 200 和更新后的八字段资料。
+
+#### 修改密码
+
+```http
+PUT /api/v1/users/me/password
+Content-Type: application/json
+
+{"old_password":"123456","new_password":"654321"}
+```
+
+| 字段 | 规则 |
+|---|---|
+| old_password | 必填；只校验非空，是否匹配交给 bcrypt |
+| new_password | 必填；6–72 字节；不能与旧密码相同 |
+
+成功返回 200，`data` 为 `null`，响应头带 `Cache-Control: no-store`。服务端会把 `token_version` 加 1，**包括当前 token 在内的所有旧 token 立即失效**；客户端应清除本地 token 并重新登录。
+
+常见错误：
+
+- 400 昵称超出 1–50 个 rune 或含控制字符、密码长度不合法、新旧密码相同（`code=40000`）
+- 400 旧密码不正确，message 为 `旧密码不正确`（`code=40000`）
+- 401 未登录或 token 已失效（`code=40100`）
+- 404 用户不存在（`code=40400`）
+- 503 鉴权时数据库不可用（`code=50301`）
+
+完整矩阵见 [errors.md](errors.md) 的「用户资料与改密错误矩阵」。
 
 ### 文章响应字段（迭代 2）
 

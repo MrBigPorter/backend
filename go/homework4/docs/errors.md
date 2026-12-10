@@ -141,7 +141,31 @@ HTTP 状态与 code 相同，但触发场景和文案不同：
 
 判断顺序：发表评论时内容校验（400）先于文章存在性（404）；删除评论时评论存在性（404）先于作者判断（403）。公开列表不读取 `Authorization`，只返回 `approved` 且未软删除的评论。
 
-## 八、文件上传与 HLS 错误矩阵
+## 八、用户资料与改密错误矩阵
+
+`/api/v1/users/me`（GET/PUT）与 `/api/v1/users/me/password`（PUT）。401/503 由鉴权中间件返回，文案与第五节一致。
+
+| 情况 | 获取 | 更新 | 改密 | HTTP | code | message |
+|---|---|---|---|---|---|---|
+| 成功 | ✓ | ✓ | ✓ | 200 | 0 | `ok` |
+| JSON 非法、`nickname` 缺失或空串 | — | ✓ | — | 400 | 40000 | `参数不合法` |
+| `nickname` trim 后超过 50 个 rune，或含 NUL/换行等控制字符 | — | ✓ | — | 400 | 40000 | `参数不合法` |
+| `old_password`/`new_password` 缺失或空串 | — | — | ✓ | 400 | 40000 | `参数不合法` |
+| 新密码少于 6 字节或超过 72 字节 | — | — | ✓ | 400 | 40000 | `参数不合法` |
+| 新密码与旧密码相同 | — | — | ✓ | 400 | 40000 | `参数不合法` |
+| 旧密码不正确 | — | — | ✓ | 400 | 40000 | `旧密码不正确` |
+| 未登录 / token 失效 | ✓ | ✓ | ✓ | 401 | 40100 | `登录已失效，请重新登录` |
+| 鉴权时数据库不可用 | ✓ | ✓ | ✓ | 503 | 50301 | `服务暂时不可用，请稍后重试` |
+| token 有效但用户行已不存在 | ✓ | ✓ | — | 404 | 40400 | `用户不存在` |
+| 数据库错误 | ✓ | ✓ | ✓ | 500 | 50000 | `服务器内部错误` |
+
+**改密成功**返回 `data=null` 且带 `Cache-Control: no-store`；服务端执行 `token_version + 1`，当前 token 在内的所有旧 token 立即失效。
+
+**403 边界**：资料与改密接口按「当前登录用户」操作，没有跨用户路径，当前不存在 403 触发条件；角色不足的 403/`40300` 由 `/api/v1/admin/*` 路由组返回（迭代 4 第 5 组）。
+
+**401 与 503**：token 缺失/失效是 401；数据库故障是 503，不能伪装成未登录，否则客户端会误清仍有效的 token。
+
+## 九、文件上传与 HLS 错误矩阵
 
 `/api/v1/uploads/*`、`/api/v1/files/*`。401/503 由鉴权中间件返回，文案与第五节一致；上传组另挂 30s 超时与按用户限流。
 
@@ -169,7 +193,7 @@ HTTP 状态与 code 相同，但触发场景和文案不同：
 
 **403/404 边界**：文件接口不返回 403，非本人一律 404，避免探测他人文件是否存在；`/admin` 路由对普通用户返回 403/`40300`。
 
-## 九、示例
+## 十、示例
 
 登录密码错误：
 
@@ -198,12 +222,12 @@ Content-Type: application/json
 {"code":50301,"message":"服务暂时不可用，请稍后重试"}
 ```
 
-## 十、错误来源与新增流程
+## 十一、错误来源与新增流程
 
 | 来源 | 例子 | 映射 |
 |---|---|---|
 | 请求绑定 | 非法 JSON、缺字段 | handler 直接 `response.BadRequest` |
-| service 哨兵错误 | `ErrInvalidInput`、`ErrInvalidStatus`、`ErrInvalidCredentials`、`ErrPostNotFound`、`ErrCommentNotFound`、`ErrForbidden` | handler 用 `errors.Is` 映射；`ErrInvalidStatus` → 400/`40001` |
+| service 哨兵错误 | `ErrInvalidInput`、`ErrInvalidStatus`、`ErrInvalidCredentials`、`ErrWrongPassword`、`ErrPostNotFound`、`ErrCommentNotFound`、`ErrForbidden` | handler 用 `errors.Is` 映射；`ErrInvalidStatus` → 400/`40001`，`ErrWrongPassword` → 400 + `旧密码不正确`；`ErrAvatarFileInvalid`、`ErrCommentAlreadyReviewed`、`ErrRoleForbidden` 已在 `service/errors.go` 定义，映射随头像绑定与审核 handler 落地 |
 | 数据库/其他 | 连接失败、未知约束冲突、`context.DeadlineExceeded` | 记日志，返回 500；deadline 到期映射 504/`50400`；评论创建只把文章外键 `23503` 映射为 404 |
 | 全局中间件 | 未知路由、方法不允许、panic、请求超时 | `NoRoute`/`NoMethod`、`middleware.Recovery` 与 `middleware.Timeout` 输出统一 JSON |
 

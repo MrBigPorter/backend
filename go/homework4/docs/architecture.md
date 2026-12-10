@@ -471,10 +471,11 @@ homework4/
 | ffmpeg 命令注入 | 恶意参数执行命令 | 参数数组调用、不经 shell；输入路径由服务端临时目录生成，文件名不来自用户 |
 | Kafka 消息泄露文件内容 | 日志/消息中出现隐私数据 | 消息只含 `job_id/file_id/attempt`；日志不记消息体、签名 URL、R2 密钥 |
 
-## 十、迭代 4 关联项（勿遗漏）
+## 十、迭代 4 用户体系（已落地部分）
 
-> 以下不属于登录迭代 0 的实现范围，但改动用户体系时必须一并处理。
-
-1. 登录/注册响应增加 `role` 与资料字段；`role` 不加入 JWT，鉴权时查库，旧 token 保持可用
-2. 修改密码成功后必须执行 `token_version + 1`，让旧 token 立即失效
-3. 登录/注册响应、`docs/api.md` 的 JWT 载荷说明、`docs/errors.md` 的权限错误同步更新
+- 注册、登录、资料接口共用同一份八字段用户视图：`id`、`username`、`email`、`nickname`、`avatar_url`、`role`、`created_at`、`updated_at`；不返回 `password`、`token_version`、`avatar_file_id`、`deleted_at`
+- `GET /api/v1/users/me` 读资料，`PUT /api/v1/users/me` 只更新 `nickname`，`PUT /api/v1/users/me/password` 改密；三者都挂在 `RequireAuth` 之后
+- 昵称规则：trim 后 1–50 个 rune，拒绝 NUL/换行等控制字符；只写 `nickname` 一列，不整行 `Save`
+- 改密成功执行 `token_version + 1`，当前 token 在内的所有旧 token 立即失效；响应 `data=null` 且带 `Cache-Control: no-store`
+- `role` 不加入 JWT；`RequireAuth` 每次按 `user_id` 查询 `token_version` 与 `role`，版本不符 401，数据库故障 503；`RequireAdmin` 基于上下文中从数据库读到的角色判断
+- 头像绑定/解绑（`avatar_file_id`、`DELETE /users/me/avatar`）在迭代 4 第 4 组实现，届时 `PUT /users/me` 再接受可选 `avatar_file_id`
