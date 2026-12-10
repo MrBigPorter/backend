@@ -12,7 +12,8 @@
 | 3 | 规模与查询 | 公开/作者列表分页、评论分页、标题搜索、热门文章 | 六字段分页信封、`pg_trgm` 搜索、热门 Top N、Redis 缓存（TTL 抖动/负缓存/singleflight/布隆）、IP 令牌桶限流 | 索引、`pg_trgm` 扩展、并发建索引的坑 | 已交付并归档（2026-12-05） |
 | 3.5 | 文件上传、HLS 与转码 Kafka | 头像/附件预签名直传、校验、文件生命周期；视频异步转码与 HLS | R2 直传、暂存+CopyObject、事务性 outbox、Kafka consumer group、独立 ffmpeg worker、分组超时与按用户限流 | 000006 三张新表、up/down、对象存储不随迁移删除 | 已完成并归档（2026-12-08） |
 | 4 | 用户体系 | 昵称、头像绑定、角色、改密码、评论审核/管理员 | RBAC（DB 权威 role，不入 JWT）、RequireAdmin、评论审核状态机 | 加列回填、`avatar_file_id` 外键、大小写不敏感唯一索引 | 已完成并归档（2026-12-10，迁移 000007） |
-| 4.5 | 异步邮件/通知 | 注册欢迎/验证、登录提醒、改密通知、评论审核结果 | 复用事务性 outbox 与 Kafka，`mail-worker` + SMTP，失败重试与死信 | 通知投递表、唯一事件键 | 规划占位，迭代 4 后另开 change |
+| 4.5a | 异步邮件/通知 | 注册欢迎、登录提醒、改密通知、评论审核结果 | 复用事务性 outbox 与 Kafka，`mail-worker` + SMTP，失败重试与死信 | 000008 通知投递表、唯一事件键 | 规划完成，待实现（`add-notification-pipeline`） |
+| 4.5b | 邮箱验证 | 一次性验证链接、重发、未验证登录门禁 | token 只存哈希、发送时生成与轮换、存量用户回填 | 000009 `users.email_verified_at` + `email_verification_tokens` | 规划完成，依赖 4.5a（`add-email-verification`） |
 | 5 | 标签系统 | 标签、按标签筛选 | GORM many2many | 关联表、复合主键、唯一约束 | 可交付 |
 | 6 | 生产化收尾 | 无新业务 | Prometheus、Swagger、CORS、CI、lint、全量测试、日志采集（Vector/Alloy → Loki → Grafana）、发布演练 | 版本升级演练、兼容旧代码发布 | 可交付 |
 | 7 | 并发与高负载专项 | 详情聚合、缓存击穿防护、审核/通知队列、计数分片 | errgroup、singleflight、worker pool、atomic 分片、pprof/goleak、连接池调优、Kafka 日志缓冲演练 | 无新增结构（点赞分片依赖点赞功能） | 压测报告 + 并发测试 |
@@ -51,9 +52,19 @@
 
 **边界**：不做敏感词过滤、异步通知、头像上传本身（归 `add-file-upload`）、多实例共享限流/布隆。第 9 组验收已通过：权限矩阵、审核混合并发、头像对抗、迁移生命周期（含 `CONCURRENTLY` 中断恢复）、10 万用户/20 万 pending 数据量 `EXPLAIN`、依赖故障与 `request_id` 可观测性；测试报告见 `docs/test-report.md` 第 9 节。change 已归档到 `openspec/changes/archive/2026-12-10-add-user-system/`。
 
-## 迭代 4.5 — 异步邮件/通知（规划占位）
+## 迭代 4.5 — 异步邮件/通知与邮箱验证（已规划，拆成两个 change）
 
-迭代 4 完成后另开 `add-notification-pipeline`：topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费并通过 SMTP 发信；注册欢迎/验证、登录提醒、改密通知、评论审核结果都走事务性 outbox。邮件失败按 1m/5m/15m 重试，耗尽进死信；`notification_deliveries` 用唯一 `event_id` 去重。邮箱+密码登录本身是同步鉴权，不走 Kafka；邮箱验证码登录另开 `add-email-otp`，Kafka 只负责发信。
+迭代 4.5 拆成两个串行 change，先投递链路、后验证门禁；两者都只规划、未实现。
+
+### 4.5a — `add-notification-pipeline`
+
+topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费并通过 SMTP 发信；注册欢迎、登录提醒、改密通知、评论审核结果都走事务性 outbox。邮件失败按 1m/5m/15m 重试，耗尽进死信；`notification_deliveries` 用唯一 `event_id` 去重；迁移 000008。本 change 不改任何 HTTP 契约。
+
+### 4.5b — `add-email-verification`
+
+在 4.5a 之上把注册邮件从欢迎信切换为验证信：`register_verify` 投递、一次性验证链接（`GET /api/v1/auth/verify-email`）、重发接口（`POST /api/v1/auth/resend-verification`）与未验证登录门禁（403/`40301`）。token 由 `mail-worker` 发送时生成，数据库只存 SHA-256 哈希，24 小时有效、单次使用；迁移 000009 增加 `users.email_verified_at`（存量用户回填为已验证）与 `email_verification_tokens`。注册响应仍为 201、八字段、无 JWT。
+
+邮箱+密码登录本身是同步鉴权，不走 Kafka；邮箱验证码登录另开 `add-email-otp`，Kafka 只负责发信。
 
 ## 热门文章（迭代 3）
 

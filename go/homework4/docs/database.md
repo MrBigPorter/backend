@@ -205,7 +205,9 @@ CREATE INDEX idx_post_tags_tag_id ON post_tags (tag_id);
 | 3 | pg_trgm 扩展 + 标题 GIN、热门、评论分页三个部分索引 | `000005_query_indexes` |
 | 3.5 | 新建 files、video_transcodes、outbox 三表与索引；对象存储不随迁移删除 | `000006_files` |
 | 4 | users 加 nickname / avatar_url / avatar_file_id / role / password_updated_at；回填；role CHECK；lower(email) 唯一索引；评论待审索引 | `000007_user_profile` |
-| 5 | 新建 tags、post_tags | `000008_tags` |
+| 4.5a | 新建 notification_deliveries（事件唯一键、claim/locked/user 索引） | `000008_notification_deliveries` |
+| 4.5b | users 加 email_verified_at（存量回填 now()）；新建 email_verification_tokens 与未使用 token 部分唯一索引 | `000009_email_verification` |
+| 5 | 新建 tags、post_tags | `000010_tags` |
 | 6 | 无结构变更（发布演练） | — |
 
 ### 迭代 2：文章生命周期（000004）
