@@ -200,11 +200,6 @@ func (r *uploadFakeRepo) FindTranscodeByFileID(_ context.Context, fileID, _ uint
 
 func (r *uploadFakeRepo) DeleteIfUnused(context.Context, uint, uint) (int64, error) { return 0, nil }
 
-// 头像绑定不由上传 handler 暴露，满足接口即可。
-func (r *uploadFakeRepo) AttachAvatar(context.Context, uint, uint) (int64, error) { return 0, nil }
-
-func (r *uploadFakeRepo) DetachAvatar(context.Context, uint, uint) (int64, error) { return 0, nil }
-
 // DeleteFile 供删除接口使用：成功返回 nil，失败按配置返回哨兵错误。
 func (r *uploadFakeRepo) DeleteFile(_ context.Context, id, userID uint) error {
 	r.mu.Lock()

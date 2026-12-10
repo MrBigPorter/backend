@@ -1,4 +1,4 @@
-# 博客后端测试报告（2026-12-09 全量运行）
+# 博客后端测试报告（2026-12-10 全量运行）
 
 本报告只记录下面这一次全量自动化运行，所有结果都来自本次执行留下的日志；复现命令见第 7 节。
 
@@ -6,30 +6,30 @@
 
 | 项 | 值 |
 |---|---|
-| 运行时间 | 2026-12-09 23:25（UTC+8） |
-| 代码基线 | `e4f7100`（用户资料与改密接口；工作区干净） |
+| 运行时间 | 2026-12-10 15:53（UTC+8） |
+| 代码基线 | `2dc4b08` + 本次改动（移除文件层头像绑定重复实现） |
 | 操作系统 | macOS 26.7.2（arm64） |
 | Go | 1.27.4 |
 | 数据库 | PostgreSQL 18.7，宿主端口 5433 |
 | 测试库 | `blog_test`，迁移版本 7；不使用开发库 `blog` |
 | 全量命令 | `TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' go test -race -count=1 -v ./...` |
 | 冒烟命令 | `SMOKE_BASE_URL=http://127.0.0.1:18081 go test -tags smoke -count=1 -v -run '^TestSmoke$' ./smoke` |
-| 全量日志 | `/tmp/h4-full-20261209-user.log`（不提交） |
+| 全量日志 | `/tmp/homework4-test-report-155339.log`（不提交） |
 | 冒烟日志 | `/tmp/h4-smoke-20261209.log`（不提交） |
 
 第 2–4 节只使用全量与冒烟日志作为执行证据。没有日志支撑的手工操作不写成 PASS。第 8 节的补充实测另有日志，逐项列在对应小节。
 
 ## 2. 结果总览
 
-下面的统计块由 `./scripts/test-report-stats.sh /tmp/h4-full-20261209-user.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
+下面的统计块由 `./scripts/test-report-stats.sh /tmp/homework4-test-report-155339.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
 
 <!-- stats:begin -->
 | 口径 | 数量 |
 |---|---:|
-| 顶层测试 | 530 |
-| 子测试 | 736 |
-| 合计 RUN | 1266 |
-| PASS | 1255 |
+| 顶层测试 | 527 |
+| 子测试 | 720 |
+| 合计 RUN | 1247 |
+| PASS | 1236 |
 | FAIL | 0 |
 | SKIP | 0 |
 
@@ -58,16 +58,16 @@
 | `blog/pkg/response` | 5 | ok |
 | `blog/pkg/storage` | 7 | ok |
 | `blog/pkg/token` | 2 | ok |
-| `blog/repository` | 80 | ok |
-| `blog/router` | 7 | ok |
-| `blog/service` | 153 | ok |
+| `blog/repository` | 78 | ok |
+| `blog/router` | 8 | ok |
+| `blog/service` | 151 | ok |
 | `blog/smoke` | 0 | no test files |
 <!-- stats:end -->
 
 说明：
 
-- 本次全量 0 失败：530 个顶层用例 + 736 个子测试，共 1266 次 RUN；日志中 `--- FAIL` 为 0，26 个有测试的包全部 `ok`。
-- 统计块的 PASS 是 1255，比 RUN 少 11：这 11 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
+- 本次全量 0 失败：527 个顶层用例 + 720 个子测试，共 1247 次 RUN；日志中 `--- FAIL` 为 0，26 个有测试的包全部 `ok`。
+- 统计块的 PASS 是 1236，比 RUN 少 11：这 11 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
 - `blog/smoke` 只在 `smoke` 构建标签下编译，不参与全量。
 - 冒烟是单独一次运行：1 个顶层用例 `TestSmoke` + 12 个子测试，全部 PASS。
 - 本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，普通 `go test` 显示 `[no test files]`，单独运行。`blog` 与 `blog/cmd/migrate` 是入口包，用子进程验证退出码（见 4.7、4.8）。
@@ -150,6 +150,7 @@
 | TC-MW-031 | 路由组超时预算 | 各组超时已配置 | 公开/受保护/上传/healthz 分别慢请求 | 公开 50ms、受保护 50ms、上传 300ms 超时；healthz 不受超时；上传组先鉴权 | `TestRouterGroupTimeouts` | PASS | PASS |
 | TC-MW-032 | Request-ID 上下文存取 | gin.Context | 写入后读取、未写入读取、覆盖写入 | 往返一致；缺失返回空串不 panic；覆盖以最后一次为准 | `TestSetGinThenFromGin`、`TestFromGinWithoutMiddleware`、`TestSetGinOverwrites` | PASS | PASS |
 | TC-MW-033 | 管理员角色鉴权 | 普通用户/管理员/无 token；角色变更 | 访问 `RequireAdmin` 路由 | 普通用户 403/`40300`；管理员放行；无 token 401；改库后下一个请求立即生效；单独使用时无身份来源也 403 | `TestRequireAdmin`、`TestRequireAdminWithoutRole` | PASS | PASS |
+| TC-MW-034 | 用户资料路由挂载 | 无 token | 请求 `GET/PUT /users/me`、`PUT /users/me/password` | 三个路由挂在受保护组：未带 token 返回 401 而非 404（证明已注册） | `TestRouterUserRoutes` | PASS | PASS |
 
 ### 4.4 文章 CRUD 与生命周期
 
@@ -280,7 +281,6 @@
 | TC-UPL-010 | HLS manifest | 视频 ready 且有 HLS | 获取 manifest；queued/processing/failed/无工单；恶意行 | ready 返回改写后的签名 URL；转码中/失败 409；非法行拒绝 | `TestUploadHandlerHLSManifest`、`TestUploadHandlerHLSManifestErrors`、`TestUploadHandlerHLSManifestIllegalLine` | PASS | PASS |
 | TC-UPL-011 | 文件元信息 | 头像/附件/视频/pending | `GET /api/v1/files/:id` | 返回状态、URL 或 HLS；pending 无 URL；非视频不建转码；错误路径正确 | `TestUploadHandlerMetaAvatar`、`TestUploadHandlerMetaAttachment`、`TestUploadHandlerMetaVideoHLS`、`TestUploadHandlerMetaPendingHasNoURL`、`TestUploadHandlerMetaNonVideoSkipsTranscode`、`TestUploadHandlerMetaErrors`、`TestUploadHandlerMetaMissingUser` | PASS | PASS |
 | TC-UPL-012 | R2 presign 与对象操作 | 配置完整/关闭 | 预签名、Put/Head/Get/Delete、工厂校验 | 预签名可验证；对象操作成功；关闭返回 `ErrDisabled`；配置缺失明确报错 | `TestR2Presign`、`TestR2Operations`、`TestDisabledReturnsErrDisabled`、`TestNewFactory`、`TestNewR2Validation` | PASS | PASS |
-| TC-UPL-013 | 头像绑定/解绑 | 文件 ready 且为头像 | 绑定、重复绑定、非本人、非头像、未 ready、已删除、解绑 | 绑定成功；重复幂等；非法状态拒绝；解绑后可删除 | `TestFileRepositoryAttachAvatar`、`TestFileRepositoryDetachAvatar` | PASS | PASS |
 | TC-UPL-014 | 仓储删除文件 | 文件不同状态 | 删除附件/视频、他人、不存在、已绑定、转码中、重复、并发 | 可删的软删；视频清转码行；不可删返回 `ErrFileInUse`；重复/并发只删一次 | `TestFileRepositoryDeleteFile` | PASS | PASS |
 | TC-UPL-015 | 配额内创建 pending | 用户在配额边界 | 数量上限、字节配额边界、50 并发 | 不超配额；并发下仍原子，不超卖 | `TestFileRepositoryCreatePendingWithinQuota`、`TestFileRepositoryPresignQuotaConcurrent` | PASS | PASS |
 | TC-UPL-016 | pending 创建、查询与完成 | 测试库 | 创建后查询、complete 条件更新、并发 complete | 创建成功；complete 只成功一次；并发只有一个赢家 | `TestFileRepositoryCreatePendingAndFind`、`TestFileRepositoryCompleteIfPending`、`TestFileRepositoryCompleteIfPendingConcurrent` | PASS | PASS |
@@ -306,8 +306,9 @@
 | TC-UPL-036 | HEAD 重试 | 对象暂时 404/5xx/取消 | 调用 `headWithRetry` | 404 重试后成功；5xx 立即返回；取消中止 | `TestHeadWithRetry` | PASS | PASS |
 | TC-UPL-037 | janitor 基本运行 | 有过期 pending | 默认 batch、RunOnce 清理、batch 限制 | 默认 batch 正确；过期 pending 被 reject；不超 batch | `TestNewFileJanitorDefaultBatch`、`TestFileJanitorRunOnceCleansExpiredPending`、`TestFileJanitorRunOnceRespectsBatchLimit` | PASS | PASS |
 | TC-UPL-038 | janitor 失败处理 | 注入删除/领取/reject 错误 | 删除失败、claim 失败、reject 失败 | 删除失败仍 reject；claim 失败返回错误；reject 失败不计数 | `TestFileJanitorDeleteFailureStillRejects`、`TestFileJanitorClaimFailureReturnsError`、`TestFileJanitorRejectFailureDoesNotCount` | PASS | PASS |
-| TC-UPL-039 | 头像服务绑定/解绑 | 文件 ready 且为头像 | 绑定、重复、非本人、非头像、未 ready、解绑、库错误 | 成功返回公开 URL；重复幂等；非法状态拒绝；解绑幂等；错误上抛 | `TestFileServiceBindAvatar`、`TestFileServiceUnbindAvatar` | PASS | PASS |
 | TC-UPL-040 | R2 错误映射 | SDK 返回 404/500/连接中断 | Head、GetObject、GetObjectText、Copy | 404 → `storage.ErrNotFound`；5xx 与连接中断不误判 | `TestR2ErrorMapping`（5.11） | PASS | PASS |
+
+> 说明（2026-12-10）：原 TC-UPL-013（仓储 `AttachAvatar`/`DetachAvatar`）与 TC-UPL-039（`FileService.BindAvatar`/`UnbindAvatar`）随本次提交删除。这两层是 `add-file-upload` 6.4 留下的单条 UPDATE 占位实现，生产代码零调用，且无法与 `users` 更新同事务；头像绑定的正确实现是 `repository.UserRepository.BindAvatar` 四步事务，覆盖见 TC-PROFILE-010（`TestUserRepositoryBindAvatar`、`TestUserRepositoryBindAvatarConcurrent`、`TestUserRepositoryClearAvatar`）。
 
 ### 4.10 转码 worker
 
@@ -393,9 +394,9 @@
 
 | 项目 | 结果 |
 |---|---|
-| 全量 `go test -race ./...` | 530 顶层 + 736 子测试；1266 RUN / 0 FAIL / 0 SKIP |
+| 全量 `go test -race ./...` | 527 顶层 + 720 子测试；1247 RUN / 0 FAIL / 0 SKIP |
 | 冒烟 `TestSmoke` | 1 顶层 + 12 子测试全 PASS |
-| 覆盖率 `go test -cover ./...` | 26 个包有数字；`handlers` 89.0%、`service` 86.3%、`repository` 84.3%、`middleware` 93.1%、`blog` 71.4%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
+| 覆盖率 `go test -cover ./...` | 26 个包有数字；`handlers` 88.9%、`service` 86.0%、`repository` 84.2%、`middleware` 93.1%、`blog` 71.4%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
 | `/healthz` 降级 | PASS：停库后 503 / `50301` / 无泄漏，起回恢复 200 |
 | SIGTERM 生命周期 | PASS：relay/worker `exit=0`、`0s` 退出 |
 | 容量 10 万 / 20 万 | PASS：4 个接口 200，15–45 ms |
@@ -438,7 +439,7 @@
 
 ### 5.4 口径限制
 
-- 本报告主体（第 1–4、7 节）覆盖 2026-12-09 23:25 的全量运行，覆盖率数据来自同日的 `go test -cover ./...`；第 8 节补充实测执行于 2026-12-08 15:09–15:27 及后续针对性复测。换代码、换数据库版本、换机器后都需要重新执行。
+- 本报告主体（第 1–4、7 节）覆盖 2026-12-10 15:53 的全量运行，覆盖率数据来自同日的 `go test -cover ./...`；第 8 节补充实测执行于 2026-12-08 15:09–15:27 及后续针对性复测。换代码、换数据库版本、换机器后都需要重新执行。
 - 日志在 `/tmp`，不随仓库提交；复现命令见第 7、8 节。
 - 全量运行使用 `-race`；第 8 节的补充实测未开 `-race`。容量与压测都是本机单机、同一台机器上发请求，不能替代真实压测、故障注入和多实例验证；多实例只验证了限流器独立计数。
 
@@ -471,9 +472,9 @@ $ git diff --check
 # 无输出，退出码 0
 
 $ make check-tests
-OK: 27 个包已检查，无「没有测试文件 / 0% 覆盖率」（service 86.2%；blog/smoke 仅有 smoke 标签）
+OK: 27 个包已检查，无「没有测试文件 / 0% 覆盖率」（service 86.0%；blog/smoke 仅有 smoke 标签）
 
-$ make check-report TEST_LOG=/tmp/h4-full-20261209-user.log
+$ make check-report TEST_LOG=/tmp/homework4-test-report-155339.log
 OK: 报告与日志一致；日志中的顶层用例全部覆盖；报告中的测试名全部存在
 ```
 
@@ -494,19 +495,19 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 
 退出码：`0`（全部通过）。
 
-本次实测（`/tmp/h4-full-20261209-user.log`，23:25:46 启动，23:27:33 写完）：
+本次实测（`/tmp/homework4-test-report-155339.log`，15:53:39 启动，15:55 写完）：
 
-- 530 个顶层用例 + 736 个子测试，共 1266 次 `=== RUN`；0 FAIL、0 SKIP，26 个有测试的包全部 `ok`。
-- 统计脚本的 PASS 为 1255，少掉的 11 条是缩进 8 个空格的三级嵌套子测试，不是失败（见第 2 节说明）。
+- 527 个顶层用例 + 720 个子测试，共 1247 次 `=== RUN`；0 FAIL、0 SKIP，26 个有测试的包全部 `ok`。
+- 统计脚本的 PASS 为 1236，少掉的 11 条是缩进 8 个空格的三级嵌套子测试，不是失败（见第 2 节说明）。
 - `blog/smoke` 不参与全量。
 
 核对：
 
 ```bash
-LOG=/tmp/h4-full-20261209-user.log
-grep -cE '^=== RUN   Test[^/]+$'   "$LOG"   # 530  顶层用例
-grep -cE '^=== RUN   Test[^/]+/.+$' "$LOG"  # 736  子测试
-grep -cE '^(    )?--- PASS:' "$LOG"        # 1255（另有 11 条 8 空格缩进的嵌套子测试 PASS）
+LOG=/tmp/homework4-test-report-155339.log
+grep -cE '^=== RUN   Test[^/]+$'   "$LOG"   # 527  顶层用例
+grep -cE '^=== RUN   Test[^/]+/.+$' "$LOG"  # 720  子测试
+grep -cE '^(    )?--- PASS:' "$LOG"        # 1236（另有 11 条 8 空格缩进的嵌套子测试 PASS）
 grep -cE '^(    )?--- FAIL:' "$LOG"        # 0
 grep -cE '^(    )?--- SKIP:' "$LOG"        # 0
 grep -cE '^ok[[:space:]]' "$LOG"           # 26
@@ -518,7 +519,7 @@ grep -cE '^FAIL[[:space:]]+blog/' "$LOG"   # 0
 第 2 节的统计块由该日志生成，并可用下面的命令核对（统计块逐字一致、日志中的顶层用例都出现在报告、报告中的测试名都存在）：
 
 ```bash
-make check-report TEST_LOG=/tmp/h4-full-20261209-user.log
+make check-report TEST_LOG=/tmp/homework4-test-report-155339.log
 ```
 
 ### 7.2 失败包单独复跑
@@ -568,9 +569,9 @@ DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
 # version=7 dirty=false
 ```
 
-## 8. 补充实测（2026-12-08 15:09–15:27；覆盖率于 2026-12-09 重跑）
+## 8. 补充实测（2026-12-08 15:09–15:27；覆盖率于 2026-12-10 重跑）
 
-第 2–4 节以 2026-12-09 23:25 的 `go test ./...` 与同日 `TestSmoke` 为准；本节保留 2026-12-08 对覆盖率、`/healthz` 降级、SIGTERM 生命周期、容量、真实 R2 + Kafka 转码链路、多实例限流、并发压测、R2 5xx、ffmpeg 重试进入死信、Kafka 不可用的补充实测，覆盖率表按 2026-12-09 的代码重跑更新。全部在 `blog_test` 上执行；结束后测试数据已清零，`blog-transcode-worker` 已恢复运行，18080–18082 端口已释放。
+第 2–4 节以 2026-12-10 15:53 的 `go test ./...` 为准（`TestSmoke` 冒烟仍为 2026-12-09 单独一次运行）；本节保留 2026-12-08 对覆盖率、`/healthz` 降级、SIGTERM 生命周期、容量、真实 R2 + Kafka 转码链路、多实例限流、并发压测、R2 5xx、ffmpeg 重试进入死信、Kafka 不可用的补充实测，覆盖率表按 2026-12-10 的代码重跑更新。全部在 `blog_test` 上执行；结束后测试数据已清零，`blog-transcode-worker` 已恢复运行，18080–18082 端口已释放。
 
 ### 8.1 覆盖率
 
@@ -579,7 +580,7 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
   go test -count=1 -cover ./...
 ```
 
-日志 `/tmp/h4-cover-20261209.log`。
+日志 `/tmp/homework4-cover.log`。
 
 | 包 | 覆盖率 | 包 | 覆盖率 |
 |---|---:|---|---:|
@@ -589,12 +590,12 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 | `blog/cmd/transcode-worker` | 52.9% | `blog/pkg/logqueue` | 100.0% |
 | `blog/config` | 96.2% | `blog/pkg/pagination` | 96.2% |
 | `blog/db` | 76.2% | `blog/pkg/requestid` | 100.0% |
-| `blog/handlers` | 89.0% | `blog/pkg/response` | 52.4% |
+| `blog/handlers` | 88.9% | `blog/pkg/response` | 52.4% |
 | `blog/internal/app` | 61.7% | `blog/pkg/storage` | 82.8% |
 | `blog/middleware` | 93.1% | `blog/pkg/token` | 90.0% |
-| `blog/migrations` | 56.2% | `blog/repository` | 84.3% |
-| `blog/models` | 25.0% | `blog/router` | 72.5% |
-| `blog/pkg/bloom` | 85.7% | `blog/service` | 86.3% |
+| `blog/migrations` | 56.2% | `blog/repository` | 84.2% |
+| `blog/models` | 25.0% | `blog/router` | 74.5% |
+| `blog/pkg/bloom` | 85.7% | `blog/service` | 86.0% |
 | `blog/pkg/cache` | 93.3% | `blog/pkg/counter` | 100.0% |
 
 26 个包全部有数字且全部 `ok`，没有 0.0% 的包；`blog/smoke` 只有 `smoke` 构建标签，`go test ./...` 下显示 `[no test files]`，不计入上表。覆盖率按语句统计。
@@ -813,7 +814,7 @@ id=14 attempts=3 published=t
 
 ## 9. 3.7 修复后复测（16:50）
 
-第 1–4、7.1 节现以 2026-12-09 23:25 的全量为基线（530 顶层 + 736 子测试，0 失败），本节保留 3.7 修复时的针对性复测作为过程证据。
+第 1–4、7.1 节现以 2026-12-10 15:53 的全量为基线（527 顶层 + 720 子测试，0 失败），本节保留 3.7 修复时的针对性复测作为过程证据。
 
 修复内容：`repository.DeleteIfUnused` 增加 `status IN ('pending','ready')`，`rejected` 行不再被用户 DELETE 改写；`DeletedAt` 已置的行仍走「重复删除幂等」，`queued`/`processing` 仍由 `NOT EXISTS` 子查询挡住。
 

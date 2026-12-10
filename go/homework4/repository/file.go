@@ -45,11 +45,6 @@ type FileRepository interface {
 	// DeleteFile 在一个事务里软删文件并清理转码行；重复删除幂等。
 	DeleteFile(ctx context.Context, id, userID uint) error
 
-	// AttachAvatar 只允许本人、avatar、ready、未删除的文件打上 attached_at。
-	AttachAvatar(ctx context.Context, fileID, userID uint) (int64, error)
-	// DetachAvatar 清掉 attached_at；本来就没绑定返回 0 行。
-	DetachAvatar(ctx context.Context, fileID, userID uint) (int64, error)
-
 	// SumQuotaBytes 返回用户 pending + ready 原始文件的总字节数。
 	SumQuotaBytes(ctx context.Context, userID uint) (int64, error)
 
@@ -326,28 +321,6 @@ func (r *fileRepository) ClaimExpiredPending(ctx context.Context, now time.Time,
 // 在 WithTx 返回的仓库上调用即可与业务更新共享同一个事务。
 func (r *fileRepository) CreateOutbox(ctx context.Context, outbox *models.Outbox) error {
 	return r.db.WithContext(ctx).Create(outbox).Error
-}
-
-// AttachAvatar 只允许本人、avatar、ready、未删除的文件打上 attached_at。
-func (r *fileRepository) AttachAvatar(ctx context.Context, fileID, userID uint) (int64, error) {
-	res := r.db.WithContext(ctx).
-		Model(&models.File{}).
-		Where("id = ? AND user_id = ? AND purpose = 'avatar' AND status = 'ready' AND deleted_at IS NULL", fileID, userID).
-		Updates(map[string]any{
-			"attached_at": time.Now(),
-		})
-	return res.RowsAffected, res.Error
-}
-
-// DetachAvatar 清掉 attached_at；本来就没绑定返回 0 行。
-func (r *fileRepository) DetachAvatar(ctx context.Context, fileID, userID uint) (int64, error) {
-	res := r.db.WithContext(ctx).
-		Model(&models.File{}).
-		Where("id = ? AND user_id = ? AND purpose = 'avatar' AND attached_at IS NOT NULL AND deleted_at IS NULL", fileID, userID).
-		Updates(map[string]any{
-			"attached_at": nil,
-		})
-	return res.RowsAffected, res.Error
 }
 
 func (r *fileRepository) RejectIfPending(ctx context.Context, id uint) (int64, error) {

@@ -35,7 +35,7 @@
 
 ## 4. 头像绑定与解绑
 
-- [ ] 4.1 `service/user.go` 实现 `BindAvatar`：校验文件属于本人、`purpose=avatar`、`status=ready`、未删除；他人文件按 404，非头像/非 ready 按 400/40001。验证：表驱动测试覆盖本人 ready、他人文件、attachment、pending、rejected、deleted。
+- [ ] 4.1 `service/user.go` 实现 `BindAvatar`：校验文件属于本人、`purpose=avatar`、`status=ready`、未删除；他人文件按 404，非头像/非 ready 按 400/40001。验证：表驱动测试覆盖本人 ready、他人文件、attachment、pending、rejected、deleted。前置清理（2026-12-10 已完成）：删除文件层重复实现 `FileService.BindAvatar`/`UnbindAvatar`、`FileRepository.AttachAvatar`/`DetachAvatar` 及对应测试，头像绑定统一走 `UserRepository.BindAvatar` 四步事务；测试报告同步移除 TC-UPL-013/039、新增 TC-MW-034。
 - [ ] 4.2 `handlers/user.go` 的 `PUT /users/me` 接受可选 `avatar_file_id`，与昵称更新共用事务；响应仍为八字段。验证：handler 测试覆盖只改昵称、只绑头像、同时更新、非法 id。
 - [ ] 4.3 实现 `DELETE /users/me/avatar`：`ClearAvatar` 事务提交后 best-effort 删除文件记录与对象；无头像幂等 200；未登录 401。验证：handler/service 测试覆盖有/无头像、对象删除失败仍 200、重复删除。
 - [ ] 4.4 实现绑定与解绑的并发和竞态测试：两个请求绑定不同文件、绑定与文件删除同时到达。验证：最终只有一个文件 `attached_at` 非空；删除接口在绑定成功后返回 409。

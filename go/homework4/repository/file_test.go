@@ -50,6 +50,10 @@ func withFileSize(size int64) fileOption {
 	return func(f *models.File) { f.SizeBytes = size }
 }
 
+func withFilePurpose(purpose string) fileOption {
+	return func(f *models.File) { f.Purpose = purpose }
+}
+
 // mustCreateFile 直接写 files 表造数据；expires_at 默认 24 小时后。
 func mustCreateFile(t *testing.T, conn *gorm.DB, userID uint, opts ...fileOption) *models.File {
 	t.Helper()

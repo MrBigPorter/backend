@@ -271,14 +271,6 @@ type fakeFileRepo struct {
 
 	// 删除接口用：默认成功。
 	deleteErr error
-
-	// 头像绑定用：默认 1 行成功。
-	attachRows  int64
-	attachErr   error
-	attachCalls int
-	detachRows  int64
-	detachErr   error
-	detachCalls int
 }
 
 func newFakeFileRepo() *fakeFileRepo {
@@ -422,20 +414,6 @@ func (r *fakeFileRepo) DeleteFile(_ context.Context, id, userID uint) error {
 	file.Status = models.FileStatusDeleted
 	r.stored[id] = file
 	return nil
-}
-
-func (r *fakeFileRepo) AttachAvatar(context.Context, uint, uint) (int64, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.attachCalls++
-	return r.attachRows, r.attachErr
-}
-
-func (r *fakeFileRepo) DetachAvatar(context.Context, uint, uint) (int64, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.detachCalls++
-	return r.detachRows, r.detachErr
 }
 
 type videoCompleteCall struct {

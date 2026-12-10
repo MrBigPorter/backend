@@ -713,30 +713,3 @@ func (s *FileService) Delete(ctx context.Context, userID, fileID uint) error {
 	}
 	return nil
 }
-
-// BindAvatar 把本人的 ready 头像标记为使用中，返回公开 URL。
-// 迭代 4 的 PUT /users/me 拿到 URL 后写入 users.avatar_file_id / avatar_url。
-func (s *FileService) BindAvatar(ctx context.Context, userID, fileID uint) (string, error) {
-	file, err := s.files.FindByIDAndUser(ctx, fileID, userID)
-	if err != nil {
-		return "", err
-	}
-	if file.Purpose != models.FilePurposeAvatar || file.Status != models.FileStatusReady {
-		return "", ErrInvalidStatus
-	}
-
-	rows, err := s.files.AttachAvatar(ctx, fileID, userID)
-	if err != nil {
-		return "", err
-	}
-	if rows != 1 {
-		return "", ErrInvalidStatus
-	}
-	return s.opts.PublicBaseURL + "/" + file.FinalKey, nil
-}
-
-// UnbindAvatar 清掉 attached_at；本来没绑定也返回 nil（幂等）。
-func (s *FileService) UnbindAvatar(ctx context.Context, userID, fileID uint) error {
-	_, err := s.files.DetachAvatar(ctx, fileID, userID)
-	return err
-}
