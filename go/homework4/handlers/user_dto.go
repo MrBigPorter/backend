@@ -23,7 +23,8 @@ type ProfileResponse struct {
 // UpdateProfileRequest 是 PUT /users/me 的请求体。
 // 目前只支持改昵称；avatar_file_id 在头像绑定功能里再加。
 type UpdateProfileRequest struct {
-	Nickname string `json:"nickname" binding:"required"`
+	Nickname     *string `json:"nickname"`
+	AvatarFileID *uint   `json:"avatar_file_id"`
 }
 
 // ChangePasswordRequest 是 PUT /users/me/password 的请求体。

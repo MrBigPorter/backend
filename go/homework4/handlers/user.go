@@ -14,13 +14,14 @@ import (
 // UserHandler 处理当前登录用户自己的资料接口。
 // 只负责参数绑定、调用 service 和错误映射，业务规则留在 AuthService。
 type UserHandler struct {
-	auth *service.AuthService
+	auth  *service.AuthService
+	users *service.UserService
 }
 
 // NewUserHandler 注入用户资料所需的 service。
 // 传指针是为了让所有请求共享同一个 AuthService 实例。
-func NewUserHandler(auth *service.AuthService) *UserHandler {
-	return &UserHandler{auth: auth}
+func NewUserHandler(auth *service.AuthService, users *service.UserService) *UserHandler {
+	return &UserHandler{auth: auth, users: users}
 }
 
 // UserRoutes 注册 /users/me 下的路由。
@@ -68,10 +69,14 @@ func (h *UserHandler) UpdateProfile(c *gin.Context) {
 		return
 	}
 
-	profile, err := h.auth.UpdateNickname(c.Request.Context(), userID, req.Nickname)
+	profile, err := h.users.UpdateProfile(c.Request.Context(), userID, req.Nickname, req.AvatarFileID)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidInput) {
 			response.BadRequest(c, "参数不合法")
+			return
+		}
+		if errors.Is(err, service.ErrAvatarFileInvalid) {
+			response.BusinessBadRequest(c, "文件状态不对")
 			return
 		}
 		if errors.Is(err, repository.ErrNotFound) {

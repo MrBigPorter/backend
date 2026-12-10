@@ -595,3 +595,100 @@ func TestPostRepositoryAdminOps(t *testing.T) {
 		}
 	})
 }
+
+func strPtr(s string) *string { return &s }
+
+func TestUserRepositoryUpdateProfile(t *testing.T) {
+	repo, conn := newTestEnv(t)
+	alice := createUser(t, conn, "alice")
+	bob := createUser(t, conn, "bob")
+	ctx := context.Background()
+
+	first := mustCreateAvatarFile(t, conn, alice.ID)
+	second := mustCreateAvatarFile(t, conn, alice.ID)
+
+	t.Run("只改昵称", func(t *testing.T) {
+		old, err := repo.UpdateProfile(ctx, alice.ID, nil, strPtr("Alice"), "")
+		if err != nil {
+			t.Fatalf("改昵称失败: %v", err)
+		}
+		if old != nil {
+			t.Fatalf("没换头像时 oldFileID 应为 nil, got %v", *old)
+		}
+		if user := mustReadUser(t, conn, alice.ID); user.Nickname != "Alice" || user.AvatarFileID != nil {
+			t.Fatalf("只改昵称影响了其他字段: %+v", user)
+		}
+	})
+
+	t.Run("只换头像", func(t *testing.T) {
+		fileID := first.ID
+		old, err := repo.UpdateProfile(ctx, alice.ID, &fileID, nil, "https://cdn.test/avatar/1")
+		if err != nil {
+			t.Fatalf("换头像失败: %v", err)
+		}
+		if old != nil {
+			t.Fatalf("首次绑定不应有旧文件, got %v", *old)
+		}
+		user := mustReadUser(t, conn, alice.ID)
+		if user.AvatarFileID == nil || *user.AvatarFileID != first.ID {
+			t.Fatalf("avatar_file_id = %v", user.AvatarFileID)
+		}
+		if user.AvatarURL == nil || *user.AvatarURL != "https://cdn.test/avatar/1" {
+			t.Fatalf("avatar_url = %v", user.AvatarURL)
+		}
+		if user.Nickname != "Alice" {
+			t.Fatalf("只换头像时 nickname 被改成 %q", user.Nickname)
+		}
+		if f := mustFindFile(t, conn, first.ID); f.AttachedAt == nil {
+			t.Fatal("新文件应打上 attached_at")
+		}
+	})
+
+	t.Run("昵称和头像一起改", func(t *testing.T) {
+		fileID := second.ID
+		old, err := repo.UpdateProfile(ctx, alice.ID, &fileID, strPtr("Alice2"), "https://cdn.test/avatar/2")
+		if err != nil {
+			t.Fatalf("同时更新失败: %v", err)
+		}
+		if old == nil || *old != first.ID {
+			t.Fatalf("旧文件 ID = %v, 期望 %d", old, first.ID)
+		}
+		user := mustReadUser(t, conn, alice.ID)
+		if user.Nickname != "Alice2" || user.AvatarFileID == nil || *user.AvatarFileID != second.ID {
+			t.Fatalf("同时更新未全部生效: %+v", user)
+		}
+		if f := mustFindFile(t, conn, first.ID); f.AttachedAt != nil {
+			t.Fatal("旧文件应被清掉 attached_at")
+		}
+		if f := mustFindFile(t, conn, second.ID); f.AttachedAt == nil {
+			t.Fatal("新文件应打上 attached_at")
+		}
+	})
+
+	t.Run("文件非法时昵称一起回滚", func(t *testing.T) {
+		others := mustCreateAvatarFile(t, conn, bob.ID)
+		fileID := others.ID
+		_, err := repo.UpdateProfile(ctx, alice.ID, &fileID, strPtr("hacked"), "https://cdn.test/hacked")
+		if !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("err = %v, 期望 ErrNotFound", err)
+		}
+		user := mustReadUser(t, conn, alice.ID)
+		if user.Nickname != "Alice2" {
+			t.Fatalf("回滚失败，nickname = %q", user.Nickname)
+		}
+		if user.AvatarFileID == nil || *user.AvatarFileID != second.ID {
+			t.Fatalf("回滚失败，avatar_file_id = %v", user.AvatarFileID)
+		}
+		if f := mustFindFile(t, conn, others.ID); f.AttachedAt != nil {
+			t.Fatal("非法文件不应被打上 attached_at")
+		}
+	})
+
+	t.Run("用户不存在", func(t *testing.T) {
+		fileID := first.ID
+		_, err := repo.UpdateProfile(ctx, 999999, &fileID, strPtr("x"), "https://cdn.test/x")
+		if !errors.Is(err, repository.ErrNotFound) {
+			t.Fatalf("err = %v, 期望 ErrNotFound", err)
+		}
+	})
+}

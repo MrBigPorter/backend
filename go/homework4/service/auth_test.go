@@ -19,6 +19,12 @@ import (
 	"gorm.io/gorm"
 )
 
+// 测试连接池上限：并发用例（50 轮）够用，又不会和其他包同时跑时耗尽 max_connections。
+const (
+	testPoolMaxOpen = 16
+	testPoolMaxIdle = 4
+)
+
 // authTestEnv 把 service 和底层连接放在一起。
 // 测试既可以通过嵌入的 *AuthService 调业务方法，也可以用 db 直接造数据、查状态。
 type authTestEnv struct {
@@ -38,7 +44,12 @@ func newTestAuthService(t *testing.T) *authTestEnv {
 		t.Skip("未设置 TEST_DATABASE_URL，跳过数据库测试")
 	}
 
-	conn, err := db.New(dsn)
+	// 限制连接池：并发用例（如 50 轮改密）最多开 testPoolMaxOpen 条连接，
+	// 避免和其他包的测试同时跑时耗尽 Postgres 的 max_connections。
+	conn, err := db.New(dsn, db.WithPool(db.PoolConfig{
+		MaxOpenConns: testPoolMaxOpen,
+		MaxIdleConns: testPoolMaxIdle,
+	}))
 	if err != nil {
 		t.Fatalf("连接测试库失败: %v", err)
 	}

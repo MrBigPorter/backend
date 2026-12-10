@@ -121,8 +121,9 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 	userRepo := repository.NewUserRepository(dbConn)
 	authSvc := service.NewAuthService(userRepo, cfg.JWTSecret)
 	authHandler := handlers.NewAuthHandler(authSvc)
-	// 用户资料接口与登录注册共用同一个 AuthService。
-	userHandler := handlers.NewUserHandler(authSvc)
+	// 用户资料接口：读资料/改密共用 AuthService；改昵称+头像走 UserService（需要 files 和公共桶地址）。
+	userSvc := service.NewUserService(userRepo, repository.NewFileRepository(dbConn), cfg.R2PublicBaseURL)
+	userHandler := handlers.NewUserHandler(authSvc, userSvc)
 
 	postRepo := repository.NewPostRepository(dbConn)
 	postSvc := service.NewPostService(postRepo).

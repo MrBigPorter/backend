@@ -20,6 +20,12 @@ import (
 // repository 测试使用独立 schema，避免和 service/handlers 包并行跑时互相 TRUNCATE。
 const testSchema = "repository_test"
 
+// 测试连接池上限：并发用例（50 轮）够用，又不会和其他包同时跑时耗尽 max_connections。
+const (
+	testPoolMaxOpen = 16
+	testPoolMaxIdle = 4
+)
+
 // newTestEnv 建独立 schema、跑正式迁移，返回仓库和底层连接。
 // 连接给测试造数据、查最终状态用。
 func newTestEnv(t *testing.T) (repository.UserRepository, *gorm.DB) {
@@ -58,7 +64,10 @@ func newTestEnv(t *testing.T) (repository.UserRepository, *gorm.DB) {
 		t.Fatalf("执行迁移失败: %v", err)
 	}
 
-	conn, err := db.New(u.String())
+	conn, err := db.New(u.String(), db.WithPool(db.PoolConfig{
+		MaxOpenConns: testPoolMaxOpen,
+		MaxIdleConns: testPoolMaxIdle,
+	}))
 	if err != nil {
 		t.Fatalf("连接测试 schema 失败: %v", err)
 	}

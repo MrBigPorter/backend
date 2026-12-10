@@ -82,12 +82,12 @@ func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 	}
 
 	// 每个用例从空表开始，避免互相污染。
-	if err := conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
+	if err := conn.Exec("TRUNCATE TABLE files, comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
 		t.Fatalf("清空测试表失败: %v", err)
 	}
 	t.Cleanup(func() {
 		// 连接可能已被某个用例关掉，这里失败也无所谓，忽略错误。
-		conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE")
+		conn.Exec("TRUNCATE TABLE files, comments, posts, users RESTART IDENTITY CASCADE")
 	})
 
 	gin.SetMode(gin.TestMode) // 关掉 debug 日志，测试输出干净
@@ -99,12 +99,18 @@ func newTestEngine(t *testing.T) (*gin.Engine, *gorm.DB) {
 	}
 
 	svc := service.NewAuthService(repository.NewUserRepository(conn), "test-secret")
+	// 用户资料接口还要用 UserService（改昵称+头像的同事务写入）。
+	userSvc := service.NewUserService(
+		repository.NewUserRepository(conn),
+		repository.NewFileRepository(conn),
+		"https://cdn.example.com",
+	)
 	postSvc := service.NewPostService(repository.NewPostRepository(conn))
 	commentSvc := service.NewCommentService(repository.NewCommentRepository(conn), repository.NewPostRepository(conn))
 	engine := router.New(
 		router.Handlers{
 			Auth:    handlers.NewAuthHandler(svc),
-			User:    handlers.NewUserHandler(svc),
+			User:    handlers.NewUserHandler(svc, userSvc),
 			Post:    handlers.NewPostHandler(postSvc),
 			Comment: handlers.NewCommentHandler(commentSvc),
 			Health:  handlers.NewHealthHandler(sqlDB),

@@ -36,7 +36,7 @@
 ## 4. 头像绑定与解绑
 
 - [x] 4.1 `service/user.go` 实现 `BindAvatar`：校验文件属于本人、`purpose=avatar`、`status=ready`、未删除；他人文件按 404，非头像/非 ready 按 400/40001。验证：表驱动测试覆盖本人 ready、他人文件、attachment、pending、rejected、deleted。前置清理（2026-12-10 已完成）：删除文件层重复实现 `FileService.BindAvatar`/`UnbindAvatar`、`FileRepository.AttachAvatar`/`DetachAvatar` 及对应测试，头像绑定统一走 `UserRepository.BindAvatar` 四步事务；测试报告同步移除 TC-UPL-013/039、新增 TC-MW-034。已完成：`UserService`（`NewUserService(users, files, publicBaseURL)`）实现 `BindAvatar`，先只读 `FindByIDAndUser` 选错误码（他人/不存在/已软删 → `repository.ErrNotFound`；非 avatar 或非 ready → `ErrAvatarFileInvalid`），再拼 URL 调事务，最后返回八字段资料。`service/user_avatar_test.go` 的 `TestBindAvatarService` 覆盖成功/幂等/六种非法文件/换头像清旧 `attached_at`；`go test ./service ./handlers ./repository` 通过。
-- [ ] 4.2 `handlers/user.go` 的 `PUT /users/me` 接受可选 `avatar_file_id`，与昵称更新共用事务；响应仍为八字段。验证：handler 测试覆盖只改昵称、只绑头像、同时更新、非法 id。
+- [x] 4.2 `handlers/user.go` 的 `PUT /users/me` 接受可选 `avatar_file_id`，与昵称更新共用事务；响应仍为八字段。验证：handler 测试覆盖只改昵称、只绑头像、同时更新、非法 id。已完成：DTO 改为 `Nickname *string` / `AvatarFileID *uint`；新增 `UserRepository.UpdateProfile`（锁用户行后，文件三步仅在传 fileID 时执行，昵称和头像同一条 `Updates` 提交，返回旧文件 ID 供 4.5 清理）；`UserService.UpdateProfile` 负责「两个都没传 → 400/40000、昵称复用 `normalizeNickname`、文件复用 `avatarURL` 预查」；handler 错误映射 `ErrAvatarFileInvalid → 400/40001`、`ErrNotFound → 404/40400`；`build.go` 装配 `UserService`。测试：`TestUserHandlerUpdateProfileBindAvatar`、`...NicknameAndAvatar`、`...AvatarInvalid`（他人/attachment/pending/不存在，且昵称回滚）、`...EmptyBody`；`TestUserRepositoryUpdateProfile`（只改昵称/只换头像/同时改/文件非法回滚昵称/用户不存在）。
 - [ ] 4.3 实现 `DELETE /users/me/avatar`：`ClearAvatar` 事务提交后 best-effort 删除文件记录与对象；无头像幂等 200；未登录 401。验证：handler/service 测试覆盖有/无头像、对象删除失败仍 200、重复删除。
 - [ ] 4.4 实现绑定与解绑的并发和竞态测试：两个请求绑定不同文件、绑定与文件删除同时到达。验证：最终只有一个文件 `attached_at` 非空；删除接口在绑定成功后返回 409。
 - [ ] 4.5 实现旧头像清理：替换头像后旧文件 `attached_at` 清空并 best-effort 删除；失败只 warn，不影响响应。验证：fake 删除失败时响应仍 200，日志含 warn 与 file_id。
@@ -90,8 +90,8 @@
 
 | 维度 | 状态 | 验证方式 / 不适用原因 |
 |---|---|---|
-| 正例 | 覆盖 | 3.1–3.6、4.1–4.3、6.1–6.4、9.1：资料读取/更新、头像绑定/替换/解绑、改密、审核合法路径 |
-| 反例 | 覆盖 | 3.1、4.1、4.3、9.3：空昵称、绑定他人文件、attachment/pending/rejected/deleted 文件、旧密码错、非法审核状态 |
+| 正例 | 覆盖 | 3.1–3.6、4.1–4.3、6.1–6.4、9.1：资料读取/更新、只改昵称/只换头像/同时改、头像绑定/替换/解绑、改密、审核合法路径 |
+| 反例 | 覆盖 | 3.1、4.1–4.3、9.3：空昵称、空请求体、绑定他人文件、attachment/pending/rejected/deleted 文件、旧密码错、非法审核状态 |
 | 并发 | 覆盖 | 2.4、4.4、6.5、9.2：20 goroutine × 50 轮审核同一评论、并发 approve/reject、两个请求同时绑定不同头像、绑定与删除竞争 |
 | 异常故障 | 覆盖 | 2.4、4.5、9.6：绑定事务中途失败、文件服务不可用、数据库连接失败、bcrypt 极端输入、旧头像清理失败 |
 | 生命周期 | 覆盖 | 1.1–1.5、4.3、4.5、9.4：改密后旧 token、绑定/解绑后 `attached_at`、迁移 6↔7 中断恢复、SIGTERM |

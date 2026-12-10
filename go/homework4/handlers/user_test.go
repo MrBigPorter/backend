@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"blog/models"
@@ -321,4 +322,153 @@ func TestUserHandlerChangePasswordDatabaseUnavailable(t *testing.T) {
 	rec := sendJSON(t, engine, http.MethodPut, mePasswordPath,
 		`{"old_password":"secret123","new_password":"newsecret123"}`, token)
 	assertStatus(t, rec, http.StatusServiceUnavailable, 50301)
+}
+
+// handlerAvatarSeq 保证同一个测试 schema 里 incoming_key/final_key 唯一。
+var handlerAvatarSeq atomic.Uint64
+
+// mustCreateHandlerAvatarFile 直接写 files 表造一个头像文件；
+// mutate 用来覆盖 purpose/status 等字段。
+func mustCreateHandlerAvatarFile(t *testing.T, userID uint, mutate func(*models.File)) *models.File {
+	t.Helper()
+
+	n := handlerAvatarSeq.Add(1)
+	file := &models.File{
+		UserID:       userID,
+		Purpose:      models.FilePurposeAvatar,
+		Status:       models.FileStatusReady,
+		IncomingKey:  fmt.Sprintf("incoming/%d/%d", userID, n),
+		FinalBucket:  "blog-public",
+		FinalKey:     fmt.Sprintf("avatars/%d/%d.png", userID, n),
+		OriginalName: "avatar.png",
+		ContentType:  "image/png",
+		SizeBytes:    1024,
+	}
+	if mutate != nil {
+		mutate(file)
+	}
+	if err := handlerTestDB.Create(file).Error; err != nil {
+		t.Fatalf("创建测试文件失败: %v", err)
+	}
+	return file
+}
+
+func mustReadHandlerFile(t *testing.T, id uint) *models.File {
+	t.Helper()
+
+	var file models.File
+	if err := handlerTestDB.Unscoped().First(&file, id).Error; err != nil {
+		t.Fatalf("读取文件 %d 失败: %v", id, err)
+	}
+	return &file
+}
+
+// 只传 avatar_file_id：头像换成功，昵称保持原值，文件 attached_at 被打上。
+func TestUserHandlerUpdateProfileBindAvatar(t *testing.T) {
+	engine, _ := newTestEngine(t)
+	token, userID := registerAndLogin(t, engine, "alice")
+	file := mustCreateHandlerAvatarFile(t, userID, nil)
+
+	rec := sendJSON(t, engine, http.MethodPut, mePath,
+		fmt.Sprintf(`{"avatar_file_id":%d}`, file.ID), token)
+	assertStatus(t, rec, http.StatusOK, 0)
+
+	fields := assertProfileResponse(t, rec)
+	if got := fields["avatar_url"]; got != "https://cdn.example.com/"+file.FinalKey {
+		t.Fatalf("avatar_url = %v，期望公共桶地址", got)
+	}
+	if fields["nickname"] != "alice" {
+		t.Fatalf("nickname = %v，期望不变", fields["nickname"])
+	}
+
+	user := mustReadUser(t, userID)
+	if user.AvatarFileID == nil || *user.AvatarFileID != file.ID {
+		t.Fatalf("数据库 avatar_file_id = %v，期望 %d", user.AvatarFileID, file.ID)
+	}
+	if user.Nickname != "alice" {
+		t.Fatalf("只绑头像时 nickname 被改成 %q", user.Nickname)
+	}
+	if row := mustReadHandlerFile(t, file.ID); row.AttachedAt == nil {
+		t.Fatalf("文件 %d 的 attached_at 未写入", file.ID)
+	}
+}
+
+// 同时传昵称和头像：两者都生效，且是同一次请求。
+func TestUserHandlerUpdateProfileNicknameAndAvatar(t *testing.T) {
+	engine, _ := newTestEngine(t)
+	token, userID := registerAndLogin(t, engine, "alice")
+	file := mustCreateHandlerAvatarFile(t, userID, nil)
+
+	rec := sendJSON(t, engine, http.MethodPut, mePath,
+		fmt.Sprintf(`{"nickname":"  Alice  ","avatar_file_id":%d}`, file.ID), token)
+	assertStatus(t, rec, http.StatusOK, 0)
+
+	fields := assertProfileResponse(t, rec)
+	if fields["nickname"] != "Alice" {
+		t.Fatalf("nickname = %v，期望 trim 后的 Alice", fields["nickname"])
+	}
+
+	user := mustReadUser(t, userID)
+	if user.Nickname != "Alice" {
+		t.Fatalf("数据库 nickname = %q，期望 Alice", user.Nickname)
+	}
+	if user.AvatarFileID == nil || *user.AvatarFileID != file.ID {
+		t.Fatalf("数据库 avatar_file_id = %v，期望 %d", user.AvatarFileID, file.ID)
+	}
+}
+
+// 非法文件全部拒绝，且昵称不能被写进去（同事务回滚）。
+func TestUserHandlerUpdateProfileAvatarInvalid(t *testing.T) {
+	engine, _ := newTestEngine(t)
+	token, userID := registerAndLogin(t, engine, "alice")
+
+	attachment := mustCreateHandlerAvatarFile(t, userID, func(f *models.File) {
+		f.Purpose = models.FilePurposeAttachment
+	})
+	pending := mustCreateHandlerAvatarFile(t, userID, func(f *models.File) {
+		f.Status = models.FileStatusPending
+	})
+
+	_, otherID := registerAndLogin(t, engine, "bob")
+	others := mustCreateHandlerAvatarFile(t, otherID, nil)
+
+	cases := []struct {
+		name       string
+		fileID     uint
+		wantStatus int
+		wantCode   int
+	}{
+		{"他人文件", others.ID, http.StatusNotFound, 40400},
+		{"attachment 用途", attachment.ID, http.StatusBadRequest, 40001},
+		{"pending 状态", pending.ID, http.StatusBadRequest, 40001},
+		{"不存在的文件", 999999, http.StatusNotFound, 40400},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"nickname":"hacked","avatar_file_id":%d}`, tc.fileID)
+			rec := sendJSON(t, engine, http.MethodPut, mePath, body, token)
+			assertStatus(t, rec, tc.wantStatus, tc.wantCode)
+
+			if user := mustReadUser(t, userID); user.Nickname != "alice" {
+				t.Fatalf("头像失败后 nickname 被写成 %q", user.Nickname)
+			}
+			if user := mustReadUser(t, userID); user.AvatarFileID != nil {
+				t.Fatalf("头像失败后 avatar_file_id 被写成 %v", user.AvatarFileID)
+			}
+		})
+	}
+}
+
+// 请求体两个字段都不传：既不改昵称也不改头像，按参数不合法拒绝。
+func TestUserHandlerUpdateProfileEmptyBody(t *testing.T) {
+	engine, _ := newTestEngine(t)
+	token, userID := registerAndLogin(t, engine, "alice")
+
+	rec := sendJSON(t, engine, http.MethodPut, mePath, `{}`, token)
+	assertStatus(t, rec, http.StatusBadRequest, 40000)
+
+	if user := mustReadUser(t, userID); user.Nickname != "alice" || user.AvatarFileID != nil {
+		t.Fatalf("空请求修改了资料: %+v", user)
+	}
 }

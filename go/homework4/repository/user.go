@@ -41,6 +41,13 @@ type UserRepository interface {
 	// UpdateNickname 只更新昵称一列，返回影响行数。
 	UpdateNickname(ctx context.Context, userID uint, nickname string) (int64, error)
 
+	// UpdateProfile 在一个事务里同时改昵称和头像：
+	// nickname 为 nil 表示不改昵称；fileID 为 nil 表示不改头像（两个都 nil 由 service 拦截）。
+	// 传了 fileID 时做和 BindAvatar 一样的文件校验，任何一步失败整体回滚。
+	// 返回 oldFileID 是「换头像前用的那个文件」，供调用方在提交后做旧对象清理；
+	// 只改昵称或没换过头像时为 nil。
+	UpdateProfile(ctx context.Context, userID uint, fileID *uint, nickname *string, avatarURL string) (oldFileID *uint, err error)
+
 	// BindAvatar 在一个事务里完成换头像：
 	// 校验目标文件属于本人、purpose=avatar、ready、未删除；
 	// 写 users.avatar_file_id / avatar_url；给新文件打 attached_at；清旧文件的 attached_at。
@@ -186,6 +193,75 @@ func (r *userRepository) UpdateNickname(ctx context.Context, userID uint, nickna
 		Where("id = ?", userID).
 		Update("nickname", nickname)
 	return res.RowsAffected, res.Error
+}
+
+// UpdateProfile 在一个事务里同时改昵称和头像，用「只写传进来的列」实现部分更新：
+//   - nickname == nil：昵称不动；fileID == nil：头像不动
+//   - 两个都传：昵称和头像同生共死，任一步失败整体回滚
+//
+// 返回的 oldFileID 是「换头像前用的那个文件」，只改昵称或没换过头像时为 nil。
+// handler 现在不消费它；4.5 的「旧头像对象 best-effort 删除」会用到。
+func (r *userRepository) UpdateProfile(ctx context.Context, userID uint, fileID *uint, nickname *string, avatarURL string) (oldFileID *uint, err error) {
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 1. 锁用户行：同一用户的并发资料更新在这里排队，后到的能看到前一次提交后的状态；
+		//    顺便拿到旧 avatar_file_id，并判断用户是否存在。
+		var user models.User
+		err := tx.Select("id", "avatar_file_id").
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", userID).
+			First(&user).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		// 2. 换头像（只在传了 fileID 时）：给新文件打 attached_at。
+		//    WHERE 带 purpose/status/deleted_at，RowsAffected≠1 说明文件不合法，
+		//    返回 ErrNotFound 让整个事务回滚，昵称也不会被写进去。
+		if fileID != nil {
+			res := tx.Model(&models.File{}).
+				Where("id = ? AND user_id = ? AND purpose = ? AND status = ? AND deleted_at IS NULL",
+					*fileID, userID, models.FilePurposeAvatar, models.FileStatusReady,
+				).Update("attached_at", time.Now())
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected != 1 {
+				return ErrNotFound
+			}
+			// 3. 清旧文件的 attached_at；换成同一个文件时不清，避免刚打上又抹掉。
+			if user.AvatarFileID != nil && *user.AvatarFileID != 0 && *user.AvatarFileID != *fileID {
+				if err := tx.Model(&models.File{}).
+					Where("id = ? AND user_id = ?", *user.AvatarFileID, userID).
+					Update("attached_at", nil).Error; err != nil {
+					return err
+				}
+			}
+		}
+
+		// 4. 一次 UPDATE 写 users：只放传进来的列，没传的列保持原值。
+		//    昵称和头像因此是同一条语句提交的，不存在改了一半的情况。
+		updates := map[string]any{}
+		if nickname != nil {
+			updates["nickname"] = *nickname
+		}
+		if fileID != nil {
+			updates["avatar_file_id"] = *fileID
+			updates["avatar_url"] = avatarURL
+		}
+		if err := tx.Model(&models.User{}).Where("id = ?", userID).Updates(updates).Error; err != nil {
+			return err
+		}
+
+		// 5. 闭包只能返回 error，所以把旧文件 ID 写进命名返回值带出事务。
+		oldFileID = user.AvatarFileID
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return oldFileID, nil
 }
 
 // BindAvatar 换头像。四步必须同生共死，所以放进一个事务：
