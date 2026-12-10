@@ -23,7 +23,9 @@ import (
 // 测试既可以通过嵌入的 *AuthService 调业务方法，也可以用 db 直接造数据、查状态。
 type authTestEnv struct {
 	*AuthService
-	db *gorm.DB
+	// userSvc 是迭代 4 第 4 组的用户资料/头像服务，与 AuthService 共用连接。
+	userSvc *UserService
+	db      *gorm.DB
 }
 
 // newTestAuthService 连接 blog_test、迁移、清空数据，返回可用的测试环境。
@@ -43,12 +45,12 @@ func newTestAuthService(t *testing.T) *authTestEnv {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行迁移失败: %v", err)
 	}
-	// 文章/评论表都有外键指向 users，用 CASCADE 一起清
-	if err := conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
+	// 文件/文章/评论表都有外键指向 users，用 CASCADE 一起清
+	if err := conn.Exec("TRUNCATE TABLE files, comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
 		t.Fatalf("清理测试数据失败: %v", err)
 	}
 	t.Cleanup(func() {
-		conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE")
+		conn.Exec("TRUNCATE TABLE files, comments, posts, users RESTART IDENTITY CASCADE")
 		// 每个用例都会新建连接池；不关的话，整包几十个用例会和
 		// 并行运行的 handlers/repository 一起耗尽 Postgres 的 max_connections。
 		if sqlDB, err := conn.DB(); err == nil {
@@ -56,8 +58,11 @@ func newTestAuthService(t *testing.T) *authTestEnv {
 		}
 	})
 
+	userRepo := repository.NewUserRepository(conn)
+
 	return &authTestEnv{
-		AuthService: NewAuthService(repository.NewUserRepository(conn), "test-secret"),
+		AuthService: NewAuthService(userRepo, "test-secret"),
+		userSvc:     NewUserService(userRepo, repository.NewFileRepository(conn), testAvatarBaseURL),
 		db:          conn,
 	}
 }
