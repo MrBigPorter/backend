@@ -21,6 +21,16 @@
 - **WHEN** 注册成功
 - **THEN** 响应不含 token，服务端不保存会话或登录状态
 
+#### Scenario: 注册成功登记欢迎投递
+
+- **WHEN** 新用户注册成功
+- **THEN** 该场景自本 change 起被「注册登记验证邮件」取代，注册不再登记 `register_welcome`
+
+#### Scenario: 重复注册请求不重复登记
+
+- **WHEN** 同一用户已登记过 `register_verify:<user_id>` 投递
+- **THEN** 再次登记同一 `event_id` 不新增投递或 outbox 行
+
 #### Scenario: 注册登记验证邮件
 
 - **WHEN** 新用户注册成功
@@ -54,6 +64,21 @@
 
 - **WHEN** 解析登录签发的 JWT
 - **THEN** claims 只有 user_id、username、ver、iat、exp，不出现 role
+
+#### Scenario: 登录成功登记提醒投递
+
+- **WHEN** 用户使用正确凭据登录成功
+- **THEN** 同一事务内新增一条 `login_alert` 的 `pending` 投递与对应 outbox 行，登录响应仍为 200 与八字段用户信息
+
+#### Scenario: 连续登录产生不同事件
+
+- **WHEN** 同一用户连续登录两次
+- **THEN** 两次登记的 `event_id` 不同，产生两条独立投递
+
+#### Scenario: 登录失败不登记投递
+
+- **WHEN** 密码错误或账号不存在
+- **THEN** 返回 401、`code=40100`，不新增任何邮件投递
 
 #### Scenario: 未验证邮箱登录被拒
 

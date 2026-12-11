@@ -58,7 +58,8 @@ UPDATE users SET email_verified_at = now() WHERE email_verified_at IS NULL; -- �
 
 ### 2. token 生成与发送
 
-- 在 `mail-worker` 渲染 `register_verify` 时生成：`crypto/rand` 32 字节 → base64url（43 字符）→ 明文只进邮件正文链接 `GET /api/v1/auth/verify-email?token=<token>`。
+- 在 `mail-worker` 渲染 `register_verify` 时生成：`crypto/rand` 32 字节 → base64url（43 字符）→ 明文只进邮件正文链接 `<mail_verify_base_url>/api/v1/auth/verify-email?token=<token>`。
+- 链接基地址由配置 `mail_verify_base_url` 提供：dev 默认 `http://localhost:8080`，prod 由环境变量注入；worker 不硬编码主机名。
 - 哈希：`sha256.Sum256([]byte(token))`，hex 后入库。
 - 同一事务：`UPDATE email_verification_tokens SET used_at=now() WHERE user_id=? AND used_at IS NULL` → `INSERT` 新哈希 → 渲染并发送。先落库再发送；发送失败按 change 1 的重试机制再来一次，每次尝试替换 token。
 - Message-ID 由 `delivery_id + token_hash` 派生，避免同一投递的两次尝试被收件端当成重复邮件丢弃；代价是极端情况下用户可能收到两封，只有最新链接有效，属于可接受行为并写入 `docs/mail-flow.md`。
@@ -85,7 +86,7 @@ UPDATE users SET email_verified_at = now()
 WHERE id = $2 AND email_verified_at IS NULL;
 ```
 
-条件 UPDATE 是并发仲裁：两个请求同时验证，只有一个命中 1 行。
+条件 UPDATE 是并发仲裁：两个请求同时验证，只有一个命中 1 行。两条 UPDATE MUST 在同一数据库事务内执行；第二条失败时第一条回滚，token 不会被白白消耗。service 负责开事务，repository 方法接收 `*gorm.DB` 事务句柄。
 
 #### `POST /api/v1/auth/resend-verification`（公开组，挂 IP 限流）
 

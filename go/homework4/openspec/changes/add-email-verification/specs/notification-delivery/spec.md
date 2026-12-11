@@ -6,6 +6,11 @@
 
 注册验证、登录提醒、改密通知、评论审核结果四类事件 MUST 在对应业务变更的同一数据库事务内写入 `notification_deliveries` 与 outbox 行。每行 MUST 记录 `event_id`、事件类型、目标用户、事件发生时的收件邮箱快照、模板数据、初始状态 `pending`、`attempts=0`、`max_attempts=4` 与 `next_run_at=now()`。`event_id` MUST 全局唯一；同一 `event_id` 重复登记 MUST 不新增投递行，也 MUST NOT 新增 outbox 行。业务事务回滚时，投递行与 outbox 行 MUST 一并回滚。注册 MUST 使用 `register_verify` 事件与 `register_verify:<user_id>` 事件 ID；重发 MUST 使用 `register_verify:<user_id>:<UUID>`，不得复用注册事件 ID。
 
+#### Scenario: 注册成功登记欢迎投递
+
+- **WHEN** 新用户注册成功
+- **THEN** 该场景自本 change 起被「注册成功登记验证投递」取代，注册不再登记 `register_welcome`
+
 #### Scenario: 注册成功登记验证投递
 
 - **WHEN** 新用户注册成功
