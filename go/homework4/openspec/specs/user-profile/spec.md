@@ -144,7 +144,7 @@
 
 ### Requirement: 修改密码
 
-已登录用户 SHALL 通过 `PUT /api/v1/users/me/password` 修改自己的密码。请求体 MUST 包含 `old_password` 与 `new_password`；`new_password` MUST 为 6–72 字节。服务端 MUST 用 bcrypt 校验旧密码，并用条件更新 `WHERE id = ? AND password = ?` 写入新哈希，同时把 `token_version` 加 1、更新 `password_updated_at`。成功后 MUST 返回 200、data 为 null、`Cache-Control: no-store`，且 MUST NOT 签发新 token。旧密码错误或新密码不合规 MUST 返回 400 与 `code=40000`。并发修改同一账号时 MUST 最多一个请求成功，其余按旧密码错误处理。
+已登录用户 SHALL 通过 `PUT /api/v1/users/me/password` 修改自己的密码。请求体 MUST 包含 `old_password` 与 `new_password`；`new_password` MUST 为 6–72 字节。服务端 MUST 用 bcrypt 校验旧密码，并用条件更新 `WHERE id = ? AND password = ?` 写入新哈希，同时把 `token_version` 加 1、更新 `password_updated_at`。成功后 MUST 返回 200、data 为 null、`Cache-Control: no-store`，且 MUST NOT 签发新 token。旧密码错误或新密码不合规 MUST 返回 400 与 `code=40000`。并发修改同一账号时 MUST 最多一个请求成功，其余按旧密码错误处理。改密成功时 MUST 在同一事务登记一条 `password_changed` 邮件投递与对应 outbox 行；改密响应、`token_version` 语义与错误码 MUST NOT 因通知登记而改变。
 
 #### Scenario: 修改密码成功
 
@@ -180,6 +180,16 @@
 
 - **WHEN** 改密成功或失败
 - **THEN** 响应与日志都不出现旧密码、新密码、密码哈希或完整 token
+
+#### Scenario: 改密成功登记通知
+
+- **WHEN** 用户成功修改密码
+- **THEN** `notification_deliveries` 新增一条 `event_id=password_changed:<user_id>:<new_token_version>` 的 `pending` 投递，outbox 存在对应行，改密响应仍为 200 且 data 为 null
+
+#### Scenario: 改密失败不登记通知
+
+- **WHEN** 旧密码错误、新密码不合规或未登录
+- **THEN** 不新增任何邮件投递
 
 ### Requirement: 角色与管理员授权
 

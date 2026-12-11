@@ -8,7 +8,7 @@
 
 ### Requirement: 版本化数据库迁移
 
-数据库结构 MUST 由 `migrations/` 下的版本化 SQL 管理，通过 `schema_migrations` 记录当前版本；应用启动 MUST NOT 执行 `AutoMigrate`。空库执行 `up` MUST 建立与现有环境一致的 `users`、`posts`、`comments` 表及索引/外键；`down` MUST 能按版本回退。000004 MUST 按「加可空无默认列 → 回填 `status='published'` → 设置默认 `draft` 与 NOT NULL → 建 CHECK/索引」的顺序执行，down 1 属有损回退。000006 MUST 在版本 5 之上创建 `files`、`video_transcodes`、`outbox`，down MUST 先删 `outbox`、`video_transcodes`，再删 `files`。000007 MUST 在版本 6 之上增加用户资料列、`avatar_file_id` 外键、角色约束与两个索引，down MUST 按相反顺序回退。
+数据库结构 MUST 由 `migrations/` 下的版本化 SQL 管理，通过 `schema_migrations` 记录当前版本；应用启动 MUST NOT 执行 `AutoMigrate`。空库执行 `up` MUST 建立与现有环境一致的 `users`、`posts`、`comments` 表及索引/外键；`down` MUST 能按版本回退。000004 MUST 按「加可空无默认列 → 回填 `status='published'` → 设置默认 `draft` 与 NOT NULL → 建 CHECK/索引」的顺序执行，down 1 属有损回退。000006 MUST 在版本 5 之上创建 `files`、`video_transcodes`、`outbox`，down MUST 先删 `outbox`、`video_transcodes`，再删 `files`。000007 MUST 在版本 6 之上增加用户资料列、`avatar_file_id` 外键、角色约束与两个索引，down MUST 按相反顺序回退。000008 MUST 在版本 7 之上创建 `notification_deliveries` 及其唯一约束与查询索引，MUST NOT 修改既有表；down MUST 先删索引再删表。
 
 #### Scenario: 空库执行迁移
 
@@ -75,6 +75,21 @@
 - **WHEN** 在测试库执行 `up` → `down 1` → `up`
 - **THEN** 每次结构与首次 `up` 一致，无重复建列、约束或索引错误
 
+#### Scenario: 从版本 7 升级到 000008
+
+- **WHEN** 版本 7 的数据库执行 `up`
+- **THEN** 创建 `notification_deliveries` 表、`event_id` 唯一约束与 claim/locked/user 索引，版本变为 8，既有表数据不变
+
+#### Scenario: 000008 回退
+
+- **WHEN** 从版本 8 执行 `down 1`
+- **THEN** 按相反顺序删除索引与表，版本回到 7，投递记录丢失，其他表不受影响
+
+#### Scenario: 000008 重复升降级
+
+- **WHEN** 在测试库执行 `up` → `down 1` → `up`
+- **THEN** 每次结构与首次 `up` 一致，无重复建表、约束或索引错误
+
 ### Requirement: 健康检查
 
 `GET /healthz` MUST 免鉴权、位于 `/api/v1` 之外。服务 MUST 在 2 秒内完成一次数据库连通性检查；可用时返回 200，不可用时 MUST 返回 503 与 `code=50301`，响应 MUST NOT 包含 SQL 或内部错误细节。
@@ -120,7 +135,7 @@
 
 ### Requirement: 结构化日志
 
-运行日志 MUST 使用 `log/slog` 输出到 stdout，包含级别、时间、消息与结构化字段；开发环境 MUST 使用文本格式与 info 级别，生产环境 MUST 使用 JSON 格式与 warn 级别，且 MUST 可通过 `LOG_LEVEL`、`LOG_FORMAT` 覆盖。每个请求 MUST 产生一条访问日志，包含 `request_id`、method、path、status、latency；2xx/3xx 记为 info，4xx 记为 warn，5xx 记为 error。访问日志 SHALL 通过有界队列异步写入，队列满时 MAY 丢弃并 MUST 累计丢弃计数，且 MUST 按固定周期输出累计值（如 `access_log_dropped_total`）；错误日志、panic 日志与启动/关闭日志 MUST 同步写入。日志 MUST NOT 包含密码、token、Authorization 头或请求体。GORM SQL 日志 MUST 使用同一 logger，保留参数化占位符与 200ms 慢查询阈值，并 MUST 在请求上下文中携带同一 `request_id`。
+运行日志 MUST 使用 `log/slog` 输出到 stdout，包含级别、时间、消息与结构化字段；开发环境 MUST 使用文本格式与 info 级别，生产环境 MUST 使用 JSON 格式与 warn 级别，且 MUST 可通过 `LOG_LEVEL`、`LOG_FORMAT` 覆盖。每个请求 MUST 产生一条访问日志，包含 `request_id`、method、path、status、latency；2xx/3xx 记为 info，4xx 记为 warn，5xx 记为 error。访问日志 SHALL 通过有界队列异步写入，队列满时 MAY 丢弃并 MUST 累计丢弃计数，且 MUST 按固定周期输出累计值（如 `access_log_dropped_total`）；错误日志、panic 日志与启动/关闭日志 MUST 同步写入。日志 MUST NOT 包含密码、token、Authorization 头或请求体。GORM SQL 日志 MUST 使用同一 logger，保留参数化占位符与 200ms 慢查询阈值，并 MUST 在请求上下文中携带同一 `request_id`。`mail-worker` 日志 MUST 包含 `delivery_id`、`event_type`、`user_id`、`attempt`，MUST 对收件邮箱脱敏，MUST NOT 记录邮件正文、SMTP 用户名或密码。
 
 #### Scenario: 访问日志字段与级别
 
@@ -166,6 +181,11 @@
 
 - **WHEN** 队列已满且同时发生 5xx 错误或 panic
 - **THEN** 错误日志仍被同步写出，不依赖异步队列
+
+#### Scenario: 邮件 worker 日志字段与脱敏
+
+- **WHEN** `mail-worker` 处理一条投递
+- **THEN** 日志包含 delivery_id、event_type、user_id、attempt，收件邮箱为脱敏形式，不出现邮件正文或 SMTP 凭据
 
 ### Requirement: 请求超时
 
@@ -218,7 +238,7 @@ HTTP 请求 MUST 在分组配置的时限内完成，超时 MUST 返回 504 与 
 
 ### Requirement: 依赖故障与错误映射
 
-数据库连接池关闭、连接耗尽或查询失败时，业务接口 MUST 返回既有统一错误 500 与 `code=50000`；鉴权查询失败 MUST 返回 503 与 `code=50301`。系统 MUST NOT 把数据库故障误判为 400/403/404，也 MUST NOT 把鉴权故障当作未登录返回 401。响应 MUST NOT 包含 SQL、连接串或堆栈。浏览量批量落库失败时 MUST 整批回加计数并在下一周期重试，不得丢失或重复。
+数据库连接池关闭、连接耗尽或查询失败时，业务接口 MUST 返回既有统一错误 500 与 `code=50000`；鉴权查询失败 MUST 返回 503 与 `code=50301`。系统 MUST NOT 把数据库故障误判为 400/403/404，也 MUST NOT 把鉴权故障当作未登录返回 401。响应 MUST NOT 包含 SQL、连接串或堆栈。浏览量批量落库失败时 MUST 整批回加计数并在下一周期重试，不得丢失或重复。SMTP、Kafka 与 `mail-worker` 不属于业务接口的同步依赖：它们故障时 MUST NOT 把注册、登录、改密、审核映射为 5xx，只能表现为投递重试、死信或 worker 日志。
 
 #### Scenario: 业务查询时数据库不可用
 
@@ -234,6 +254,11 @@ HTTP 请求 MUST 在分组配置的时限内完成，超时 MUST 返回 504 与 
 
 - **WHEN** 浏览量批量落库失败
 - **THEN** 整批计数回加，下一周期重试成功，最终值等于请求增量，不丢失不重复
+
+#### Scenario: 邮件依赖故障不映射为接口错误
+
+- **WHEN** SMTP 停机、Kafka 停机或 mail-worker 未运行，用户完成注册、登录、改密或审核
+- **THEN** 接口仍按原契约成功返回，故障只出现在投递重试、死信或 worker 日志中
 
 ### Requirement: 数据库连接池有界
 
@@ -431,7 +456,7 @@ HTTP 请求 MUST 在分组配置的时限内完成，超时 MUST 返回 504 与 
 
 ### Requirement: HTTP 服务超时与优雅关闭
 
-HTTP 服务 MUST 设置读头、读、写、空闲超时。收到 SIGTERM 或 SIGINT 后 MUST 停止接收新请求，等待在途请求完成，最多等待 10 秒；随后 MUST 关闭数据库连接再退出。正常关闭 MUST NOT 记为错误。
+HTTP 服务 MUST 设置读头、读、写、空闲超时。收到 SIGTERM 或 SIGINT 后 MUST 停止接收新请求，等待在途请求完成，最多等待 10 秒；随后 MUST 关闭数据库连接再退出。正常关闭 MUST NOT 记为错误。`mail-worker` 收到 SIGTERM 或 SIGINT 后 MUST 停止 Poll 新消息，给在途发送一个有限宽限期；宽限期结束后 MUST 取消在途发送并退出。停机取消导致的发送失败 MUST NOT 记为投递失败或消耗重试次数，未完成的 `processing` 投递 MUST 由 stale 回收重新领取。
 
 #### Scenario: 收到 SIGTERM
 
@@ -452,3 +477,19 @@ HTTP 服务 MUST 设置读头、读、写、空闲超时。收到 SIGTERM 或 SI
 
 - **WHEN** 优雅关闭流程执行
 - **THEN** 数据库连接在 `Shutdown` 返回后才关闭，在途请求不会因连接提前释放而失败
+
+#### Scenario: mail-worker 收到 SIGTERM
+
+- **WHEN** `mail-worker` 运行中收到 SIGTERM
+- **THEN** 停止拉取新消息，在宽限期内完成在途发送，然后正常退出
+
+#### Scenario: 停机取消不误标失败
+
+- **WHEN** 宽限期结束仍有在途发送
+- **THEN** 发送被取消，投递不被标记为 `failed`，`attempts` 不增加，留给 stale 回收
+
+#### Scenario: worker 崩溃后 stale 回收
+
+- **WHEN** `mail-worker` 在发送途中被强杀，留下 `processing` 投递
+- **THEN** 超过 stale 阈值后该投递被回收为 `pending` 并重新投递
+

@@ -84,7 +84,7 @@
 - [x] 9.6 数据量：100 万投递行下 `EXPLAIN (ANALYZE, BUFFERS)`；验证：Claim by id 7.8ms 走 `idx_notification_deliveries_claim`；到点 pending 批扫 0.8ms；清理 1000 行 4.0ms；25 万 pending 计数 174ms
 - [x] 9.7 安全：日志脱敏、payload 只有 `delivery_id`、模板无敏感信息、SMTP 密码不落日志；验证：worker 日志 grep 邮箱/密码 0 命中；outbox payload 均为 `{"delivery_id": N}`；模板与日志脱敏测试通过
 - [x] 9.8 运行 `make check-matrix`、`make check-tests`、`make check-report TEST_LOG=<log>`；验证：`make check-matrix ALL=1` 两个 change 均 7/7；`make check-tests` 30 个包 OK（service 85.3%）；`make check-report TEST_LOG=/tmp/h4-full-20261211.log` 输出 OK
-- [ ] 9.9 `openspec validate add-notification-pipeline --strict` 通过，MODIFIED 场景与主 spec 对齐；验证：命令输出 valid
+- [x] 9.9 `openspec validate add-notification-pipeline --strict` 通过，MODIFIED 场景与主 spec 对齐；验证：`openspec validate add-notification-pipeline --strict` → valid；`openspec validate --specs` → 10 passed
 
 ### 测试矩阵
 
