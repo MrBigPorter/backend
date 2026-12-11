@@ -49,3 +49,25 @@ upload_user_quota_bytes: 1073741824
 
 upload_rate_rps: 1
 upload_rate_burst: 10
+
+# 通知邮件：SMTP 地址与凭据由平台通过环境变量注入，yaml 不落密钥。
+# 默认关闭；部署时用 MAIL_ENABLED=true + SMTP_* 打开，缺 host/from 会启动失败。
+mail_enabled: false
+kafka_mail_topic: notification.email
+kafka_mail_dlq_topic: notification.email.dlq
+kafka_mail_consumer_group: mail-workers
+mail_workers: 2
+mail_max_attempts: 4
+mail_retry_backoff: "1m,5m,15m"
+mail_send_timeout: 10s
+mail_stale_lock: 2m
+mail_shutdown_timeout: 15s
+mail_retention: 720h
+
+smtp_host: ""
+smtp_port: 587
+smtp_username: ""
+smtp_password: ""
+smtp_from: ""
+smtp_from_name: ""
+smtp_tls_mode: starttls

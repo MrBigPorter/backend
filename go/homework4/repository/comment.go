@@ -36,6 +36,11 @@ type CommentRepository interface {
 	// Review 条件流转评论状态：只有当前状态仍是 from 且评论未删、文章未删时才改成 to。
 	// 返回 0 行表示已被别人审过（或已删除），service 据此返回 ErrCommentAlreadyReviewed。
 	Review(ctx context.Context, id uint, from, to string) (int64, error)
+
+	// ReviewWithEvent 审核：条件流转状态，命中后在同一事务里登记审核结果通知。
+	// 回调拿到评论与新状态，以及同一事务内查到的作者邮箱。
+	// 返回 0 行表示未命中，此时不执行 fn、不写投递。
+	ReviewWithEvent(ctx context.Context, id uint, from, to string, fn func(comment models.Comment, email string) NotificationEvent) (int64, error)
 }
 
 type commentRepository struct {
@@ -159,4 +164,42 @@ func (r *commentRepository) Review(ctx context.Context, id uint, from, to string
 		Where("EXISTS (SELECT 1 FROM posts p WHERE p.id = comments.post_id AND p.deleted_at IS NULL)").
 		Update("status", to)
 	return res.RowsAffected, res.Error
+}
+
+// ReviewWithEvent 审核：条件更新命中后，查回评论和作者邮箱，登记结果通知，同一事务。
+// 未命中（已被审过/已删/文章已删）返回 (0, nil)，不执行 fn。
+func (r *commentRepository) ReviewWithEvent(ctx context.Context, id uint, from, to string, fn func(comment models.Comment, email string) NotificationEvent) (int64, error) {
+	var rows int64
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&models.Comment{}).
+			Where("id = ? AND status = ?", id, from).
+			Where("EXISTS (SELECT 1 FROM posts p WHERE p.id = comments.post_id AND p.deleted_at IS NULL)").
+			Update("status", to)
+		if res.Error != nil {
+			return res.Error
+		}
+		rows = res.RowsAffected
+		if rows == 0 {
+			return nil
+		}
+
+		// 查回更新后的评论：status 已是 to，event_id 和模板都用它。
+		var comment models.Comment
+		if err := tx.Select("id", "user_id", "post_id", "status").
+			First(&comment, id).Error; err != nil {
+			return err
+		}
+		// 收件邮箱在同一事务里查，service 不需要持有用户仓库；
+		// users.id 有外键保证存在，查不到说明数据被外力破坏，按错误回滚。
+		var email string
+		if err := tx.Model(&models.User{}).Where("id = ?", comment.UserID).
+			Pluck("email", &email).Error; err != nil {
+			return err
+		}
+		return createDeliveryWithOutbox(tx, fn(comment, email))
+	})
+	if err != nil {
+		return 0, err
+	}
+	return rows, nil
 }

@@ -41,6 +41,8 @@ jobs:
             image: backend-relay
           - target: worker
             image: backend-worker
+          - target: mail-worker
+            image: backend-mail-worker
 
     env:
       # GHCR 路径必须小写。

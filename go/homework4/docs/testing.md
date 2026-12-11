@@ -477,6 +477,30 @@ head -c 1024 /tmp/sample-h264.mp4 > /tmp/truncated.mp4
 - 错误日志：`TestUserObservabilityInternalErrorRequestID` 让 `files` 表查询失败 → 500/50000，`msg=internal_error` 错误日志与访问日志共用同一 `request_id`，响应不含底层错误细节
 - 日志脱敏：上述用例断言日志不含 `secret123`/`newsecret123`、JWT token、`Authorization`/`Bearer`、`old_password`/`new_password`，以及 `incoming/`/`avatars/`/`X-Amz` 等文件凭据
 
+### 迭代 4.5 — 通知投递链路与邮件
+
+- 链路：业务事务内写 `notification_deliveries` + `outbox`；relay 只发 `delivery_id`；worker 领取后渲染模板并发送。单元测试覆盖到模板与 mailer，不连真实 SMTP。
+- **fake mailer 约定**：worker/service 测试注入 `pkg/mailer/mailertest.Fake`，不读 `SMTP_*` 环境变量。
+  - `Send` 记录 `Message` 的副本，`Sent()` 返回副本切片，测试可安全并发读取；`FailWith(err)` 让后续发送失败且不记录；`Reset()` 清空记录与错误。
+  - 注入错误的断言：可重试错误用普通 `errors.New`，不可重试用 `mailer.Permanent(err)`；fake 不替调用方分类，分类逻辑在 worker。
+  - `Fake` 本身有独立测试：`TestFakeRecordsSentMessages`、`TestFakeConcurrentSends`、`TestFakeFailWithRecordsNothing`、`TestFakeReset`。
+- **SMTP 实现不连真实服务器**：`pkg/mailer/smtp_test.go` 起进程内 `fakeSMTPServer`，用 `TestSMTPRcpt5xxIsPermanent`、`TestSMTPRcpt4xxIsRetryable`、`TestSMTPTimesOutOnSilentServer` 等钉住错误分类与超时；真实 Mailpit 只在手工联调时验证。
+- **模板测试**（`pkg/mailer/template_test.go`）：
+  - 四类事件渲染：`TestRenderRegisterWelcome`、`TestRenderLoginAlert`、`TestRenderPasswordChanged`、`TestRenderCommentModeration`；断言主题、正文包含必需字段、`To`/`Message-ID` 透传。
+  - 审核状态映射：approved → 已通过、rejected → 未通过；原始状态值不进正文。
+  - 非法输入：`TestRenderRejectsUnknownEventType`、`TestRenderRejectsMissingOrInvalidPostID`、`TestRenderRejectsUnknownModerationStatus`。
+  - 隐私白名单：`TestRenderIgnoresSensitiveExtraData` 在模板数据里塞入 `password`/`token`/评论正文，断言它们不出现在主题、纯文本和 HTML 中。
+  - 确定性：`TestMessageIDForIsDeterministic` 断言同一 `delivery_id` 生成固定 `<notification-<id>@blog.local>`。
+- **mail-worker 测试**（`cmd/mail-worker/worker_test.go`）：仓库、Kafka、SMTP 全部用 fake，不连数据库或 broker。
+  - 正例：`TestWorkerSendsAndMarksSent` 断言领取、渲染、发送、`MarkSent`、offset 提交各一次；`TestWorkerDuplicateMessageIsCommitted` 断言领取不到时只提交。
+  - 反例/毒消息：`TestWorkerMalformedMessageIsCommitted`（坏 JSON、`delivery_id=0` 直接提交，不调用 Claim）。
+  - 退避：`TestWorkerRetryBackoffSequence` 覆盖 attempts=1/2/3 → 1m/5m/15m，并断言 `fail` 带上可重试标记。
+  - 耗尽与永久错误：`TestWorkerExhaustedAttemptsGoesToDLQ`、`TestWorkerPermanentFailureGoesToDLQ`、`TestWorkerRenderErrorIsPermanent`。
+  - 停机与写库失败：`TestWorkerShutdownDoesNotConsumeAttempts`（不调 `Fail`）、`TestWorkerClaimFailureReturnsError`、`TestWorkerMarkSentFailureReturnsError`、`TestWorkerFailWriteErrorReturnsError`（均不提交 offset）。
+  - 安全：`TestWorkerLogsDoNotLeakSensitiveData` 断言日志不含收件邮箱与模板数据。
+  - janitor 的两个分支由仓库测试钉住：`TestNotificationRepositoryRecoverStale`、`TestNotificationRepositoryDeleteTerminalBefore`。
+- **配置测试**（`config/config_test.go`）：`TestLoadMailDefaults`、`TestLoadMailEnvOverride`、`TestLoadMailValidation`、`TestLoadMailDisabledAllowsBlankSMTP`、`TestMailRetrySchedule` 覆盖默认值、环境变量覆盖与非法组合。
+
 ### 迭代 5 — 标签
 
 - 标签：创建文章带新/旧标签；重复标签去重；按 tag 筛选；未知 tag 空

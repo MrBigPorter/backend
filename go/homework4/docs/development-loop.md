@@ -175,6 +175,26 @@ CI 已经覆盖前四项。mutation 目前只在 `workflow_dispatch` 手动触�
 - mutation 不是万能的：它只测被覆盖的 Go 代码，SQL 字符串、字段列表这类缺陷要靠评审和契约测试。
 - 种子 bug 2 正是“测试绿但规格没满足”的例子，说明 fresh reviewer 和证据表不能省。
 
+### 10.2 迭代 4.5a 证据表（2026-12-11）
+
+变更：`add-notification-pipeline`（L2：事务、并发消费、Kafka、SMTP、关停）。独立评审与 mutation 抽检尚未跑，先记录已有证据。
+
+| 需求/风险 | 证据（测试名或命令） | 最近结果 | 谁验的 |
+|---|---|---|---|
+| 注册/登录/改密/审核与投递同事务 | `TestRegisterRegistersWelcomeDelivery`、`TestLoginRegistersAlertDelivery`、`TestChangePasswordRegistersDelivery`、`TestReviewCommentRegistersModerationDelivery` | 2026-12-11 `go test -race ./repository ./service`，全部 PASS | AI |
+| 同一 `event_id` 不重复投递、不重复写 outbox | `TestUserRepositoryCreateWithEvent`、`TestCommentRepositoryReviewWithEvent`、`TestReviewCommentConcurrentRegistersOnce` | 同上，PASS | AI |
+| 正常发送与状态写回 | `TestWorkerSendsAndMarksSent`、`TestWorkerMarkSentFailureReturnsError` | 2026-12-11 `go test -race ./cmd/mail-worker`，PASS | AI |
+| 重复/毒消息不阻塞分区 | `TestWorkerDuplicateMessageIsCommitted`、`TestWorkerMalformedMessageIsCommitted` | 同上，PASS | AI |
+| 重试退避与 DLQ | `TestWorkerRetryBackoffSequence`、`TestWorkerExhaustedAttemptsGoesToDLQ`、`TestWorkerPermanentFailureGoesToDLQ` | 同上，PASS | AI |
+| 停机宽限不消耗次数 | `TestWorkerShutdownDoesNotConsumeAttempts` | 同上，PASS | AI |
+| stale 回收与清理 | `TestNotificationRepositoryRecoverStale`、`TestNotificationRepositoryDeleteTerminalBefore` | `go test -race ./repository`，PASS | AI |
+| 隐私：Kafka/日志/模板不含敏感数据 | `TestRenderIgnoresSensitiveExtraData`、`TestWorkerLogsDoNotLeakSensitiveData`、`TestNotificationDeliveryJSONOmitsSensitiveFields` | `go test -race ./pkg/mailer ./cmd/mail-worker ./models`，PASS | AI |
+| Mailpit 实收四类邮件 | 手工：注册/登录/改密/审核后看 `http://localhost:8025` | 2026-12-11 PASS：四类主题齐全，共 7 封；Docker Hub 被拒，改用 `go install` 的 Mailpit 二进制 | AI |
+| SMTP/Kafka 停机演练 | 手工：停 Mailpit / Kafka 后观察 attempts 与 DLQ | 2026-12-11 PASS：SMTP 停机后 `pending attempts=1` 并按约 1m 重试；Kafka 停机后 outbox 不发布、恢复后补发 | AI |
+| 强杀 worker 的 stale 恢复 | 手工：`kill -9` 后等 janitor | 2026-12-11 PASS：`processing locked_at=now()-5m` 被回收，最终 `sent attempts=2` | AI |
+| 迁移 000008 down/up | runbook §3.4 空库/有数据演练 | 2026-12-11 已记录耗时与约束抽查 | AI |
+| 独立评审 / mutation | fresh reviewer、`make mutation PKG=./repository` | 未跑 | — |
+
 ## 十一、不承诺
 
 - 不承诺零 bug、万无一失；

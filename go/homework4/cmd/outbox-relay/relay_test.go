@@ -400,3 +400,92 @@ func TestRelayTickProduceTimeout(t *testing.T) {
 		t.Fatalf("produced = %+v，期望只有 key=43 一条", msgs)
 	}
 }
+
+// 正例（任务 4.1、4.4）：通知邮件的 outbox 行原样进入 notification.email。
+// key 必须是 user_id；value 只有 delivery_id，不含邮箱、昵称或正文。
+func TestRelayTickPublishesNotificationMail(t *testing.T) {
+	conn := newRelayEnv(t)
+	fake := kafkatest.New()
+	r := newTestRelay(conn, fake, 10)
+
+	payload := []byte(`{"delivery_id":9}`)
+	row := &models.Outbox{
+		Topic:        "notification.email",
+		PartitionKey: "7", // user_id
+		Payload:      payload,
+		AvailableAt:  time.Now().Add(-time.Minute),
+	}
+	if err := conn.Create(row).Error; err != nil {
+		t.Fatalf("创建 outbox 行失败: %v", err)
+	}
+
+	r.tick(context.Background())
+
+	msgs := fake.Produced()
+	if len(msgs) != 1 {
+		t.Fatalf("produce 了 %d 条，想要 1 条", len(msgs))
+	}
+	if msgs[0].Topic != "notification.email" {
+		t.Fatalf("topic=%q，想要 notification.email", msgs[0].Topic)
+	}
+	if msgs[0].Key != "7" {
+		t.Fatalf("key=%q，想要 user_id=7", msgs[0].Key)
+	}
+	assertSameJSON(t, msgs[0].Value, payload)
+
+	var val map[string]any
+	if err := json.Unmarshal(msgs[0].Value, &val); err != nil {
+		t.Fatalf("解析 value 失败: %v", err)
+	}
+	if len(val) != 1 {
+		t.Fatalf("value 字段 = %v，期望只有 delivery_id", val)
+	}
+	if _, ok := val["delivery_id"]; !ok {
+		t.Fatalf("value 缺少 delivery_id: %s", msgs[0].Value)
+	}
+	if strings.Contains(string(msgs[0].Value), "@") {
+		t.Fatalf("value 不应包含邮箱: %s", msgs[0].Value)
+	}
+
+	var after models.Outbox
+	if err := conn.First(&after, row.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if after.PublishedAt == nil {
+		t.Fatal("发布成功后应标记 published_at")
+	}
+}
+
+// 异常故障（任务 4.3）：available_at 还没到（重试退避）的通知行本轮不发，
+// 保持未发布，下一轮到点再发。
+func TestRelayTickSkipsFutureNotificationRow(t *testing.T) {
+	conn := newRelayEnv(t)
+	fake := kafkatest.New()
+	r := newTestRelay(conn, fake, 10)
+
+	row := &models.Outbox{
+		Topic:        "notification.email",
+		PartitionKey: "7",
+		Payload:      []byte(`{"delivery_id":9}`),
+		AvailableAt:  time.Now().Add(10 * time.Minute),
+	}
+	if err := conn.Create(row).Error; err != nil {
+		t.Fatalf("创建 outbox 行失败: %v", err)
+	}
+
+	r.tick(context.Background())
+
+	if got := len(fake.Produced()); got != 0 {
+		t.Fatalf("退避未到的行不应发布，得到 %d 条", got)
+	}
+	var after models.Outbox
+	if err := conn.First(&after, row.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if after.PublishedAt != nil {
+		t.Fatal("未到点的行不应标记 published_at")
+	}
+	if after.Attempts != 0 {
+		t.Fatalf("未到点不算失败，attempts=%d", after.Attempts)
+	}
+}

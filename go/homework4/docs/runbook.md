@@ -335,6 +335,112 @@ SELECT count(*) FROM outbox WHERE published_at < now() - interval '7 days';
 
 Ctrl+C 或 `docker stop` 发 SIGTERM：当前批事务回滚，行保持未发布，`attempts` 不增加（取消不算发布失败），下次启动重发。
 
+### 1.12 邮件通知链路（Mailpit + mail-worker）
+
+链路：业务事务写 `notification_deliveries` + `outbox` → `outbox-relay` 发到 `notification.email` → `mail-worker` 领取、渲染、SMTP 发送 → Mailpit 收信。
+
+**启动**
+
+```bash
+make mailpit            # 只起 Mailpit；Web UI http://localhost:8025，SMTP localhost:1025
+go run ./cmd/mail-worker
+```
+
+Kafka 按 1.11 先起好，`notification.email` / `notification.email.dlq` 两个 topic 必须存在。启动成功会打印 worker 数、topic 与 consumer group。
+
+配置里 `mail_enabled: false` 时 worker 启动即退出（exit 0），这是预期，不是故障。
+
+**发一封欢迎信**
+
+注册一个新用户，然后查投递表：
+
+```sql
+SELECT id, event_type, status, attempts, next_run_at, sent_at, last_error
+FROM notification_deliveries
+ORDER BY id DESC
+LIMIT 5;
+```
+
+正常应在 1–2 秒内变成 `sent`，Mailpit 里能看到对应邮件。worker 日志按 `delivery_id` 检索：
+
+```bash
+grep 'delivery_id=42' /tmp/mail-worker.log
+```
+
+**SMTP 故障**
+
+```bash
+docker compose stop mailpit     # 模拟 SMTP 挂掉
+# 触发一封新邮件；worker 日志出现发送失败，投递行变为 pending
+docker compose start mailpit    # 恢复后等退避时间自动重发
+```
+
+判定：
+
+| 现象 | 含义 | 处理 |
+|---|---|---|
+| `status='pending'`，`attempts` 增加 1，`next_run_at` 为 +1m/+5m/+15m | 可重试失败（连不上、4xx、超时） | 无需手工处理，到点自动重试 |
+| `attempts=4`，`status='failed'`，`last_error` 非空 | 次数耗尽或不可重试（5xx、模板/收件人非法） | 修好原因后按下面「手工重放」 |
+| 行一直 `processing`，`locked_at` 停在过去 | worker 被 `kill -9` 或容器被杀 | 等 janitor 回收（默认 2 分钟） |
+
+**stale 恢复（不用手工改表）**
+
+`mail-worker` 内的 janitor 每分钟扫一次 `processing` 且 `locked_at` 超 `mail_stale_lock`（默认 2m）的行：
+
+- 还有次数：改回 `pending` 并补一条立即到期的 outbox，下一次 Claim 才 +1；
+- 次数耗尽：标 `failed`，`last_error='stale_lock'`，补一条 DLQ 消息。
+
+手工核对卡住的行：
+
+```sql
+SELECT id, event_type, attempts, max_attempts, locked_at, worker_id
+FROM notification_deliveries
+WHERE status = 'processing'
+ORDER BY locked_at
+LIMIT 20;
+```
+
+超过 2 分钟还不动，先看 worker 是否在跑（`docker ps` / `ps`），不要直接改 `locked_at`。
+
+**DLQ 查看**
+
+`notification.email.dlq` 只放耗尽重试的投递，payload 只有 `{"delivery_id":N}`，不含邮箱与正文：
+
+```bash
+docker compose exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic notification.email.dlq \
+  --from-beginning --timeout-ms 5000 \
+  --property print.key=true --property print.partition=true
+```
+
+**手工重放一封 failed 投递**
+
+DLQ 消息只读，不要改消息本身；按 `delivery_id` 在投递表里重放：
+
+```sql
+-- 1. 确认原因并清掉终态
+UPDATE notification_deliveries
+SET status = 'pending', attempts = 0, next_run_at = now(),
+    last_error = NULL, locked_at = NULL, worker_id = NULL
+WHERE id = 42 AND status = 'failed';
+
+-- 2. 补一条 outbox，让 relay 重新投递
+INSERT INTO outbox (topic, partition_key, payload)
+SELECT 'notification.email', user_id::text, jsonb_build_object('delivery_id', id)
+FROM notification_deliveries
+WHERE id = 42;
+```
+
+注意：重放会重新发送；若担心重复，先把 `recipient_email` 与模板数据核对一遍，确认这封信确实没发出去。
+
+**7 天清理**
+
+janitor 每小时删一批 `sent`/`failed` 且 `updated_at < now() - mail_retention` 的行（默认 720h，每批 1000）。`pending`/`processing` 永远不删。
+
+**停机**
+
+SIGTERM 后 worker 停止拉取，但已领取的邮件会在 `mail_shutdown_timeout`（默认 15s）内发完并写回状态；未 commit 的 Kafka 消息下次重投。容器 `stop_grace_period` 为 40s，比宽限期长，正常不会被强杀。
+
 ## 二、测试环境
 
 测试用独立库 `blog_test`，不碰开发库。
@@ -613,7 +719,44 @@ go run ./cmd/migrate version   # 7 dirty=false
 
 **down 是有损的**：五列删除后昵称、头像绑定、角色、改密时间全部丢失，`avatar_url` 指向的对象不会删除。只在测试库或确认可丢时执行；生产优先向前修复。
 
-### 3.4 目标态（迭代 1 起逐步落地）
+### 3.4 迭代 4.5a（000008 通知投递）迁移
+
+前置：`version=7 dirty=false`，`users` 已有资料列。000008 只新建 `notification_deliveries`，不改既有表，没有 `CONCURRENTLY`，风险点是外键校验、唯一索引与 down/up 可重复。
+
+**空库演练**
+
+```bash
+psql 'postgres://blog:blog@localhost:5433/postgres?sslmode=disable' \
+  -c 'CREATE DATABASE blog_mig008'
+export DATABASE_URL='postgres://blog:blog@localhost:5433/blog_mig008?sslmode=disable'
+
+go run ./cmd/migrate up        # 8
+psql "$DATABASE_URL" -c '\d notification_deliveries'
+go run ./cmd/migrate down 1    # 7，表消失
+go run ./cmd/migrate up        # 8，结构恢复
+```
+
+**有数据演练**：先 `down 1` 回到 7，造 1 万用户，再 `up`；确认 `users` 行数不变、投递表为空。然后插入 10 万投递行，测 `down 1` / `up` 的耗时与 down 后用户数据是否保留。
+
+2026-12-11 在 `blog_mig008` 实测（`/tmp/migrate008` 预编译二进制，不含构建时间）：
+
+| 场景 | 耗时 | 结果 |
+|---|---|---|
+| 空库 up | 0.12s（首次）、0.02s（再次） | 版本 8，16 列、5 个索引 |
+| 空库 down 1 | 0.02s | 版本 7，表与索引消失 |
+| 1 万用户上 up | 0.03s | 用户 10000 → 10000，投递 0 |
+| 10 万投递 down 1 | 0.03s | 版本 7，用户仍 10000，投递表消失 |
+| 10 万投递后再 up | 0.02s | 版本 8，投递 0，结构一致 |
+| `up → down → up` 重复 | 均 0.02–0.03s | 无 already exists，最终 8 dirty=false |
+
+约束抽查：
+
+- 重复 `event_id` 返回 `duplicate key value violates unique constraint "notification_deliveries_event_id_key"`。
+- 删除 `users.id=1` 后，其投递行数为 0，`ON DELETE CASCADE` 生效。
+
+**down 有损**：删除整张投递表，待发与历史邮件记录全部丢失；`users`/`posts`/`comments`/`outbox` 不受影响。生产回滚前先确认没有未发送的投递。
+
+### 3.5 目标态（迭代 1 起逐步落地）
 
 | 项 | 目标 | 状态 |
 |---|---|---|

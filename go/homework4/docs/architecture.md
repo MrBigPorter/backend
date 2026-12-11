@@ -85,8 +85,10 @@ homework4/
 | kafka-init | 同 kafka 镜像 | 无 | 无 | 一次性建 topic 后退出 | kafka healthy |
 | outbox-relay | 本地多阶段构建 | 无 | 无 | 进程存活 | db、kafka healthy |
 | transcode-worker | 本地多阶段构建 | 无 | 无（临时目录在容器内） | 进程存活 | db、kafka healthy |
+| mailpit | axllent/mailpit | 开发期 1025（SMTP）、8025（Web UI） | 无 | `GET /livez` | — |
+| mail-worker | 本地多阶段构建 | 无 | 无 | 进程存活 | db、kafka、mailpit healthy（只本地 compose） |
 
-kafka/kafka-init/outbox-relay/transcode-worker 已由 11 组接入 compose；镜像、健康检查与资源限额见本节表格。
+kafka/kafka-init/outbox-relay/transcode-worker/mailpit/mail-worker 均已接入根 compose；镜像、健康检查与资源限额见本节表格。部署用的 `deploy/compose.base.yml` 只加 `mail-worker`（`profiles: ["full"]`），SMTP 由 `runtime.env` 的 `SMTP_*` 指向外部服务，不随部署启动 Mailpit。
 
 关键约定：
 
@@ -125,6 +127,18 @@ app ──读 manifest / 生成签名 GET──► R2（HTTPS，外部）
 
 Kafka 只在后台进程之间流转任务，API 进程不连 Kafka；R2 是外部 HTTPS 服务，不加入 `blog-net`。
 
+迭代 4.5 增加邮件通知链路，复用同一套 outbox：
+
+```text
+app ──写 notification_deliveries + outbox（与业务同事务）──► db
+outbox-relay ──Produce（key=user_id，payload 只有 delivery_id）──► kafka:9092
+mail-worker ──Claim / Render / SMTP Send / MarkSent──► db、SMTP
+mail-worker ──失败按 1m/5m/15m 写延迟 outbox，耗尽进 DLQ──► db、kafka
+SMTP ──收信──► Mailpit（开发）或外部邮件服务（生产）
+```
+
+邮件正文与收件人只存在 `notification_deliveries`，Kafka 消息体只有 `{"delivery_id":N}`；worker 领取后回表读取。完整链路见 [mail-flow.md](mail-flow.md)。
+
 容器内用服务名互相访问；宿主只通过映射端口访问，二者互不影响。
 
 ### 3.4 端口规划
@@ -135,6 +149,8 @@ Kafka 只在后台进程之间流转任务，API 进程不连 Kafka；R2 是外�
 | 5433 → 5432 | PostgreSQL | 仅开发期；生产不映射 |
 | 6379 | Redis | 仅开发期；生产只走内网或不映射 |
 | 19092 | Kafka | 仅开发期；容器内仍走 `kafka:9092`，生产走内网，不映射宿主 |
+| 1025 | Mailpit SMTP | 仅开发期；worker 容器内走 `mailpit:1025` |
+| 8025 | Mailpit Web UI | 仅开发期；生产不启动 Mailpit |
 
 ### 3.5 持久化与备份
 
@@ -153,8 +169,10 @@ compose up
   → redis 启动，healthcheck 通过
   → 执行迁移（独立 job，或 app 启动时检查版本）
   → app 启动，/healthz 返回 200（/readyz 拆分留到迭代 6）
-  → kafka 启动，kafka-init 建 `video.transcode.jobs` / `video.transcode.dlq` 后退出
+  → kafka 启动，kafka-init 建 `video.transcode.jobs` / `video.transcode.dlq` / `notification.email` / `notification.email.dlq` 后退出
   → outbox-relay、transcode-worker 启动（连 db + kafka）
+  → mailpit 启动，`/livez` 通过
+  → mail-worker 启动（连 db + kafka；`mail_enabled=false` 时直接退出）
   → 接入流量
 ```
 
@@ -177,6 +195,7 @@ worker / relay 是独立进程，不随 app 退出：
 
 - `outbox-relay` 收到 SIGTERM 后停止轮询，等待当前批发布与标记完成再关 producer/连接池；未标记的行下一轮照常重发（至少一次）。
 - `transcode-worker` 收到 SIGTERM 先停止 poll，给当前任务最多 `transcode_shutdown_timeout`（30s）收尾；超时则取消任务 ctx，`ffmpeg` 以进程组（`Setpgid` + 负 pid）被 SIGKILL。未完成的任务留在 `processing`，由 stale 回收（`locked_at` 超过 `transcode_stale_lock`）重新入队，不丢任务。
+- `mail-worker` 收到 SIGTERM 先停止 poll，已领取的邮件在 `mail_shutdown_timeout`（15s）内发完并写回状态；超时后取消发送 ctx。未 Commit 的 Kafka 消息下次重投，重复领取由 `Claim` 条件更新吞掉。状态写回用独立 `persistCtx`，不随停机 ctx 一起取消。
 
 要点：迁移先于 app；未就绪不接流量；关闭必须有超时兜底，不能无限等待。
 
@@ -373,6 +392,56 @@ hls/{userID}/{fileID}/
 
 **失败分类**：`invalid_file`、`no_video_stream`、`duration_exceeded`、`empty_output` 为永久失败，直接 `failed` + DLQ；`download_failed`、`ffprobe_failed`、`ffmpeg_failed`、`timeout`、`disk_full`、`upload_failed` 可重试，按 `transcode_retry_backoff`（1m/5m/15m）重新入队；`attempts` 耗尽后进 `video.transcode.dlq`。
 
+### 4.3 邮件通知链路（迭代 4.5a）
+
+API 请求里**不直接连 SMTP**：业务事务先登记投递行和 outbox，relay 发 Kafka，mail-worker 才发信。发信慢或 SMTP 挂掉只影响邮件晚到，不影响注册/登录/改密/审核接口的成功与响应时间。完整逐步讲解见 [mail-flow.md](mail-flow.md)。
+
+```mermaid
+flowchart LR
+    U[注册 / 登录 / 改密 / 审核] --> A[Go API]
+    A -->|一个事务: 业务变更<br/>+ delivery + outbox| DB[(PostgreSQL)]
+    RELAY[outbox-relay] -->|读 outbox / 标记已发| DB
+    RELAY -->|Produce key=user_id<br/>payload={delivery_id}| K[(Kafka)]
+    W[mail-worker] -->|PollFetches / Commit| K
+    W -->|Claim / MarkSent / Fail| DB
+    W -->|Render + SMTP| S[Mailpit / 外部 SMTP]
+```
+
+**四类事件**
+
+| `event_type` | 触发点 | `event_id` 去重键 |
+|---|---|---|
+| `register_welcome` | 注册成功 | `register_welcome:<user_id>` |
+| `login_alert` | 登录成功 | `login_alert:<user_id>:<uuid>`（每次登录都是独立事件） |
+| `password_changed` | 改密成功 | `password_changed:<user_id>:<token_version>` |
+| `comment_moderation` | 审核通过/拒绝 | `comment_moderation:<comment_id>:<status>` |
+
+`event_id` 唯一索引 + `INSERT ... ON CONFLICT DO NOTHING RETURNING id`：重复事件不写 outbox，worker 不会重复发同一封信。
+
+**worker 一次投递的固定顺序**（`cmd/mail-worker`）：
+
+1. 解析消息 `{delivery_id}`；0 或坏 JSON 记日志后直接 Commit（毒消息不阻塞分区）。
+2. `Claim` 条件更新：`status='pending' AND attempts<max_attempts AND next_run_at<=now() AND locked_at IS NULL`，`attempts+1` 并写 `worker_id/locked_at` 后 `RETURNING`；0 行说明重复、退避未到或已被接管，直接 Commit。
+3. 回表读 `recipient_email` 与 `template_data`，按 `event_type` 渲染主题/纯文本/HTML；模板不含密码、token、评论正文。
+4. `context.WithTimeout(shutdownCtx, mail_send_timeout)` 内调 SMTP；成功用独立 `persistCtx` 执行 `MarkSent`。
+5. 失败按 `IsRetryable` 与剩余次数分流：可重试且有次数 → `pending` + `next_run_at=now+backoff` + 同时间延迟 outbox；否则 → `failed` + `last_error` + 一条 `notification.email.dlq`。
+
+**状态机**
+
+| 状态 | 含义 | 出口 |
+|---|---|---|
+| `pending` | 待领取；`next_run_at` 控制退避 | Claim → `processing` |
+| `processing` | 已被某 worker 持有；`locked_at` 超时由 janitor 回收 | `sent` / `failed` / 回 `pending` |
+| `sent` | 已交给 SMTP；`sent_at` 落库 | 保留期内清理 |
+| `failed` | 次数耗尽或不可重试；DLQ 留档 | 人工重放 |
+
+**停机与故障边界**
+
+- 停机用双 context：`pollCtx` 停止拉取，`shutdownCtx` 给在途邮件宽限期；宽限期到后取消发送，但状态写回仍用 Background 派生的 `persistCtx`，避免「邮件已发出、库里还停在 processing」。
+- 停机时发送被取消不算一次投递失败：不调 `Fail`，行留在 `processing`，由 janitor 按 stale 回收。
+- janitor 每分钟 `RecoverStale`（未耗尽回 `pending` 并补 outbox，耗尽标 `failed` + DLQ），每小时按 `mail_retention`（默认 720h）批删 `sent`/`failed`。
+- 多副本安全：Claim 条件更新 + `FOR UPDATE SKIP LOCKED` 的 stale 回收；同一 `delivery_id` 的重复消息最多被领取一次。
+
 ## 五、目录结构（最终态）
 
 ```
@@ -389,19 +458,21 @@ homework4/
 ├── cmd/
 │   ├── migrate/                 # 版本化迁移入口
 │   ├── outbox-relay/            # outbox → Kafka + stale 回收
-│   └── transcode-worker/        # Kafka consumer + ffprobe/ffmpeg + HLS 上传
-├── handlers/{auth,post,comment,tag,upload}.go
-├── repository/{errors,user,post,comment,file,outbox,transcode}.go
-├── service/{auth,post,comment,tag,file,janitor}.go
+│   ├── transcode-worker/        # Kafka consumer + ffprobe/ffmpeg + HLS 上传
+│   └── mail-worker/             # Kafka consumer + 模板渲染 + SMTP 发送 + janitor
+├── handlers/{auth,post,comment,tag,upload,user}.go
+├── repository/{errors,user,post,comment,file,outbox,transcode,notification}.go
+├── service/{auth,post,comment,tag,file,user,janitor}.go
 ├── pkg/
 │   ├── apperr/errors.go  response/response.go
 │   ├── logger/logger.go  requestid/requestid.go
 │   ├── logqueue/logqueue.go  counter/counter.go  cache/redis.go
 │   ├── kafka/                  # franz-go producer/consumer 封装 + kafkatest
+│   ├── mailer/                 # Mailer 接口、SMTP 实现、四类模板、mailertest
 │   ├── storage/                # Store 接口、R2、Disabled
 │   └── lru/lru.go
-├── migrations/000001..000007_*.sql
-├── docs/{requirements,architecture,database,api,testing,roadmap}.md
+├── migrations/000001..000008_*.sql
+├── docs/{requirements,architecture,database,api,testing,roadmap,upload-flow,mail-flow}.md
 ├── docker-compose.yml  Dockerfile  Makefile
 ├── .golangci.yml  .github/workflows/ci.yml  .env.example
 └── README.md
@@ -445,6 +516,8 @@ homework4/
 | outbox relay（迭代 3.5） | `FOR UPDATE SKIP LOCKED` 批量领取 + ProduceSync + 标记 published_at；多副本安全 | 行锁、至少一次发布 |
 | 转码 worker（迭代 3.5） | consumer group 分区分摊；条件 UPDATE 抢占；手动提交 offset；SIGTERM 宽限 + 进程组 kill | 幂等消费、背压、优雅退出 |
 | stale 回收（迭代 3.5） | `processing` 且 `locked_at` 超阈值时改回 queued 并补 outbox，attempts 耗尽则 failed | 崩溃恢复、超时判定 |
+| 邮件 worker（迭代 4.5） | consumer group 分区分摊；条件 UPDATE 抢占 + attempts+1；手动 Commit；双 context 停机；状态写回用独立 persistCtx | 幂等消费、停机宽限 |
+| 邮件 janitor（迭代 4.5） | 每分钟 stale 回收（`FOR UPDATE SKIP LOCKED`），每小时按保留期批删终态行 | 崩溃恢复、批量清理 |
 | 详情页聚合（迭代 7） | errgroup.WithContext + 超时 + 可选依赖降级 | context 取消、并发收集 |
 | 审核/通知队列（迭代 7） | 有界 channel + worker pool + WaitGroup + 重试 + 幂等 + drain | 背压、重试、优雅退出 |
 | 计数分片（迭代 7） | 分片 atomic.Uint64 + Ticker 批量落库 + 关闭 flush | 分片、批量写 |
@@ -471,6 +544,9 @@ homework4/
 | manifest 行注入 / 路径穿越 | 可让播放器请求任意 URL | 只改写精确匹配 `seg_NNNNN.ts` 的行；绝对 URL、`../`、`URI=` 标签直接 500 |
 | ffmpeg 命令注入 | 恶意参数执行命令 | 参数数组调用、不经 shell；输入路径由服务端临时目录生成，文件名不来自用户 |
 | Kafka 消息泄露文件内容 | 日志/消息中出现隐私数据 | 消息只含 `job_id/file_id/attempt`；日志不记消息体、签名 URL、R2 密钥 |
+| 邮件消息泄露收件人与正文 | Kafka 或日志里出现邮箱、验证码、评论内容 | 消息只含 `delivery_id`；正文只存库；日志邮箱脱敏（`a***@example.com`）；模板不含密码/token |
+| 邮件收件人头注入 | 换行注入额外收件人或头字段 | 收件人来自库中已校验邮箱；发送前 `mail.ParseAddress`，非法地址按永久失败处理 |
+| SMTP 密码泄漏 | 配置或日志中出现邮件账号密码 | 只从配置/环境变量读取，不打印；`.env.example` 只留空变量名 |
 
 ## 十、迭代 4 用户体系（已落地，2026-12-10 归档）
 
@@ -483,3 +559,12 @@ homework4/
 - `files.attached_at` 非空的头像受删除保护（`DELETE /files/:id` 返回 409），解绑或换头像后自动清空
 - 改密成功执行 `token_version + 1`，当前 token 在内的所有旧 token 立即失效；响应 `data=null` 且带 `Cache-Control: no-store`
 - `role` 不加入 JWT；`RequireAuth` 每次按 `user_id` 查询 `token_version` 与 `role`，版本不符 401，数据库故障 503；`RequireAdmin` 基于上下文中从数据库读到的角色判断
+
+## 十一、迭代 4.5a 通知链路（进行中）
+
+- 新表 `notification_deliveries`（迁移 000008）：业务事务内按 `event_id` 去重登记，与 `outbox` 同事务写入；API 不连 Kafka、不连 SMTP
+- 四类事件：`register_welcome`、`login_alert`、`password_changed`、`comment_moderation`；模板在 `pkg/mailer`，不含密码、token、评论正文
+- `notification.email`（3 分区，key=`user_id`）消息体只有 `{"delivery_id":N}`；`notification.email.dlq`（1 分区）留档耗尽/永久失败
+- `mail-worker`：Claim 条件更新 → 渲染 → SMTP 发送 → MarkSent；可重试失败按 1m/5m/15m 延迟重投，耗尽或不可重试写 `failed` + DLQ
+- 配置以 `mail_*` / `smtp_*` 为前缀；`mail_enabled=false` 时 worker 启动即退出，dev 默认指向 Mailpit
+- 4.5b（邮箱验证）以后再接：注册欢迎信会切换为验证信，登录新增未验证门禁

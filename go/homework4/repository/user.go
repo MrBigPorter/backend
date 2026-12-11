@@ -64,6 +64,19 @@ type UserRepository interface {
 	// 同时 token_version+1、刷新 password_updated_at。
 	// 返回 0 行表示密码已被并发改过或用户不存在。
 	ChangePassword(ctx context.Context, userID uint, oldHash, newHash string) (int64, error)
+
+	// CreateWithEvent 注册：插用户、回填 ID、登记欢迎投递，三步同一事务。
+	// fn 只在用户插入成功后调用；通知登记失败会连用户一起回滚。
+	CreateWithEvent(ctx context.Context, user *models.User, fn func(userID uint) NotificationEvent) error
+
+	// IncrementTokenVersionWithEvent 登录：token_version 原子自增，
+	// 并用新版本号登记登录提醒，同一事务。用户不存在返回 ErrNotFound。
+	IncrementTokenVersionWithEvent(ctx context.Context, userID uint, fn func(version uint) NotificationEvent) (uint, error)
+
+	// ChangePasswordWithEvent 改密：条件更新密码与 token_version+1，
+	// 并用新版本号登记改密通知，同一事务。
+	// 返回 0 行表示旧密码不匹配或用户不存在，此时不调用 fn。
+	ChangePasswordWithEvent(ctx context.Context, userID uint, oldHash, newHash string, fn func(newVersion uint) NotificationEvent) (int64, error)
 }
 
 // userRepository 是 UserRepository 的 GORM 实现。
@@ -173,7 +186,7 @@ func (r *userRepository) FindPasswordByID(ctx context.Context, userID uint) (*mo
 	var user models.User
 
 	err := r.db.WithContext(ctx).
-		Select("id", "password").
+		Select("id", "password", "email").
 		Where("id = ?", userID).
 		First(&user).Error
 
@@ -391,4 +404,67 @@ func (r *userRepository) ChangePassword(ctx context.Context, userID uint, oldHas
 			"password_updated_at": time.Now(),
 		})
 	return res.RowsAffected, res.Error
+}
+
+// CreateWithEvent 注册：插用户、拿自增 ID、登记欢迎投递，同一事务。
+// fn 只能收到插入后的 user.ID；event_id 由 fn 里的构造函数拼出。
+func (r *userRepository) CreateWithEvent(ctx context.Context, user *models.User, fn func(userID uint) NotificationEvent) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(user).Error; err != nil {
+			return err
+		}
+		return createDeliveryWithOutbox(tx, fn(user.ID))
+	})
+}
+
+// IncrementTokenVersionWithEvent 登录：版本自增 + 登录提醒同事务。
+// RETURNING 直接取回新版本，不用再查一次；0 行说明用户已被删除。
+func (r *userRepository) IncrementTokenVersionWithEvent(ctx context.Context, userID uint, fn func(version uint) NotificationEvent) (uint, error) {
+	var version uint
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Raw(
+			"UPDATE users SET token_version = token_version + 1 WHERE id = ? RETURNING token_version",
+			userID,
+		).Scan(&version)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		return createDeliveryWithOutbox(tx, fn(version))
+	})
+	if err != nil {
+		return 0, err
+	}
+	return version, nil
+}
+
+// ChangePasswordWithEvent 改密：条件更新密码 + 版本+1 + 通知，同一事务。
+// WHERE 里带旧哈希，两个并发改密最多一个命中。
+// 未命中（旧密码不对或用户不存在）返回 (0, nil)，不执行 fn。
+func (r *userRepository) ChangePasswordWithEvent(ctx context.Context, userID uint, oldHash, newHash string, fn func(newVersion uint) NotificationEvent) (int64, error) {
+	var rows int64
+	var newVersion uint
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Raw(`
+			UPDATE users
+			SET password = ?, token_version = token_version + 1, password_updated_at = now()
+			WHERE id = ? AND password = ?
+			RETURNING token_version`,
+			newHash, userID, oldHash,
+		).Scan(&newVersion)
+		if res.Error != nil {
+			return res.Error
+		}
+		rows = res.RowsAffected
+		if rows == 0 {
+			return nil
+		}
+		return createDeliveryWithOutbox(tx, fn(newVersion))
+	})
+	if err != nil {
+		return 0, err
+	}
+	return rows, nil
 }

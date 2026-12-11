@@ -58,11 +58,11 @@ func newTestAuthService(t *testing.T) *authTestEnv {
 		t.Fatalf("执行迁移失败: %v", err)
 	}
 	// 文件/文章/评论表都有外键指向 users，用 CASCADE 一起清
-	if err := conn.Exec("TRUNCATE TABLE files, comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
+	if err := conn.Exec("TRUNCATE TABLE outbox, files, comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
 		t.Fatalf("清理测试数据失败: %v", err)
 	}
 	t.Cleanup(func() {
-		conn.Exec("TRUNCATE TABLE files, comments, posts, users RESTART IDENTITY CASCADE")
+		conn.Exec("TRUNCATE TABLE outbox, files, comments, posts, users RESTART IDENTITY CASCADE")
 		// 每个用例都会新建连接池；不关的话，整包几十个用例会和
 		// 并行运行的 handlers/repository 一起耗尽 Postgres 的 max_connections。
 		if sqlDB, err := conn.DB(); err == nil {

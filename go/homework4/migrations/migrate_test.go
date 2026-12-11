@@ -639,44 +639,145 @@ func assertUserProfileDropped(t *testing.T, conn *gorm.DB) {
 	}
 }
 
+// assertNotificationDeliverySchema 断言 000008 的表结构、状态约束、外键与三个索引。
+func assertNotificationDeliverySchema(t *testing.T, conn *gorm.DB) {
+	t.Helper()
+
+	cols := []struct {
+		name      string
+		dataType  string
+		nullable  string
+		defaultIn string
+	}{
+		{"id", "bigint", "NO", ""},
+		{"event_id", "text", "NO", ""},
+		{"event_type", "character varying", "NO", ""},
+		{"user_id", "bigint", "NO", ""},
+		{"recipient_email", "character varying", "NO", ""},
+		{"template_data", "jsonb", "NO", "{}"},
+		{"status", "character varying", "NO", "pending"},
+		{"attempts", "integer", "NO", "0"},
+		{"max_attempts", "integer", "NO", "4"},
+		{"next_run_at", "timestamp with time zone", "NO", "now"},
+		{"locked_at", "timestamp with time zone", "YES", ""},
+		{"worker_id", "text", "YES", ""},
+		{"last_error", "text", "YES", ""},
+		{"sent_at", "timestamp with time zone", "YES", ""},
+		{"created_at", "timestamp with time zone", "NO", "now"},
+		{"updated_at", "timestamp with time zone", "NO", "now"},
+	}
+	for _, want := range cols {
+		got := getColumn(t, conn, "notification_deliveries", want.name)
+		if got.DataType != want.dataType {
+			t.Fatalf("notification_deliveries.%s 类型 = %q，期望 %q", want.name, got.DataType, want.dataType)
+		}
+		if got.IsNullable != want.nullable {
+			t.Fatalf("notification_deliveries.%s is_nullable = %q，期望 %q", want.name, got.IsNullable, want.nullable)
+		}
+		if want.defaultIn != "" && !strings.Contains(got.ColumnDefault, want.defaultIn) {
+			t.Fatalf("notification_deliveries.%s 默认值 = %q，期望包含 %q", want.name, got.ColumnDefault, want.defaultIn)
+		}
+	}
+
+	if !indexExists(t, conn, "notification_deliveries", "notification_deliveries_event_id_key") {
+		t.Fatal("缺少 event_id 唯一约束")
+	}
+	// 领取索引只覆盖 pending，按 (next_run_at, id)。
+	if !indexExists(t, conn, "notification_deliveries", "idx_notification_deliveries_claim") {
+		t.Fatal("缺少索引 idx_notification_deliveries_claim")
+	}
+	claimDef := indexDefinition(t, conn, "idx_notification_deliveries_claim")
+	for _, want := range []string{"next_run_at", "id", "pending"} {
+		if !strings.Contains(claimDef, want) {
+			t.Fatalf("索引 idx_notification_deliveries_claim 定义缺少 %q，实际: %s", want, claimDef)
+		}
+	}
+	// stale 回收索引只覆盖 processing。
+	if !indexExists(t, conn, "notification_deliveries", "idx_notification_deliveries_stale") {
+		t.Fatal("缺少索引 idx_notification_deliveries_stale")
+	}
+	staleDef := indexDefinition(t, conn, "idx_notification_deliveries_stale")
+	for _, want := range []string{"locked_at", "processing"} {
+		if !strings.Contains(staleDef, want) {
+			t.Fatalf("索引 idx_notification_deliveries_stale 定义缺少 %q，实际: %s", want, staleDef)
+		}
+	}
+	if !indexExists(t, conn, "notification_deliveries", "idx_notification_deliveries_user") {
+		t.Fatal("缺少索引 idx_notification_deliveries_user")
+	}
+
+	// user_id 外键 ON DELETE CASCADE（confdeltype='c'）。
+	var fkDelete string
+	err := conn.Raw(`
+		SELECT confdeltype::text FROM pg_constraint
+		WHERE conname = 'notification_deliveries_user_id_fkey'
+		  AND conrelid = ?::regclass`,
+		testSchema+".notification_deliveries").Scan(&fkDelete).Error
+	if err != nil {
+		t.Fatalf("查询 notification_deliveries 外键失败: %v", err)
+	}
+	if fkDelete != "c" {
+		t.Fatalf("user_id 外键动作 = %q，期望 c（CASCADE）", fkDelete)
+	}
+
+	// status 只允许四个终态/中间态。
+	var checkDef string
+	err = conn.Raw(`
+		SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conname = 'notification_deliveries_status_check'
+		  AND conrelid = ?::regclass`,
+		testSchema+".notification_deliveries").Scan(&checkDef).Error
+	if err != nil {
+		t.Fatalf("查询 notification_deliveries_status_check 失败: %v", err)
+	}
+	for _, want := range []string{"pending", "processing", "sent", "failed"} {
+		if !strings.Contains(checkDef, want) {
+			t.Fatalf("status CHECK 定义缺少 %q，实际: %s", want, checkDef)
+		}
+	}
+}
+
 // TestMigrationUpDownUp 走一次完整生命周期：
-// up 建全表/索引/生命周期列/查询索引/文件表/用户资料 → down 3 回滚 000007–000005 → up 恢复；
-// down 4 回滚到 000004 之前 → down 1 回滚 000003 → up 恢复。
+// up 建全表/索引/生命周期列/查询索引/文件表/用户资料/通知投递 → down 4 回滚 000008–000005 → up 恢复；
+// down 5 回滚到 000004 之前 → down 1 回滚 000003 → up 恢复。
 func TestMigrationUpDownUp(t *testing.T) {
 	dsn := setupMigrationSchema(t)
 	conn := openScopedDB(t, dsn)
 
-	// 1. up：七个版本都执行，版本应为 7。
+	// 1. up：八个版本都执行，版本应为 8。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 7)
+	assertVersion(t, dsn, 8)
 	assertTables(t, conn, map[string]bool{
-		"users":            true,
-		"posts":            true,
-		"comments":         true,
-		"files":            true,
-		"video_transcodes": true,
-		"outbox":           true,
+		"users":                   true,
+		"posts":                   true,
+		"comments":                true,
+		"files":                   true,
+		"video_transcodes":        true,
+		"outbox":                  true,
+		"notification_deliveries": true,
 	})
 	assertCommentsSchema(t, conn)
 	assertPostsLifecycleSchema(t, conn)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
 	assertUserProfileSchema(t, conn)
+	assertNotificationDeliverySchema(t, conn)
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
 		t.Fatal("up 后缺少索引 idx_posts_created_at_id")
 	}
 
-	// 2. down 3：回滚 000007、000006 与 000005，资料列/文件表/查询索引删除，扩展保留。
-	if err := migrations.Down(dsn, 3); err != nil {
-		t.Fatalf("回滚 000007/000006/000005 失败: %v", err)
+	// 2. down 4：回滚 000008、000007、000006 与 000005，投递表/资料列/文件表/查询索引删除，扩展保留。
+	if err := migrations.Down(dsn, 4); err != nil {
+		t.Fatalf("回滚 000008–000005 失败: %v", err)
 	}
 	assertVersion(t, dsn, 4)
 	assertTables(t, conn, map[string]bool{
-		"files":            false,
-		"video_transcodes": false,
-		"outbox":           false,
+		"notification_deliveries": false,
+		"files":                   false,
+		"video_transcodes":        false,
+		"outbox":                  false,
 	})
 	for _, idx := range []string{
 		"idx_posts_title_trgm",
@@ -694,27 +795,29 @@ func TestMigrationUpDownUp(t *testing.T) {
 	// 000004 的结构与索引不受影响。
 	assertPostsLifecycleSchema(t, conn)
 
-	// 3. 再 up：000005–000007 恢复，索引重新有效。
+	// 3. 再 up：000005–000008 恢复，索引重新有效。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 7)
+	assertVersion(t, dsn, 8)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
 	assertUserProfileSchema(t, conn)
+	assertNotificationDeliverySchema(t, conn)
 
-	// 4. down 4：回滚 000007–000004，版本回到 3。
-	if err := migrations.Down(dsn, 4); err != nil {
-		t.Fatalf("回滚四步失败: %v", err)
+	// 4. down 5：回滚 000008–000004，版本回到 3。
+	if err := migrations.Down(dsn, 5); err != nil {
+		t.Fatalf("回滚五步失败: %v", err)
 	}
 	assertVersion(t, dsn, 3)
 	assertTables(t, conn, map[string]bool{
-		"users":            true,
-		"posts":            true,
-		"comments":         true,
-		"files":            false,
-		"video_transcodes": false,
-		"outbox":           false,
+		"users":                   true,
+		"posts":                   true,
+		"comments":                true,
+		"notification_deliveries": false,
+		"files":                   false,
+		"video_transcodes":        false,
+		"outbox":                  false,
 	})
 	for _, col := range []string{"status", "view_count", "deleted_at"} {
 		if columnExists(t, conn, "posts", col) {
@@ -754,7 +857,7 @@ func TestMigrationUpDownUp(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("最后 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 7)
+	assertVersion(t, dsn, 8)
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
 		t.Fatal("重新 up 后索引 idx_posts_created_at_id 没有恢复")
 	}
@@ -763,6 +866,7 @@ func TestMigrationUpDownUp(t *testing.T) {
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
 	assertUserProfileSchema(t, conn)
+	assertNotificationDeliverySchema(t, conn)
 }
 
 // TestMigration000004Backfill 验证存量回填和新行默认值：
@@ -774,9 +878,9 @@ func TestMigration000004Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	// 退掉 000007、000006、000005 和 000004，回到「没有 status 列」的版本 3。
-	if err := migrations.Down(dsn, 4); err != nil {
-		t.Fatalf("回滚 000007–000004 失败: %v", err)
+	// 退掉 000008、000007、000006、000005 和 000004，回到「没有 status 列」的版本 3。
+	if err := migrations.Down(dsn, 5); err != nil {
+		t.Fatalf("回滚 000008–000004 失败: %v", err)
 	}
 	assertVersion(t, dsn, 3)
 
@@ -892,8 +996,8 @@ func TestMigration000004DownIsLossy(t *testing.T) {
 		t.Fatalf("软删除文章失败: %v", err)
 	}
 
-	if err := migrations.Down(dsn, 4); err != nil {
-		t.Fatalf("回滚 000007–000004 失败: %v", err)
+	if err := migrations.Down(dsn, 5); err != nil {
+		t.Fatalf("回滚 000008–000004 失败: %v", err)
 	}
 
 	var n int64
@@ -915,10 +1019,11 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 7)
+	assertVersion(t, dsn, 8)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
 	assertUserProfileSchema(t, conn)
+	assertNotificationDeliverySchema(t, conn)
 
 	userID := insertUser(t, conn, "keep-index-data")
 	var postID uint
@@ -951,14 +1056,15 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	}
 	before := queryCounts()
 
-	if err := migrations.Down(dsn, 3); err != nil {
-		t.Fatalf("回滚 000007/000006/000005 失败: %v", err)
+	if err := migrations.Down(dsn, 4); err != nil {
+		t.Fatalf("回滚 000008–000005 失败: %v", err)
 	}
 	assertVersion(t, dsn, 4)
 	assertTables(t, conn, map[string]bool{
-		"files":            false,
-		"video_transcodes": false,
-		"outbox":           false,
+		"notification_deliveries": false,
+		"files":                   false,
+		"video_transcodes":        false,
+		"outbox":                  false,
 	})
 	assertUserProfileDropped(t, conn)
 
@@ -988,10 +1094,11 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 7)
+	assertVersion(t, dsn, 8)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
 	assertUserProfileSchema(t, conn)
+	assertNotificationDeliverySchema(t, conn)
 }
 
 // TestMigration000007Backfill 验证存量用户回填与新行约束：
@@ -1004,9 +1111,9 @@ func TestMigration000007Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	// 退掉 000007，回到「没有资料列」的版本 6。
-	if err := migrations.Down(dsn, 1); err != nil {
-		t.Fatalf("回滚 000007 失败: %v", err)
+	// 退掉 000008 与 000007，回到「没有资料列」的版本 6。
+	if err := migrations.Down(dsn, 2); err != nil {
+		t.Fatalf("回滚 000008/000007 失败: %v", err)
 	}
 	assertVersion(t, dsn, 6)
 	for _, col := range []string{"nickname", "avatar_file_id", "avatar_url", "role", "password_updated_at"} {
@@ -1018,9 +1125,9 @@ func TestMigration000007Backfill(t *testing.T) {
 	userID := insertPreProfileUser(t, conn, "legacy-profile")
 
 	if err := migrations.Up(dsn); err != nil {
-		t.Fatalf("应用 000007 失败: %v", err)
+		t.Fatalf("应用 000007/000008 失败: %v", err)
 	}
-	assertVersion(t, dsn, 7)
+	assertVersion(t, dsn, 8)
 
 	var got struct {
 		Nickname       string

@@ -36,6 +36,7 @@
   users.avatar_file_id ──FK──► files(id) ON DELETE SET NULL
 
   outbox：通用事务性发件箱（topic / partition_key / payload / published_at）
+  notification_deliveries ──FK──► users(id) ON DELETE CASCADE（每用户 N 条邮件投递）
   posts N:M tags  ──►  post_tags (post_id, tag_id)
 ```
 
@@ -168,6 +169,38 @@
 索引：`idx_outbox_pending (available_at, id) WHERE published_at IS NULL`。
 
 通用事务性发件箱：业务事务只写 outbox，relay 用 `FOR UPDATE SKIP LOCKED` 批量发布 Kafka；转码、迭代 4.5 邮件、后续领域事件共用，按 `topic` 分流。发布后最多重复、不丢消息，消费端按业务键幂等。
+
+### notification_deliveries（迭代 4.5a / 000008）
+
+| 字段 | 类型 | 约束 |
+|---|---|---|
+| id | bigserial | PK，即 Kafka 消息里的 `delivery_id` |
+| event_id | text | NOT NULL, UNIQUE（去重键） |
+| event_type | varchar(40) | NOT NULL（不设 CHECK，4.5b 会新增事件类型） |
+| user_id | bigint | NOT NULL, FK users(id) ON DELETE CASCADE |
+| recipient_email | varchar(255) | NOT NULL，事件发生时的邮箱快照 |
+| template_data | jsonb | NOT NULL DEFAULT `'{}'`，只放渲染所需的最小字段 |
+| status | varchar(20) | NOT NULL DEFAULT `pending`，CHECK 四个值 |
+| attempts | integer | NOT NULL DEFAULT 0，领取时 +1 |
+| max_attempts | integer | NOT NULL DEFAULT 4（首次 + 三次重试） |
+| next_run_at | timestamptz | NOT NULL DEFAULT now()，下次可领取时间 |
+| locked_at | timestamptz | 可空，领取时间 |
+| worker_id | text | 可空，领取者 |
+| last_error | text | 可空，最近失败原因 |
+| sent_at | timestamptz | 可空，发送成功时间 |
+| created_at | timestamptz | NOT NULL DEFAULT now() |
+| updated_at | timestamptz | NOT NULL DEFAULT now() |
+
+索引：
+
+- `notification_deliveries_event_id_key UNIQUE (event_id)`：同事件重复登记直接 `ON CONFLICT DO NOTHING`。
+- `idx_notification_deliveries_claim (next_run_at, id) WHERE status='pending'`：worker 领取。
+- `idx_notification_deliveries_stale (locked_at) WHERE status='processing'`：崩溃回收。
+- `idx_notification_deliveries_user (user_id, created_at DESC, id DESC)`：按用户排查。
+
+状态机：`pending → processing → sent | failed`。`event_type` 当前为 `register_welcome` / `login_alert` / `password_changed` / `comment_moderation`，4.5b 会把注册事件换成 `register_verify`。`event_id` 约定见迭代 4.5a 的 `design.md`。
+
+**down 有损**：`000008` 的 down 直接 `DROP TABLE notification_deliveries`，所有待发与历史投递记录丢失；用户、文章、评论不受影响。
 
 ### 迭代 1 基线说明
 
@@ -360,6 +393,43 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_comments_pending_created_at_id
 **不能用 `DO $$ ... $$` 守卫约束**：`MultiStatementEnabled` 的拆分器按 `;` 朴素切割，会把 PL/pgSQL 块从内部分号切断。需要可重跑时用 `DROP CONSTRAINT IF EXISTS` + `ADD CONSTRAINT` 两条语句。
 
 `avatar_file_id` 依赖 `000006` 的 `files` 表，因此 `add-file-upload` 必须先上线。down 依次删待审索引、重建 `idx_users_email`、删 lower(email) 索引、删五列；删列会丢昵称/头像/角色。若库里已有仅大小写不同的重复邮箱，down 重建 `idx_users_email` 会失败，先按 [runbook.md](runbook.md) 3.3 去重。
+
+### 迭代 4.5a：通知投递（000008）
+
+```sql
+-- up
+CREATE TABLE notification_deliveries (
+  id              bigserial PRIMARY KEY,
+  event_id        text NOT NULL UNIQUE,
+  event_type      varchar(40) NOT NULL,
+  user_id         bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  recipient_email varchar(255) NOT NULL,
+  template_data   jsonb NOT NULL DEFAULT '{}',
+  status          varchar(20) NOT NULL DEFAULT 'pending',
+  attempts        integer NOT NULL DEFAULT 0,
+  max_attempts    integer NOT NULL DEFAULT 4,
+  next_run_at     timestamptz NOT NULL DEFAULT now(),
+  locked_at       timestamptz,
+  worker_id       text,
+  last_error      text,
+  sent_at         timestamptz,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  updated_at      timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT notification_deliveries_status_check
+    CHECK (status IN ('pending', 'processing', 'sent', 'failed'))
+);
+
+CREATE INDEX idx_notification_deliveries_claim
+  ON notification_deliveries (next_run_at, id) WHERE status = 'pending';
+CREATE INDEX idx_notification_deliveries_stale
+  ON notification_deliveries (locked_at) WHERE status = 'processing';
+CREATE INDEX idx_notification_deliveries_user
+  ON notification_deliveries (user_id, created_at DESC, id DESC);
+```
+
+- 只新建一张表，**不改** `users`/`posts`/`comments`/`outbox`，旧代码可在版本 8 上继续运行。
+- `event_type` 不设 CHECK：4.5b 会把 `register_welcome` 换成 `register_verify`，加枚举会逼出一次额外迁移。
+- down 先删三个索引再删表；投递记录全部丢失，属于有损回退。
 
 ## 四、迁移规范
 

@@ -62,6 +62,8 @@
 | 4 | PATCH | /api/v1/admin/comments/:id/status | 是（admin） | 审核评论：通过/拒绝 |
 | 5 | POST | /api/v1/posts | 是 | 创建文章时带 `tags: ["go","gorm"]` |
 
+**迭代 4.5a（通知邮件）不新增 HTTP 接口。** 注册、登录、改密、评论审核的请求与响应保持不变；邮件由服务端在业务事务里写 `notification_deliveries` + `outbox`，再经 `outbox-relay → Kafka → mail-worker → SMTP` 异步发送。发送失败不会改变本次 HTTP 状态码，也不会回滚已提交的业务。链路细节见 [mail-flow.md](mail-flow.md)。
+
 ## 三、关键接口示例
 
 ### 注册

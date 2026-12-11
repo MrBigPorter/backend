@@ -73,7 +73,64 @@
 | 改密 | `UPDATE users SET password, token_version+1, password_updated_at` + 改密投递 + outbox | 同上 |
 | 审核 | `UPDATE comments ... WHERE status='pending'` 命中 1 行 + 审核投递 + outbox | 未命中（404/409）不登记 |
 
-实现上可二选一，写进 tasks 前定稿：在对应 repository 上增加 `...WithEvent` 方法，或抽出 `repository.NotificationEvent` 由 service 在同一 `*gorm.DB` 事务里调用。无论哪种，投递与 outbox 的写入必须与业务写共享同一个事务句柄。
+#### 4.1 事务接入定稿（2026-12-11）
+
+**选择：在业务 repository 上增加 `...WithEvent` 方法，不把 `*gorm.DB` 暴露给 service。**
+
+理由：
+
+1. 现有分层里 service 只持有 repository 接口，不持有 `*gorm.DB`；`fileRepository.WithTx` 是包内用法。若改成「service 开事务、传 tx 给多个 repository」，四个 service 的构造函数、全部 handler 装配和测试都要改，改动面远大于新增四个方法。
+2. 事务边界本来就归 repository（`UpdateProfile`/`BindAvatar`/`ClearAvatar` 都是 `r.db.Transaction`）；通知登记放进同一个 `Transaction` 闭包，可直接复用 `insertOutboxAt`。
+3. 事件 ID 依赖写入后才产生的值（`user.ID`、新 `token_version`、条件更新是否命中），只有 repository 在事务内能拿到。
+
+接口形态：
+
+```go
+type NotificationEvent struct {
+    EventID        string
+    EventType      string
+    UserID         uint
+    RecipientEmail string
+    TemplateData   map[string]any
+}
+
+// 业务写与通知登记同事务；fn 只在业务写成功后调用。
+CreateWithEvent(ctx, user *models.User, fn func(userID uint) NotificationEvent) error
+IncrementTokenVersionWithEvent(ctx, userID uint, fn func(version uint) NotificationEvent) (uint, error)
+ChangePasswordWithEvent(ctx, userID uint, oldHash, newHash string, fn func(newVersion uint) NotificationEvent) (int64, error)
+ReviewWithEvent(ctx, commentID uint, from, to string, fn func(comment models.Comment, email string) NotificationEvent) (int64, error)
+```
+
+- `fn` 由 service 提供，内部调用 `repository.NewRegisterWelcomeEvent` 等构造函数；`event_id` 格式只在 `repository/notification_event.go` 维护一份。
+- 审核的收件邮箱由 `ReviewWithEvent` 在同一事务内查 `users.email` 得到：service 没有用户仓库，也不该为了一个邮箱跨事务读库；回调签名因此多带一个 `email` 参数。
+- 条件更新 `RowsAffected=0`（未命中）时不调用 `fn`、不写投递，保持现有 404/409/401 分支。
+- `createDeliveryWithOutbox(tx, event)` 是包内 helper：`INSERT ... ON CONFLICT (event_id) DO NOTHING RETURNING id`，没有返回行就不写 outbox。
+- 登录的 `token_version` 自增也并进 `IncrementTokenVersionWithEvent`，JWT 在事务提交后签发；不再另开独立事务。
+
+事件构造函数（`event_id` 格式的唯一来源）：
+
+```go
+func NewRegisterWelcomeEvent(userID uint, email, nickname string) NotificationEvent
+func NewLoginAlertEvent(userID uint, email string) NotificationEvent            // event_id 用随机 UUID
+func NewPasswordChangedEvent(userID uint, email string, newVersion uint) NotificationEvent
+func NewCommentModerationEvent(commentID, userID uint, email string, postID uint, status string) NotificationEvent
+```
+
+worker 侧仓库接口：
+
+```go
+type NotificationRepository interface {
+    Claim(ctx, deliveryID uint, workerID string) (*models.NotificationDelivery, error)
+    MarkSent(ctx, deliveryID uint, workerID string) error
+    Fail(ctx, deliveryID uint, workerID, reason string, retryable bool, backoff time.Duration) (bool, error)
+    RecoverStale(ctx, staleAfter time.Duration, limit int) (NotificationStaleResult, error)
+    DeleteTerminalBefore(ctx, cutoff time.Time, batch int) (int, error)
+}
+
+func NewNotificationRepository(db *gorm.DB, mailTopic, dlqTopic string) NotificationRepository
+```
+
+`Claim` 未命中返回 `(nil, nil)`；`Fail` 在行已被接管时返回 `(false, nil)`；stale 回收结果 `NotificationStaleResult{Requeued, Failed int}`。测试见 `repository/notification_test.go`、`repository/notification_event_test.go`。
 
 ### 5. outbox 与 Kafka 契约
 
@@ -148,4 +205,4 @@ worker 每条投递日志带 `delivery_id`、`event_type`、`user_id`、`attempt
 
 ## Open Questions
 
-无。实现层面的 repository 事务接入方式在 tasks 第 2 组定稿，不改变规格。
+无。repository 事务接入方式已在 §4.1 定稿为 `...WithEvent` 方法，不改变规格。

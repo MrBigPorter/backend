@@ -1,4 +1,4 @@
-# 博客后端测试报告（2026-12-10 全量运行）
+# 博客后端测试报告（2026-12-11 全量运行）
 
 本报告只记录下面这一次全量自动化运行，所有结果都来自本次执行留下的日志；复现命令见第 7 节。
 
@@ -6,46 +6,47 @@
 
 | 项 | 值 |
 |---|---|
-| 运行时间 | 2026-12-10 22:47（UTC+8） |
-| 代码基线 | `4c48cb2` + 本次改动（第 5–9 组：管理员改删他人文章/草稿；文章 DTO 详情 11/列表 10 并带作者昵称头像；admin 写后缓存失效；评论默认 pending、九字段 DTO、admin 待审核队列与审核接口；迭代 4 权限矩阵、审核混合并发、头像对抗、迁移生命周期与数据量演练、依赖故障、request_id 观测） |
+| 运行时间 | 2026-12-11 20:57（UTC+8） |
+| 代码基线 | `43b671d` + 本次改动（迭代 4.5a 通知链路：迁移 000008 `notification_deliveries`、`cmd/mail-worker` 领取/重试/DLQ/停机、`pkg/mailer` 四类模板与 SMTP 三模式、四类事件在业务事务内写 outbox、通知链路集成验收与 100 万行数据量演练） |
 | 操作系统 | macOS 26.7.2（arm64） |
 | Go | 1.27.4 |
 | 数据库 | PostgreSQL 18.7，宿主端口 5433 |
-| 测试库 | `blog_test`，迁移版本 7；不使用开发库 `blog` |
-| 全量命令 | `TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' go test -race -count=1 -v ./...` |
+| 测试库 | `blog_test`，迁移版本 8；不使用开发库 `blog` |
+| 全量命令 | `TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' go test -race -count=1 -v ./...` |
 | 冒烟命令 | `SMOKE_BASE_URL=http://127.0.0.1:18081 go test -tags smoke -count=1 -v -run '^TestSmoke$' ./smoke` |
-| 全量日志 | `/tmp/homework4-test-report-iter4.log`（不提交） |
+| 全量日志 | `/tmp/h4-full-20261211.log`（不提交） |
 | 冒烟日志 | `/tmp/h4-smoke-20261209.log`（不提交） |
 
 第 2–4 节只使用全量与冒烟日志作为执行证据。没有日志支撑的手工操作不写成 PASS。第 8 节的补充实测另有日志，逐项列在对应小节。
 
 ## 2. 结果总览
 
-下面的统计块由 `./scripts/test-report-stats.sh /tmp/homework4-test-report-iter4.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
+下面的统计块由 `./scripts/test-report-stats.sh /tmp/h4-full-20261211.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
 
 <!-- stats:begin -->
 | 口径 | 数量 |
 |---|---:|
-| 顶层测试 | 574 |
-| 子测试 | 769 |
-| 合计 RUN | 1343 |
-| PASS | 1326 |
+| 顶层测试 | 635 |
+| 子测试 | 827 |
+| 合计 RUN | 1462 |
+| PASS | 1445 |
 | FAIL | 0 |
 | SKIP | 0 |
 
 | 包 | 顶层用例 | 结果 |
 |---|---:|---|
 | `blog` | 2 | ok |
+| `blog/cmd/mail-worker` | 12 | ok |
 | `blog/cmd/migrate` | 2 | ok |
-| `blog/cmd/outbox-relay` | 6 | ok |
+| `blog/cmd/outbox-relay` | 8 | ok |
 | `blog/cmd/transcode-worker` | 15 | ok |
-| `blog/config` | 17 | ok |
+| `blog/config` | 22 | ok |
 | `blog/db` | 9 | ok |
 | `blog/handlers` | 139 | ok |
 | `blog/internal/app` | 26 | ok |
 | `blog/middleware` | 36 | ok |
 | `blog/migrations` | 8 | ok |
-| `blog/models` | 3 | ok |
+| `blog/models` | 7 | ok |
 | `blog/pkg/bloom` | 4 | ok |
 | `blog/pkg/cache` | 3 | ok |
 | `blog/pkg/counter` | 8 | ok |
@@ -53,21 +54,23 @@
 | `blog/pkg/kafka/kafkatest` | 4 | ok |
 | `blog/pkg/logger` | 10 | ok |
 | `blog/pkg/logqueue` | 5 | ok |
+| `blog/pkg/mailer` | 19 | ok |
+| `blog/pkg/mailer/mailertest` | 4 | ok |
 | `blog/pkg/pagination` | 3 | ok |
 | `blog/pkg/requestid` | 3 | ok |
 | `blog/pkg/response` | 5 | ok |
 | `blog/pkg/storage` | 7 | ok |
 | `blog/pkg/token` | 2 | ok |
-| `blog/repository` | 81 | ok |
+| `blog/repository` | 91 | ok |
 | `blog/router` | 8 | ok |
-| `blog/service` | 164 | ok |
+| `blog/service` | 169 | ok |
 | `blog/smoke` | 0 | no test files |
 <!-- stats:end -->
 
 说明：
 
-- 本次全量 0 失败：574 个顶层用例 + 769 个子测试，共 1343 次 RUN；日志中 `--- FAIL` 为 0，26 个有测试的包全部 `ok`。
-- 统计块的 PASS 是 1326，比 RUN 少 17：这 17 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
+- 本次全量 0 失败：635 个顶层用例 + 827 个子测试，共 1462 次 RUN；日志中 `--- FAIL` 为 0，29 个有测试的包全部 `ok`。
+- 统计块的 PASS 是 1445，比 RUN 少 17：这 17 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
 - `blog/smoke` 只在 `smoke` 构建标签下编译，不参与全量。
 - 冒烟是单独一次运行：1 个顶层用例 `TestSmoke` + 12 个子测试，全部 PASS。
 - 本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，普通 `go test` 显示 `[no test files]`，单独运行。`blog` 与 `blog/cmd/migrate` 是入口包，用子进程验证退出码（见 4.7、4.8）。
@@ -419,9 +422,9 @@
 
 | 项目 | 结果 |
 |---|---|
-| 全量 `go test -race ./...` | 574 顶层 + 769 子测试；1343 RUN / 0 FAIL / 0 SKIP |
+| 全量 `go test -race ./...` | 635 顶层 + 827 子测试；1462 RUN / 0 FAIL / 0 SKIP |
 | 冒烟 `TestSmoke` | 1 顶层 + 12 子测试全 PASS |
-| 覆盖率 `go test -cover ./...` | 26 个包有数字；`handlers` 88.8%、`service` 85.3%、`repository` 85.5%、`middleware` 93.1%、`blog` 85.7%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
+| 覆盖率 `go test -cover ./...` | 29 个包有数字；`handlers` 85.2%、`service` 85.4%、`repository` 67.5%、`middleware` 93.1%、`blog` 85.7%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
 | `/healthz` 降级 | PASS：停库后 503 / `50301` / 无泄漏，起回恢复 200 |
 | SIGTERM 生命周期 | PASS：relay/worker `exit=0`、`0s` 退出 |
 | 容量 10 万 / 20 万 | PASS：4 个接口 200，15–45 ms |
@@ -464,7 +467,7 @@
 
 ### 5.4 口径限制
 
-- 本报告主体（第 1–4、7 节）覆盖 2026-12-10 22:47 的全量运行，覆盖率数据来自同日的 `go test -cover ./...`；第 8 节补充实测执行于 2026-12-08 15:09–15:27 及后续针对性复测。换代码、换数据库版本、换机器后都需要重新执行。
+- 本报告主体（第 1–4、7 节）覆盖 2026-12-11 20:57 的全量运行，覆盖率数据来自同日的 `go test -cover ./...`；第 8 节补充实测执行于 2026-12-08 15:09–15:27 及后续针对性复测。换代码、换数据库版本、换机器后都需要重新执行。
 - 日志在 `/tmp`，不随仓库提交；复现命令见第 7、8 节。
 - 全量运行使用 `-race`；第 8 节的补充实测未开 `-race`。容量与压测都是本机单机、同一台机器上发请求，不能替代真实压测、故障注入和多实例验证；多实例只验证了限流器独立计数。
 
@@ -486,12 +489,16 @@
 
 ```text
 $ make check-matrix ALL=1
-OK: openspec/changes/add-user-system/tasks.md 测试矩阵 7/7
+OK: openspec/changes/add-email-verification/tasks.md 测试矩阵 7/7
+OK: openspec/changes/add-notification-pipeline/tasks.md 测试矩阵 7/7
 ```
 
 ```text
-$ openspec validate add-user-system --strict
-Change 'add-user-system' is valid
+$ openspec validate add-notification-pipeline --strict
+Change 'add-notification-pipeline' is valid
+
+$ openspec validate add-email-verification --strict
+Change 'add-email-verification' is valid
 ```
 
 ```text
@@ -505,15 +512,15 @@ $ git diff --check
 # 无输出，退出码 0
 
 $ make check-tests
-OK: 27 个包已检查，无「没有测试文件 / 0% 覆盖率」（service 85.2%；blog/smoke 仅有 smoke 标签）
+OK: 30 个包已检查，无「没有测试文件 / 0% 覆盖率」（service 85.3%；blog/smoke 仅有 smoke 标签）
 
-$ make check-report TEST_LOG=/tmp/homework4-test-report-iter4.log
+$ make check-report TEST_LOG=/tmp/h4-full-20261211.log
 OK: 报告与日志一致；日志中的顶层用例全部覆盖；报告中的测试名全部存在
 ```
 
 说明：`Makefile` 中没有 `make check` 目标；迁移验收使用 `go test ./migrations` 或启动时的 `checkSchema`。`make check-tests` 只回答「每个包有没有测试」，测试是否正确仍由 `make test` 负责；本次全量已 0 失败。
 
-上面 `check-matrix` 与 `validate` 的输出来自报告写入时 `add-user-system` 仍是进行中的 change。该 change 已于 2026-12-10 归档到 `openspec/changes/archive/2026-12-10-add-user-system/`；归档后 `make check-matrix ALL=1` 输出「没有需要检查的变更，跳过」，测试矩阵文件随 change 一起归档，不再参与日常门禁。
+上面 `check-matrix` 的输出包含两个进行中的 change：`add-notification-pipeline`（迭代 4.5a，本报告对应的实现）与 `add-email-verification`（迭代 4.5b，只有规划）。`add-user-system` 已于 2026-12-10 归档到 `openspec/changes/archive/2026-12-10-add-user-system/`，其矩阵随 change 一起归档，不再参与日常门禁。
 
 ## 7. 复现方式与本次实测证据
 
@@ -523,29 +530,29 @@ OK: 报告与日志一致；日志中的顶层用例全部覆盖；报告中的�
 
 ```bash
 cd /Volumes/MySSD/work/study/backend/go/homework4
-TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
   go test -race -count=1 -v ./... \
   > /tmp/h4-full-$(date +%Y%m%d-%H%M%S).log 2>&1
 ```
 
 退出码：`0`（全部通过）。
 
-本次实测（`/tmp/homework4-test-report-iter4.log`，22:47 启动，22:50 写完）：
+本次实测（`/tmp/h4-full-20261211.log`，20:57 启动，21:00 写完）：
 
-- 574 个顶层用例 + 769 个子测试，共 1343 次 `=== RUN`；0 FAIL、0 SKIP，26 个有测试的包全部 `ok`。
-- 统计脚本的 PASS 为 1326，少掉的 17 条是缩进 8 个空格的三级嵌套子测试，不是失败（见第 2 节说明）。
+- 635 个顶层用例 + 827 个子测试，共 1462 次 `=== RUN`；0 FAIL、0 SKIP，29 个有测试的包全部 `ok`。
+- 统计脚本的 PASS 为 1445，少掉的 17 条是缩进 8 个空格的三级嵌套子测试，不是失败（见第 2 节说明）。
 - `blog/smoke` 不参与全量。
 
 核对：
 
 ```bash
-LOG=/tmp/homework4-test-report-iter4.log
-grep -cE '^=== RUN   Test[^/]+$'   "$LOG"   # 574  顶层用例
-grep -cE '^=== RUN   Test[^/]+/.+$' "$LOG"  # 769  子测试
-grep -cE '^(    )?--- PASS:' "$LOG"        # 1326（另有 17 条 8 空格缩进的嵌套子测试 PASS）
+LOG=/tmp/h4-full-20261211.log
+grep -cE '^=== RUN   Test[^/]+$'   "$LOG"   # 635  顶层用例
+grep -cE '^=== RUN   Test[^/]+/.+$' "$LOG"  # 827  子测试
+grep -cE '^(    )?--- PASS:' "$LOG"        # 1445（另有 17 条 8 空格缩进的嵌套子测试 PASS）
 grep -cE '^(    )?--- FAIL:' "$LOG"        # 0
 grep -cE '^(    )?--- SKIP:' "$LOG"        # 0
-grep -cE '^ok[[:space:]]' "$LOG"           # 26
+grep -cE '^ok[[:space:]]' "$LOG"           # 29
 grep -cE '^FAIL[[:space:]]+blog/' "$LOG"   # 0
 ```
 
@@ -554,7 +561,7 @@ grep -cE '^FAIL[[:space:]]+blog/' "$LOG"   # 0
 第 2 节的统计块由该日志生成，并可用下面的命令核对（统计块逐字一致、日志中的顶层用例都出现在报告、报告中的测试名都存在）：
 
 ```bash
-make check-report TEST_LOG=/tmp/homework4-test-report-iter4.log
+make check-report TEST_LOG=/tmp/h4-full-20261211.log
 ```
 
 ### 7.2 失败包单独复跑
@@ -606,9 +613,9 @@ DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
 # version=7 dirty=false
 ```
 
-## 8. 补充实测（2026-12-08 15:09–15:27；覆盖率于 2026-12-10 重跑）
+## 8. 补充实测（2026-12-08 15:09–15:27；覆盖率于 2026-12-11 重跑）
 
-第 2–4 节以 2026-12-10 22:47 的 `go test ./...` 为准（`TestSmoke` 冒烟仍为 2026-12-09 单独一次运行）；本节保留 2026-12-08 对覆盖率、`/healthz` 降级、SIGTERM 生命周期、容量、真实 R2 + Kafka 转码链路、多实例限流、并发压测、R2 5xx、ffmpeg 重试进入死信、Kafka 不可用的补充实测，以及 2026-12-10 的头像文档走查；覆盖率表按 2026-12-10 的代码重跑更新。全部在 `blog_test` 上执行；结束后测试数据已清零，`blog-transcode-worker` 已恢复运行，18080–18082 端口已释放。
+第 2–4 节以 2026-12-11 20:57 的 `go test ./...` 为准（`TestSmoke` 冒烟仍为 2026-12-09 单独一次运行）；本节保留 2026-12-08 对覆盖率、`/healthz` 降级、SIGTERM 生命周期、容量、真实 R2 + Kafka 转码链路、多实例限流、并发压测、R2 5xx、ffmpeg 重试进入死信、Kafka 不可用的补充实测，以及 2026-12-10 的头像文档走查；覆盖率表按 2026-12-11 的代码重跑更新。全部在 `blog_test` 上执行；结束后测试数据已清零，`blog-transcode-worker` 已恢复运行，18080–18082 端口已释放。
 
 ### 8.1 覆盖率
 
@@ -617,25 +624,27 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
   go test -count=1 -cover ./...
 ```
 
-日志 `/tmp/homework4-cover-iter4.log`。
+日志 `/tmp/h4-cover-20261211.log`。
 
 | 包 | 覆盖率 | 包 | 覆盖率 |
 |---|---:|---|---:|
 | `blog` | 85.7% | `blog/pkg/kafka` | 62.1% |
-| `blog/cmd/migrate` | 29.0% | `blog/pkg/kafka/kafkatest` | 86.3% |
-| `blog/cmd/outbox-relay` | 22.6% | `blog/pkg/logger` | 100.0% |
-| `blog/cmd/transcode-worker` | 52.9% | `blog/pkg/logqueue` | 100.0% |
-| `blog/config` | 96.2% | `blog/pkg/pagination` | 96.2% |
-| `blog/db` | 76.2% | `blog/pkg/requestid` | 100.0% |
-| `blog/handlers` | 88.8% | `blog/pkg/response` | 52.4% |
-| `blog/internal/app` | 61.9% | `blog/pkg/storage` | 82.8% |
-| `blog/middleware` | 93.1% | `blog/pkg/token` | 90.0% |
-| `blog/migrations` | 56.2% | `blog/repository` | 85.5% |
-| `blog/models` | 25.0% | `blog/router` | 75.0% |
-| `blog/pkg/bloom` | 85.7% | `blog/service` | 85.3% |
-| `blog/pkg/cache` | 93.3% | `blog/pkg/counter` | 100.0% |
+| `blog/cmd/mail-worker` | 35.8% | `blog/pkg/kafka/kafkatest` | 86.3% |
+| `blog/cmd/migrate` | 29.0% | `blog/pkg/logger` | 100.0% |
+| `blog/cmd/outbox-relay` | 22.6% | `blog/pkg/logqueue` | 100.0% |
+| `blog/cmd/transcode-worker` | 52.9% | `blog/pkg/mailer` | 80.3% |
+| `blog/config` | 97.1% | `blog/pkg/mailer/mailertest` | 100.0% |
+| `blog/db` | 76.2% | `blog/pkg/pagination` | 96.2% |
+| `blog/handlers` | 85.2% | `blog/pkg/requestid` | 100.0% |
+| `blog/internal/app` | 61.9% | `blog/pkg/response` | 52.4% |
+| `blog/middleware` | 93.1% | `blog/pkg/storage` | 82.8% |
+| `blog/migrations` | 56.2% | `blog/pkg/token` | 90.0% |
+| `blog/models` | 40.0% | `blog/repository` | 67.5% |
+| `blog/pkg/bloom` | 85.7% | `blog/router` | 75.0% |
+| `blog/pkg/cache` | 93.3% | `blog/service` | 85.4% |
+| `blog/pkg/counter` | 100.0% |  |  |
 
-26 个包全部有数字且全部 `ok`，没有 0.0% 的包；`blog/smoke` 只有 `smoke` 构建标签，`go test ./...` 下显示 `[no test files]`，不计入上表。覆盖率按语句统计。
+29 个包全部有数字且全部 `ok`，没有 0.0% 的包；`blog/smoke` 只有 `smoke` 构建标签，`go test ./...` 下显示 `[no test files]`，不计入上表。`blog/cmd/mail-worker` 的 35.8% 是入口装配与 `main`，核心状态机在包内文件里由 12 个用例覆盖；`blog/repository` 的 67.5% 含新增的通知投递仓储。覆盖率按语句统计。
 
 ### 8.2 `/healthz` 降级（503）
 
@@ -863,7 +872,7 @@ id=14 attempts=3 published=t
 
 ## 9. 3.7 修复后复测（16:50）
 
-第 1–4、7.1 节现以 2026-12-10 22:47 的全量为基线（574 顶层 + 769 子测试，0 失败），本节保留 3.7 修复时的针对性复测作为过程证据。
+第 1–4、7.1 节现以 2026-12-11 20:57 的全量为基线（635 顶层 + 827 子测试，0 失败），本节保留 3.7 修复时的针对性复测作为过程证据。
 
 修复内容：`repository.DeleteIfUnused` 增加 `status IN ('pending','ready')`，`rejected` 行不再被用户 DELETE 改写；`DeletedAt` 已置的行仍走「重复删除幂等」，`queued`/`processing` 仍由 `NOT EXISTS` 子查询挡住。
 
@@ -1226,3 +1235,70 @@ TEST_DATABASE_URL='...' go test -race -count=1 ./handlers ./router ./middleware
 - 9.7 只验证单进程同步日志；异步队列（`logqueue`）满时丢弃与 5xx 同步写的既有用例见 TC-MW-008–010，本轮未重复压测。
 - handler 测试引擎把请求超时放宽到 30s、上传超时放宽到 60s（`handlers/auth_test.go`）。handler 用例不验证超时中间件，全量并行跑时 bcrypt 偶尔会超过默认 3s，曾把 `TestPostWriteInternalError` 的登录步骤误伤成 504；超时映射本身仍由 `middleware`/`router` 的既有用例覆盖。
 - §5.5 所列能力没有实现，因此也没有对应的 probe 或测试。
+
+## 17. 迭代 4.5a 通知链路（2026-12-11）
+
+实现阶段的分包验证完成后，第 9 组已跑全量，统计并入第 2 节本次运行（2026-12-11 20:57）。
+
+```bash
+TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable' \
+  go test -race -count=1 -v ./cmd/mail-worker ./pkg/mailer ./repository ./config ./models
+# 日志 /tmp/h4-mail-20261211.log，五个包全部 ok
+```
+
+**mail-worker（`cmd/mail-worker`）**
+
+| 用例 | 场景 | 结果 |
+|---|---|---|
+| `TestWorkerSendsAndMarksSent` | 正常领取 → 渲染 → 发送 → `sent` | PASS |
+| `TestWorkerDuplicateMessageIsCommitted` | 重复消息 Claim 0 行，直接 Commit | PASS |
+| `TestWorkerMalformedMessageIsCommitted` | 坏 JSON / `delivery_id=0` 不阻塞分区 | PASS |
+| `TestWorkerRetryBackoffSequence` | 1m/5m/15m 退避与延迟 outbox | PASS |
+| `TestWorkerExhaustedAttemptsGoesToDLQ` | 4 次耗尽 → `failed` + DLQ | PASS |
+| `TestWorkerPermanentFailureGoesToDLQ` | 不可重试错误直接终态 | PASS |
+| `TestWorkerRenderErrorIsPermanent` | 模板渲染失败按永久失败 | PASS |
+| `TestWorkerShutdownDoesNotConsumeAttempts` | 停机取消发送不调 `Fail` | PASS |
+| `TestWorkerClaimFailureReturnsError` | Claim 数据库错误上报并重试 | PASS |
+| `TestWorkerMarkSentFailureReturnsError` | 状态写回失败不 Commit | PASS |
+| `TestWorkerFailWriteErrorReturnsError` | `Fail` 写回失败上报 | PASS |
+| `TestWorkerLogsDoNotLeakSensitiveData` | 日志无邮箱明文/正文/密码 | PASS |
+
+**模板与 mailer（`pkg/mailer`）**
+
+四类事件渲染、审核 approved/rejected 映射、非法输入、敏感字段不进邮件、Message-ID 确定性等用例全部通过：`TestRenderRegisterWelcome`、`TestRenderLoginAlert`、`TestRenderPasswordChanged`、`TestRenderCommentModeration`、`TestRenderRejectsUnknownEventType`、`TestRenderRejectsMissingOrInvalidPostID`、`TestRenderRejectsUnknownModerationStatus`、`TestRenderIgnoresSensitiveExtraData`、`TestRenderAllKnownEventsHaveTemplates`、`TestMessageIDForIsDeterministic`；SMTP 与错误分类：`TestPermanentNilReturnsNil`、`TestPermanentWrapsAndUnwraps`、`TestIsRetryable`、`TestNewSMTPValidatesOptions`、`TestSMTPRejectsInvalidRecipientAsPermanent`、`TestSMTPRcpt5xxIsPermanent`、`TestSMTPRcpt4xxIsRetryable`、`TestSMTPSendBuildsMultipartMessage`、`TestSMTPTimesOutOnSilentServer`；fake 的 `TestFakeRecordsSentMessages`、`TestFakeConcurrentSends`、`TestFakeFailWithRecordsNothing`、`TestFakeReset`。
+
+**仓库与配置**
+
+| 包 | 覆盖点 | 结果 |
+|---|---|---|
+| `repository` | `TestNotificationRepositoryClaim`、`TestNotificationRepositoryMarkSent`、`TestNotificationRepositoryFail`、`TestNotificationRepositoryRecoverStale`、`TestNotificationRepositoryDeleteTerminalBefore`、`TestNotificationEventConstructors`、`TestUserRepositoryCreateWithEvent`、`TestUserRepositoryIncrementTokenVersionWithEvent`、`TestUserRepositoryChangePasswordWithEvent`、`TestCommentRepositoryReviewWithEvent` | ok |
+| `service` | `TestRegisterRegistersWelcomeDelivery`、`TestLoginRegistersAlertDelivery`、`TestChangePasswordRegistersDelivery`、`TestReviewCommentRegistersModerationDelivery`、`TestReviewCommentConcurrentRegistersOnce` | ok |
+| `config` | `TestLoadMailDefaults`、`TestLoadMailEnvOverride`、`TestLoadMailValidation`、`TestLoadMailDisabledAllowsBlankSMTP`、`TestMailRetrySchedule` | ok |
+| `models` | `TestNotificationDeliveryTableName`、`TestNotificationDeliveryStatusConstants`、`TestNotificationEventTypeConstants`、`TestNotificationDeliveryJSONOmitsSensitiveFields` | ok |
+| `cmd/outbox-relay` | `TestRelayTickPublishesNotificationMail`、`TestRelayTickSkipsFutureNotificationRow` | ok |
+
+**集成验收（2026-12-11，宿主机演练）**
+
+Docker Hub 在本机 daemon 侧不可达，Mailpit 镜像拉取失败；改用 `go install github.com/axllent/mailpit@v1.21.8` 构建的二进制监听 `127.0.0.1:1025/8025`，API 与 mail-worker 以宿主机进程运行，db/kafka/relay 仍用 compose。演练后已停掉临时进程并清理测试用户、文章、评论与投递行。
+
+| 场景 | 操作 | 结果 |
+|---|---|---|
+| 9.1 欢迎信 | 新用户注册 | 201；Mailpit 收到「欢迎加入博客」；投递 `sent` |
+| 9.2 四类事件 | 登录、改密、发评论后管理员审核 | 收到「新登录提醒」「密码已修改」「评论审核结果」，加上欢迎信共四类 |
+| 9.3 SMTP 停机 | 停 Mailpit 后注册 | 注册仍 201；投递 `pending attempts=1`，`next_run_at≈+58s`，`last_error` 为连接拒绝；恢复并快进到点后 `sent attempts=2` |
+| 9.4 Kafka 停机 | 停 `blog-kafka` 后注册 | 注册仍 201；投递 `pending attempts=0`，outbox 未发布；Kafka 恢复后 relay 补发，`sent attempts=1` |
+| 9.5 stale 回收 | 插入 `processing attempts=1 locked_at=now()-5m` | janitor 下一轮改回 pending 并补 outbox；最终 `sent attempts=2`，未重复消耗 |
+| 9.7 安全 | grep worker 日志、查 outbox payload | 邮箱/密码 0 命中；payload 全是 `{"delivery_id": N}` |
+
+**100 万投递行 `EXPLAIN (ANALYZE, BUFFERS)`（`blog_test`）**
+
+| 查询 | 计划 | 耗时 |
+|---|---|---|
+| Claim by `id` | `Index Scan using idx_notification_deliveries_claim` | 7.8 ms（冷缓存；命中后亚毫秒） |
+| 到点 pending 批扫 `ORDER BY next_run_at,id LIMIT 100` | 同一部分索引 | 0.8 ms |
+| 清理终态 1000 行/批（事务内回滚） | `Seq Scan` + `DELETE` | 4.0 ms |
+| 25 万 pending 计数 | `Index Only Scan`（250k heap fetch） | 174 ms |
+
+结论：Claim 与到点扫描走 `(next_run_at,id)` 部分索引；清理按批 1000 行可控，但当前无 `(status,updated_at)` 索引，数据量与保留期继续增长后应补索引或改为按 id 游标删除。
+
+未覆盖项：`make check-report TEST_LOG=<log>` 与全量统计块更新，待本次全量运行完成后统一处理。

@@ -1003,3 +1003,203 @@ jwt_secret: "`+devJWTSecret+`"
 		})
 	}
 }
+
+func TestLoadMailDefaults(t *testing.T) {
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+
+	if !cfg.MailEnabled {
+		t.Fatal("MailEnabled = false，期望默认开启")
+	}
+	if cfg.KafkaMailTopic != "notification.email" || cfg.KafkaMailDLQTopic != "notification.email.dlq" {
+		t.Fatalf("mail topic = %q/%q", cfg.KafkaMailTopic, cfg.KafkaMailDLQTopic)
+	}
+	if cfg.KafkaMailConsumerGroup != "mail-workers" {
+		t.Fatalf("mail consumer group = %q", cfg.KafkaMailConsumerGroup)
+	}
+	if cfg.MailWorkers != 2 || cfg.MailMaxAttempts != 4 {
+		t.Fatalf("mail workers/attempts = %d/%d，期望 2/4", cfg.MailWorkers, cfg.MailMaxAttempts)
+	}
+	if cfg.MailRetryBackoff != "1m,5m,15m" {
+		t.Fatalf("mail backoff = %q", cfg.MailRetryBackoff)
+	}
+	if cfg.MailSendTimeout != 10*time.Second || cfg.MailStaleLock != 2*time.Minute {
+		t.Fatalf("send/stale = %s/%s，期望 10s/2m", cfg.MailSendTimeout, cfg.MailStaleLock)
+	}
+	if cfg.MailShutdownTimeout != 15*time.Second || cfg.MailRetention != 720*time.Hour {
+		t.Fatalf("shutdown/retention = %s/%s，期望 15s/720h",
+			cfg.MailShutdownTimeout, cfg.MailRetention)
+	}
+	if cfg.SMTPHost != "localhost" || cfg.SMTPPort != 1025 {
+		t.Fatalf("smtp address = %s:%d，期望 localhost:1025", cfg.SMTPHost, cfg.SMTPPort)
+	}
+	if cfg.SMTPFrom != "no-reply@blog.local" || cfg.SMTPFromName != "博客" {
+		t.Fatalf("smtp from = %q/%q", cfg.SMTPFrom, cfg.SMTPFromName)
+	}
+	if cfg.SMTPTLSMode != "none" {
+		t.Fatalf("smtp tls mode = %q，期望 none", cfg.SMTPTLSMode)
+	}
+}
+
+func TestLoadMailEnvOverride(t *testing.T) {
+	t.Setenv("MAIL_ENABLED", "false")
+	t.Setenv("KAFKA_MAIL_TOPIC", "test.mail")
+	t.Setenv("KAFKA_MAIL_DLQ_TOPIC", "test.mail.dlq")
+	t.Setenv("KAFKA_MAIL_CONSUMER_GROUP", "test-mail-workers")
+	t.Setenv("MAIL_WORKERS", "3")
+	t.Setenv("MAIL_MAX_ATTEMPTS", "5")
+	t.Setenv("MAIL_RETRY_BACKOFF", "2m,10m")
+	t.Setenv("MAIL_SEND_TIMEOUT", "5s")
+	t.Setenv("MAIL_STALE_LOCK", "5m")
+	t.Setenv("MAIL_SHUTDOWN_TIMEOUT", "20s")
+	t.Setenv("MAIL_RETENTION", "48h")
+	t.Setenv("SMTP_HOST", "mailpit")
+	t.Setenv("SMTP_PORT", "2525")
+	t.Setenv("SMTP_USERNAME", "user")
+	t.Setenv("SMTP_PASSWORD", "secret")
+	t.Setenv("SMTP_FROM", "noreply@example.com")
+	t.Setenv("SMTP_FROM_NAME", "Test Blog")
+	t.Setenv("SMTP_TLS_MODE", "starttls")
+
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+
+	if cfg.MailEnabled {
+		t.Fatal("MailEnabled = true，期望被环境变量覆盖为 false")
+	}
+	if cfg.KafkaMailTopic != "test.mail" || cfg.KafkaMailDLQTopic != "test.mail.dlq" {
+		t.Fatalf("mail topic = %q/%q", cfg.KafkaMailTopic, cfg.KafkaMailDLQTopic)
+	}
+	if cfg.KafkaMailConsumerGroup != "test-mail-workers" {
+		t.Fatalf("mail consumer group = %q", cfg.KafkaMailConsumerGroup)
+	}
+	if cfg.MailWorkers != 3 || cfg.MailMaxAttempts != 5 {
+		t.Fatalf("mail workers/attempts = %d/%d，期望 3/5", cfg.MailWorkers, cfg.MailMaxAttempts)
+	}
+	if cfg.MailRetryBackoff != "2m,10m" {
+		t.Fatalf("mail backoff = %q", cfg.MailRetryBackoff)
+	}
+	if cfg.MailSendTimeout != 5*time.Second || cfg.MailStaleLock != 5*time.Minute {
+		t.Fatalf("send/stale = %s/%s，期望 5s/5m", cfg.MailSendTimeout, cfg.MailStaleLock)
+	}
+	if cfg.MailShutdownTimeout != 20*time.Second || cfg.MailRetention != 48*time.Hour {
+		t.Fatalf("shutdown/retention = %s/%s，期望 20s/48h",
+			cfg.MailShutdownTimeout, cfg.MailRetention)
+	}
+	if cfg.SMTPHost != "mailpit" || cfg.SMTPPort != 2525 {
+		t.Fatalf("smtp address = %s:%d，期望 mailpit:2525", cfg.SMTPHost, cfg.SMTPPort)
+	}
+	if cfg.SMTPUsername != "user" || cfg.SMTPPassword != "secret" {
+		t.Fatal("smtp 凭据没有被环境变量覆盖")
+	}
+	if cfg.SMTPFrom != "noreply@example.com" || cfg.SMTPFromName != "Test Blog" {
+		t.Fatalf("smtp from = %q/%q", cfg.SMTPFrom, cfg.SMTPFromName)
+	}
+	if cfg.SMTPTLSMode != "starttls" {
+		t.Fatalf("smtp tls mode = %q", cfg.SMTPTLSMode)
+	}
+}
+
+func TestLoadMailValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{"workers 越界", `mail_workers: 0`, "mail_workers"},
+		{"attempts 越界", `mail_max_attempts: 11`, "mail_max_attempts"},
+		{"发送超时越界", `mail_send_timeout: 0s`, "mail_send_timeout"},
+		{"stale 过短", `mail_stale_lock: 5s`, "mail_stale_lock"},
+		{"保留期过短", `mail_retention: 1h`, "mail_retention"},
+		{"topic 为空", `kafka_mail_topic: ""`, "kafka_mail_topic"},
+		{"dlq 为空", `kafka_mail_dlq_topic: ""`, "kafka_mail_dlq_topic"},
+		{"消费组为空", `kafka_mail_consumer_group: ""`, "kafka_mail_consumer_group"},
+		{"退避非法", `mail_retry_backoff: "abc"`, "mail_retry_backoff"},
+		{"端口越界", `smtp_port: 0`, "smtp_port"},
+		{"TLS 模式非法", `smtp_tls_mode: "ssl"`, "smtp_tls_mode"},
+		{"启用但 host 为空", `smtp_host: ""`, "smtp_host"},
+		{"启用但 from 为空", `smtp_from: ""`, "smtp_from"},
+		{"启用但 from 非法", `smtp_from: "not-an-email"`, "smtp_from"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`+tc.body)
+
+			_, err := loadWith(t, "dev", dir)
+			if err == nil {
+				t.Fatalf("期望报错包含 %q，实际加载成功", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("错误信息 = %q，期望包含 %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+// 关闭邮件功能时允许 SMTP 留空：worker 启动后直接退出，不建连接。
+func TestLoadMailDisabledAllowsBlankSMTP(t *testing.T) {
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+mail_enabled: false
+smtp_host: ""
+smtp_from: ""
+`)
+
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("关闭邮件功能时不应报错: %v", err)
+	}
+	if cfg.MailEnabled {
+		t.Fatal("MailEnabled = true")
+	}
+}
+
+func TestMailRetrySchedule(t *testing.T) {
+	cfg := &Config{MailRetryBackoff: "1m, 5m ,15m"}
+	got, err := cfg.MailRetrySchedule()
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	want := []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
+	if len(got) != len(want) {
+		t.Fatalf("间隔数量 = %d，期望 %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("第 %d 个间隔 = %s，期望 %s", i, got[i], want[i])
+		}
+	}
+
+	for _, raw := range []string{"", "abc", "1m,0s"} {
+		if _, err := (&Config{MailRetryBackoff: raw}).MailRetrySchedule(); err == nil {
+			t.Fatalf("退避 %q 应报错", raw)
+		}
+	}
+}

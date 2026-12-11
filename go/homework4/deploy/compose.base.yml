@@ -107,6 +107,12 @@ services:
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
           --create --if-not-exists \
           --topic video.transcode.dlq --partitions 1 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic notification.email --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic notification.email.dlq --partitions 1 --replication-factor 1
     networks: [internal]
     restart: "no"
 
@@ -190,6 +196,26 @@ services:
     logging: *default-logging
     cpus: 2
     mem_limit: 1g
+
+  # 邮件投递 worker。只连 db/kafka，SMTP 由 runtime.env 的 SMTP_* 指定
+  # （可以是外部 SMTP，也可以是同机自建的 Mailpit，默认不随本文件启动）。
+  mail-worker:
+    image: ${MAIL_WORKER_IMAGE:-ghcr.io/mrbigporter/backend-mail-worker}:${IMAGE_TAG:-latest}
+    profiles: ["full"]
+    env_file:
+      - path: runtime.env
+        required: false
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks: [internal, egress]
+    restart: unless-stopped
+    stop_grace_period: 40s
+    logging: *default-logging
+    cpus: 0.5
+    mem_limit: 256m
 
 networks:
   # 数据服务只在这里，不接触外网。

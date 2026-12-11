@@ -113,6 +113,29 @@ type Config struct {
 	TranscodeMaxHeight       int           `mapstructure:"transcode_max_height"`
 	TranscodeFFmpegThreads   int           `mapstructure:"transcode_ffmpeg_threads"`
 	TranscodeRetryBackoff    string        `mapstructure:"transcode_retry_backoff"` // 逗号分隔，如 "1m,5m,15m"
+
+	// 通知邮件链路：API 在业务事务里写投递 + outbox，relay 发 Kafka，
+	// mail-worker 消费后发 SMTP。API 进程不读 smtp_*。
+	MailEnabled            bool          `mapstructure:"mail_enabled"`
+	KafkaMailTopic         string        `mapstructure:"kafka_mail_topic"`
+	KafkaMailDLQTopic      string        `mapstructure:"kafka_mail_dlq_topic"`
+	KafkaMailConsumerGroup string        `mapstructure:"kafka_mail_consumer_group"`
+	MailWorkers            int           `mapstructure:"mail_workers"` // consumer 数量，1-8
+	MailMaxAttempts        int           `mapstructure:"mail_max_attempts"`
+	MailRetryBackoff       string        `mapstructure:"mail_retry_backoff"` // 逗号分隔，如 "1m,5m,15m"
+	MailSendTimeout        time.Duration `mapstructure:"mail_send_timeout"`
+	MailStaleLock          time.Duration `mapstructure:"mail_stale_lock"` // processing 超过这么久视为 worker 已死
+	MailShutdownTimeout    time.Duration `mapstructure:"mail_shutdown_timeout"`
+	MailRetention          time.Duration `mapstructure:"mail_retention"` // 终态投递记录保留期
+
+	// SMTP；密码只从环境变量注入，不写进 yaml
+	SMTPHost     string `mapstructure:"smtp_host"`
+	SMTPPort     int    `mapstructure:"smtp_port"`
+	SMTPUsername string `mapstructure:"smtp_username"`
+	SMTPPassword string `mapstructure:"smtp_password"`
+	SMTPFrom     string `mapstructure:"smtp_from"`
+	SMTPFromName string `mapstructure:"smtp_from_name"`
+	SMTPTLSMode  string `mapstructure:"smtp_tls_mode"`
 }
 
 func Load() (*Config, error) {
@@ -232,6 +255,28 @@ func Load() (*Config, error) {
 	v.SetDefault("transcode_ffmpeg_threads", 2)
 	v.SetDefault("transcode_retry_backoff", "1m,5m,15m")
 
+	// 通知邮件：默认连本地 Mailpit（无认证），prod 由环境变量覆盖。
+	// mail_max_attempts 只作为配置契约；当前投递行登记时使用迁移里的默认值 4。
+	v.SetDefault("mail_enabled", true)
+	v.SetDefault("kafka_mail_topic", "notification.email")
+	v.SetDefault("kafka_mail_dlq_topic", "notification.email.dlq")
+	v.SetDefault("kafka_mail_consumer_group", "mail-workers")
+	v.SetDefault("mail_workers", 2)
+	v.SetDefault("mail_max_attempts", 4)
+	v.SetDefault("mail_retry_backoff", "1m,5m,15m")
+	v.SetDefault("mail_send_timeout", "10s")
+	v.SetDefault("mail_stale_lock", "2m")
+	v.SetDefault("mail_shutdown_timeout", "15s")
+	v.SetDefault("mail_retention", "720h")
+
+	v.SetDefault("smtp_host", "localhost")
+	v.SetDefault("smtp_port", 1025)
+	v.SetDefault("smtp_username", "")
+	v.SetDefault("smtp_password", "")
+	v.SetDefault("smtp_from", "no-reply@blog.local")
+	v.SetDefault("smtp_from_name", "博客")
+	v.SetDefault("smtp_tls_mode", "none")
+
 	// 3. 环境变量覆盖：DATABASE_URL 对应 database_url
 	v.AutomaticEnv()
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
@@ -342,6 +387,11 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	// 通知邮件与 SMTP 配置；mail_enabled=false 时只跳过 host/from 必填。
+	if err := cfg.validateMail(); err != nil {
+		return nil, err
+	}
+
 	// prod 的 yaml 里 database_url 是空字符串，会覆盖上面的默认值；
 	// 不注入 DATABASE_URL 时以前要到 db.New 才失败。TrimSpace 兼顾纯空白。
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
@@ -397,6 +447,31 @@ func (c *Config) TranscodeRetrySchedule() ([]time.Duration, error) {
 	}
 	if len(out) == 0 {
 		return nil, errors.New("transcode_retry_backoff 不能为空")
+	}
+	return out, nil
+}
+
+// MailRetrySchedule 把 mail_retry_backoff 解析成重试间隔。
+// 规则同 TranscodeRetrySchedule：第 N 次失败用第 N 个间隔，不够长沿用最后一个。
+func (c *Config) MailRetrySchedule() ([]time.Duration, error) {
+	parts := strings.Split(c.MailRetryBackoff, ",")
+	out := make([]time.Duration, 0, len(parts))
+	for _, p := range parts {
+		s := strings.TrimSpace(p)
+		if s == "" {
+			continue
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return nil, fmt.Errorf("mail_retry_backoff 中的 %q 不是合法时长: %w", s, err)
+		}
+		if d <= 0 {
+			return nil, fmt.Errorf("mail_retry_backoff 必须大于 0，当前 %q", s)
+		}
+		out = append(out, d)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("mail_retry_backoff 不能为空")
 	}
 	return out, nil
 }

@@ -52,3 +52,24 @@ upload_user_quota_bytes: 1073741824 # 每用户原始文件 1 GiB
 # 上传接口按用户限流，独立于公开接口的 IP 限流
 upload_rate_rps: 1
 upload_rate_burst: 10
+
+# 通知邮件：本地 Mailpit 无认证；1025 收信，8025 Web UI
+mail_enabled: true
+kafka_mail_topic: notification.email
+kafka_mail_dlq_topic: notification.email.dlq
+kafka_mail_consumer_group: mail-workers
+mail_workers: 2
+mail_max_attempts: 4
+mail_retry_backoff: "1m,5m,15m"
+mail_send_timeout: 10s
+mail_stale_lock: 2m
+mail_shutdown_timeout: 15s
+mail_retention: 720h
+
+smtp_host: localhost
+smtp_port: 1025
+smtp_username: ""
+smtp_password: ""
+smtp_from: no-reply@blog.local
+smtp_from_name: 博客
+smtp_tls_mode: none

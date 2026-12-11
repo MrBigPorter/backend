@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/mail"
 	"strings"
 	"time"
 )
@@ -140,6 +141,72 @@ func (c *Config) validateTranscode() error {
 
 	if _, err := c.TranscodeRetrySchedule(); err != nil {
 		add(err)
+	}
+
+	return errors.Join(errs...)
+}
+
+// validateMail 集中校验通知邮件与 SMTP 配置。
+// mail_enabled=false 时 worker 不启动，但数值和跨字段关系仍然校验：
+// 打开开关时不应该才发现配置写错。
+func (c *Config) validateMail() error {
+	var errs []error
+	add := func(err error) {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if c.MailWorkers < 1 || c.MailWorkers > 8 {
+		add(fmt.Errorf("mail_workers 必须在 1-8 之间，当前 %d", c.MailWorkers))
+	}
+	if c.MailMaxAttempts < 1 || c.MailMaxAttempts > 10 {
+		add(fmt.Errorf("mail_max_attempts 必须在 1-10 之间，当前 %d", c.MailMaxAttempts))
+	}
+
+	add(checkDurationRange("mail_send_timeout", c.MailSendTimeout, time.Second, 30*time.Second))
+	add(checkDurationRange("mail_stale_lock", c.MailStaleLock, time.Minute, 30*time.Minute))
+	add(checkDurationRange("mail_shutdown_timeout", c.MailShutdownTimeout, 5*time.Second, time.Minute))
+	add(checkDurationRange("mail_retention", c.MailRetention, 24*time.Hour, 365*24*time.Hour))
+
+	// 回收阈值必须大于单封发送超时，否则正常发送中的行会被误判为 stale。
+	if c.MailStaleLock <= c.MailSendTimeout {
+		add(fmt.Errorf("mail_stale_lock 必须大于 mail_send_timeout，当前 %s <= %s",
+			c.MailStaleLock, c.MailSendTimeout))
+	}
+
+	if strings.TrimSpace(c.KafkaMailTopic) == "" {
+		add(errors.New("kafka_mail_topic 不能为空"))
+	}
+	if strings.TrimSpace(c.KafkaMailDLQTopic) == "" {
+		add(errors.New("kafka_mail_dlq_topic 不能为空"))
+	}
+	if strings.TrimSpace(c.KafkaMailConsumerGroup) == "" {
+		add(errors.New("kafka_mail_consumer_group 不能为空"))
+	}
+	if _, err := c.MailRetrySchedule(); err != nil {
+		add(err)
+	}
+
+	if c.SMTPPort < 1 || c.SMTPPort > 65535 {
+		add(fmt.Errorf("smtp_port 必须在 1-65535 之间，当前 %d", c.SMTPPort))
+	}
+	switch c.SMTPTLSMode {
+	case "none", "starttls", "tls":
+	default:
+		add(fmt.Errorf("smtp_tls_mode 只能是 none/starttls/tls，当前 %q", c.SMTPTLSMode))
+	}
+
+	// 只有真正发信时才要求 host/from；关闭邮件功能时允许留空。
+	if c.MailEnabled {
+		if strings.TrimSpace(c.SMTPHost) == "" {
+			add(errors.New("smtp_host 不能为空"))
+		}
+		if strings.TrimSpace(c.SMTPFrom) == "" {
+			add(errors.New("smtp_from 不能为空"))
+		} else if _, err := mail.ParseAddress(c.SMTPFrom); err != nil {
+			add(fmt.Errorf("smtp_from 不是合法邮箱地址: %w", err))
+		}
 	}
 
 	return errors.Join(errs...)

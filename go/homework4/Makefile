@@ -1,4 +1,4 @@
-.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix check-tests check-report verify mutation kafka-up kafka-topics worker outbox-relay
+.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix check-tests check-report verify mutation kafka-up kafka-topics worker outbox-relay mail-worker mailpit
 
 N ?= 1
 V ?= 0
@@ -66,7 +66,7 @@ verify: check-matrix check-tests
 mutation:
 	PKG="$(PKG)" TIMEOUT="$(TIMEOUT)" WORKERS="$(WORKERS)" THRESHOLD="$(THRESHOLD)" REPORT_DIR="$(REPORT_DIR)" bash scripts/mutation-check.sh
 
-# 起单节点 Kafka，并同步建好两个业务 topic 再返回。
+# 起单节点 Kafka，并同步建好业务 topic（转码与邮件各一对）再返回。
 kafka-up:
 	docker compose up -d --wait kafka
 	docker compose run --rm kafka-init
@@ -82,3 +82,10 @@ worker:
 
 outbox-relay:
 	docker compose up -d --build outbox-relay
+
+# 邮件链路：Mailpit（收信 UI :8025）+ mail-worker。先 make kafka-up 建好 topic。
+mail-worker:
+	docker compose up -d --build mailpit mail-worker
+
+mailpit:
+	docker compose up -d mailpit

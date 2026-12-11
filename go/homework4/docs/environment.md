@@ -119,6 +119,36 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 - 可信代理：默认 `SetTrustedProxies(nil)`，不信任任何代理；`ClientIP()` 取 TCP 对端地址，`X-Forwarded-For` / `X-Real-IP` 不会被采信。接入 Nginx 等反代后再配置可信 CIDR
 - `.env` 可选：本地临时覆盖时 `set -a; source .env; set +a`；不加载也能跑，yaml 已有默认值
 
+### 3.2 通知邮件（SMTP / Mailpit）
+
+邮件链路配置在 `config.dev.yaml` / `config.prod.yaml` 与 `.env` 中，键名与默认值：
+
+| key | 默认 | 说明 |
+|---|---|---|
+| `MAIL_ENABLED` | `true`（dev）/ `false`（prod yaml） | `false` 时 mail-worker 直接退出，不连 DB/SMTP |
+| `KAFKA_MAIL_TOPIC` | `notification.email` | relay 发布、worker 订阅 |
+| `KAFKA_MAIL_DLQ_TOPIC` | `notification.email.dlq` | 耗尽或永久失败的消息 |
+| `KAFKA_MAIL_CONSUMER_GROUP` | `mail-workers` | 同组多 consumer 分摊分区 |
+| `MAIL_WORKERS` | `2` | consumer 数量，1–8 |
+| `MAIL_MAX_ATTEMPTS` | `4` | 配置契约；投递行登记使用迁移默认值 4 |
+| `MAIL_RETRY_BACKOFF` | `1m,5m,15m` | 第 N 次失败用第 N 个间隔 |
+| `MAIL_SEND_TIMEOUT` | `10s` | 单封邮件发送 deadline，1–30s |
+| `MAIL_STALE_LOCK` | `2m` | `processing` 超过该时长视为 worker 已死 |
+| `MAIL_SHUTDOWN_TIMEOUT` | `15s` | SIGTERM 后等在途邮件的宽限 |
+| `MAIL_RETENTION` | `720h` | `sent`/`failed` 记录保留期，1–365 天 |
+| `SMTP_HOST` | `localhost` | dev 指向 Mailpit；prod 由环境变量注入 |
+| `SMTP_PORT` | `1025`（dev）/ `587`（prod） | 1–65535 |
+| `SMTP_USERNAME` / `SMTP_PASSWORD` | 空 | 只从环境注入，绝不写进 yaml 或日志 |
+| `SMTP_FROM` | `no-reply@blog.local` | 发件地址，必须是合法邮箱 |
+| `SMTP_FROM_NAME` | `博客` | 显示名，按 QEncoding 编码 |
+| `SMTP_TLS_MODE` | `none`（dev）/ `starttls`（prod） | `none` / `starttls` / `tls` |
+
+- 启动校验：`mail_workers` 1–8；`mail_max_attempts` 1–10；发送超时 1–30s；stale lock 1–30m 且大于发送超时；关闭宽限 5s–1m；保留期 1–365 天；topic/消费组非空；退避可解析；SMTP 端口 1–65535、TLS 模式三选一。`mail_enabled=true` 时 `smtp_host`、`smtp_from` 必填，且 `smtp_from` 必须能通过 `mail.ParseAddress`
+- 关闭邮件功能：`mail_enabled=false` 时 worker 在连库、连 SMTP 之前正常退出，进程不会反复重启
+- 本地 Mailpit：`docker compose up -d mailpit mail-worker`；1025 是 SMTP 端口，8025 是 Web UI。Mailpit 无认证、明文，只用于本地
+- 优先级与其它配置一致：环境变量 > yaml。生产只通过环境变量注入 `SMTP_*`，yaml 里保持空值
+- 日志脱敏：只记 `delivery_id/event_type/attempt`；收件邮箱、`template_data`、SMTP 密码绝不进日志
+
 ## 4. Go 模块与依赖
 
 - `go mod init blog`

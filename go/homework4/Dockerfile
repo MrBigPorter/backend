@@ -13,7 +13,8 @@ COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/api . \
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/migrate ./cmd/migrate \
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/outbox-relay ./cmd/outbox-relay \
-    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/transcode-worker ./cmd/transcode-worker
+    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/transcode-worker ./cmd/transcode-worker \
+    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/mail-worker ./cmd/mail-worker
 
 # api：HTTP 服务；同一个镜像里的 migrate 供部署时一次性执行。
 FROM alpine:3.22 AS api
@@ -44,3 +45,12 @@ COPY --from=build /out/transcode-worker ./transcode-worker
 COPY config ./config
 USER nobody
 ENTRYPOINT ["./transcode-worker"]
+
+# mail-worker：只连 PostgreSQL + Kafka + SMTP，不需要 ffmpeg。
+FROM alpine:3.22 AS mail-worker
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates
+WORKDIR /app
+COPY --from=build /out/mail-worker ./mail-worker
+COPY config ./config
+USER nobody
+ENTRYPOINT ["./mail-worker"]

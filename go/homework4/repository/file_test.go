@@ -88,7 +88,9 @@ func mustCreateTranscode(t *testing.T, conn *gorm.DB, fileID uint, status string
 		FileID:      fileID,
 		Status:      status,
 		MaxAttempts: 3,
-		NextRunAt:   time.Now(),
+		// 比当前时间早 1 分钟：ClaimJob 用数据库的 now() 判断 next_run_at <= now()，
+		// 应用进程和 Postgres 的时钟有几毫秒偏差，用 time.Now() 会偶发「还没到点」。
+		NextRunAt: time.Now().Add(-time.Minute),
 	}
 	if err := conn.Create(job).Error; err != nil {
 		t.Fatalf("创建转码任务失败: %v", err)

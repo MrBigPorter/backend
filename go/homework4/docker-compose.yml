@@ -64,7 +64,25 @@ services:
       start_period: 20s
     restart: unless-stopped
 
-  # 一次性建 topic；只建转码任务与死信，不预建邮件/日志 topic。
+  # 本地收信服务器：SMTP 1025，Web UI http://localhost:8025。
+  mailpit:
+    image: axllent/mailpit:v1.21.8
+    container_name: blog-mailpit
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    environment:
+      MP_MAX_MESSAGES: 5000
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8025/livez"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # 一次性建 topic；转码与通知各一对（任务 + 死信）。
   kafka-init:
     image: apache/kafka:3.9.1
     container_name: blog-kafka-init
@@ -82,6 +100,12 @@ services:
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
           --create --if-not-exists \
           --topic video.transcode.dlq --partitions 1 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic notification.email --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic notification.email.dlq --partitions 1 --replication-factor 1
     restart: "no"
 
   outbox-relay:
@@ -124,6 +148,29 @@ services:
     # 一个 worker 容器内 2 个 consumer，每个同时只跑一个 ffmpeg。
     cpus: 2
     mem_limit: 1g
+    restart: unless-stopped
+
+  mail-worker:
+    build:
+      context: .
+      target: mail-worker
+    container_name: blog-mail-worker
+    environment:
+      CONFIG_ENV: dev
+      DATABASE_URL: postgres://blog:blog@db:5432/blog?sslmode=disable
+      KAFKA_BROKERS: kafka:9092
+      # dev 配置默认指向 localhost，容器里要改回服务名。
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      SMTP_TLS_MODE: none
+      SMTP_FROM: no-reply@blog.local
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:

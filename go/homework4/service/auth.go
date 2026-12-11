@@ -62,7 +62,10 @@ func (s *AuthService) Register(ctx context.Context, username, email, password st
 
 		// 昵称默认等于用户名；用户之后可以通过资料接口改。
 		user = models.User{Username: username, Nickname: username, Email: email, Password: string(hash), Role: models.RoleUser}
-		if err := s.users.Create(ctx, &user); err != nil {
+		// 用户与欢迎投递同事务：投递登记失败会连用户一起回滚，不会出现「注册成功但没信」。
+		if err := s.users.CreateWithEvent(ctx, &user, func(userID uint) repository.NotificationEvent {
+			return repository.NewRegisterWelcomeEvent(userID, email, username)
+		}); err != nil {
 			// 并发注册时唯一索引会兜底，这里把约束错误翻译成业务错误。
 			return nil, mapUniqueViolation(err)
 		}
@@ -138,7 +141,11 @@ func (s *AuthService) Login(ctx context.Context, account, password string) (*Log
 	}
 
 	// 原子自增并取回新版本号；每成功登录一次，旧 token 就失效。
-	newVersion, err := s.users.IncrementTokenVersion(ctx, existing.ID)
+	// 登录提醒与自增同事务：登记失败则自增回滚，接口返回 500。
+	// JWT 在事务提交后才签发，邮件晚到不影响本次登录结果。
+	newVersion, err := s.users.IncrementTokenVersionWithEvent(ctx, existing.ID, func(version uint) repository.NotificationEvent {
+		return repository.NewLoginAlertEvent(existing.ID, existing.Email)
+	})
 	if errors.Is(err, repository.ErrNotFound) {
 		// 更新时用户已被删除，按凭据错误处理。
 		return nil, ErrInvalidCredentials
@@ -231,7 +238,10 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uint, oldPasswo
 
 	// 条件更新：WHERE 里带旧哈希，两个并发改密请求最多只有一个能命中。
 	// password、token_version、password_updated_at 在同一条 UPDATE 里更新，避免半成功。
-	rows, err := s.users.ChangePassword(ctx, userID, current.Password, string(hash))
+	// 改密通知也在这个事务里登记；登记失败则密码保持原样。
+	rows, err := s.users.ChangePasswordWithEvent(ctx, userID, current.Password, string(hash), func(newVersion uint) repository.NotificationEvent {
+		return repository.NewPasswordChangedEvent(userID, current.Email, newVersion)
+	})
 	if err != nil {
 		return err
 	}

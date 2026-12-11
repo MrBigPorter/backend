@@ -148,7 +148,12 @@ func (s *CommentService) ReviewComment(ctx context.Context, commentID uint, stat
 	if status != models.CommentStatusApproved && status != models.CommentStatusRejected {
 		return nil, ErrInvalidInput
 	}
-	rows, err := s.comments.Review(ctx, commentID, models.CommentStatusPending, status)
+	// 条件更新与审核结果通知在同一事务里完成：
+	// 命中 1 行才登记投递，未命中（404/409）不产生任何通知。
+	rows, err := s.comments.ReviewWithEvent(ctx, commentID, models.CommentStatusPending, status,
+		func(comment models.Comment, email string) repository.NotificationEvent {
+			return repository.NewCommentModerationEvent(comment.ID, comment.UserID, email, comment.PostID, comment.Status)
+		})
 	if err != nil {
 		return nil, fmt.Errorf("review comment: %w", err)
 	}
