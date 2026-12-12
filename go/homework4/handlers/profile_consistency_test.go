@@ -50,6 +50,18 @@ func (m *memCache) Del(_ context.Context, key string) error {
 	return nil
 }
 
+// SetNX 只在 key 不存在时写入；测试替身忽略 TTL。
+func (m *memCache) SetNX(_ context.Context, key string, value []byte, _ time.Duration) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.data[key]; ok {
+		return false, nil
+	}
+	m.data[key] = append([]byte(nil), value...)
+	m.sets++
+	return true, nil
+}
+
 func (m *memCache) Close() error { return nil }
 
 func (m *memCache) has(key string) bool {

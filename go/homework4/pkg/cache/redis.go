@@ -55,6 +55,12 @@ func (r *Redis) Set(ctx context.Context, key string, value []byte, ttl time.Dura
 	return r.client.Set(ctx, key, value, ttl).Err()
 }
 
+// SetNX 只在 key 不存在时写入，SET key value NX EX ttl 一条命令完成「判断+占位」。
+// 用于重发冷却：返回 true 表示本次抢到，false 表示还在冷却期里。
+func (r *Redis) SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
+	return r.client.SetNX(ctx, key, value, ttl).Result()
+}
+
 func (r *Redis) Del(ctx context.Context, key string) error {
 	return r.client.Del(ctx, key).Err()
 }

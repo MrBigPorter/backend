@@ -756,7 +756,54 @@ go run ./cmd/migrate up        # 8，结构恢复
 
 **down 有损**：删除整张投递表，待发与历史邮件记录全部丢失；`users`/`posts`/`comments`/`outbox` 不受影响。生产回滚前先确认没有未发送的投递。
 
-### 3.5 目标态（迭代 1 起逐步落地）
+### 3.5 迭代 4.5b（000009 邮箱验证）迁移
+
+前置：`make migrate-version` 必须是 `version=8 dirty=false`，且 `notification_deliveries` 表已存在。000009 给 `users` 加 `email_verified_at`（存量回填 `now()`）、新建 `email_verification_tokens` 与三个索引；不改投递表，没有 `CONCURRENTLY`。
+
+**空库演练**
+
+```bash
+psql 'postgres://blog:blog@localhost:5433/postgres?sslmode=disable' \
+  -c 'CREATE DATABASE blog_mig009'
+export DATABASE_URL='postgres://blog:blog@localhost:5433/blog_mig009?sslmode=disable'
+
+/tmp/migrate009 up        # 9
+psql "$DATABASE_URL" -c '\d email_verification_tokens'
+/tmp/migrate009 down 1    # 8，token 表与 email_verified_at 消失
+/tmp/migrate009 up        # 9，结构恢复
+```
+
+**有数据演练**：先 `down 1` 回到 8，造 1 万用户，再 `up`，确认 `users` 行数不变且全部回填为已验证；`down 1` / `up` 重复一次，确认行数与回填结果稳定。
+
+2026-12-11 在 `blog_mig009` 实测（`/tmp/migrate009` 预编译二进制，不含构建时间）：
+
+| 场景 | 耗时 | 结果 |
+|---|---|---|
+| 空库 up | 0.08s | 版本 9，6 列、3 个索引 |
+| 空库 down 1 | 0.03s | 版本 8，token 表与验证列消失 |
+| 1 万用户上 up | 0.08s | 用户 10000，`email_verified_at` 回填 10000 |
+| 再次 down / up | 0.03s / 0.09s | 用户 10000 不变，回填后仍 10000 |
+
+约束抽查：
+
+- 同一用户插入第二条未使用 token → `duplicate key ... "email_verification_tokens_user_unused_uidx"`。
+- 不同用户复用同一 `token_hash` → `duplicate key ... "email_verification_tokens_token_hash_key"`。
+- 删除用户后其 token 行数为 0，`ON DELETE CASCADE` 生效。
+
+**token 表清理**（清理不在本 change 实现，先手工执行；建议低峰期分批）：
+
+```sql
+DELETE FROM email_verification_tokens
+WHERE expires_at < now() - interval '7 days';
+```
+
+**回滚（有损）**：先停新 API，再 `down 1`。所有未使用 token 与验证状态丢失；重新 `up` 时 000009 会把当时存在的用户再次回填为已验证，不会因回滚锁死全员。若手工改库导致大量用户 `email_verified_at` 为空，可在确认业务影响后执行：
+
+```sql
+UPDATE users SET email_verified_at = now() WHERE email_verified_at IS NULL;
+```
+
+### 3.6 目标态（迭代 1 起逐步落地）
 
 | 项 | 目标 | 状态 |
 |---|---|---|

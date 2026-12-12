@@ -1,4 +1,4 @@
-# 迭代 2 基础设施学习笔记
+# 迭代 2–4.5 基础设施学习笔记
 
 每个任务三行：**解决什么 / 怎么做 / 被问到怎么讲**。照着复习，不用重看代码。
 
@@ -88,3 +88,19 @@ t=6s  Get p1 → DB 2 + pending 1 → 响应 3
 - **解决什么**：访问日志写 stdout 被采集器读，磁盘慢时同步写会拖住每个请求；日志是可观测性，不能反过来打垮可用性。
 - **怎么做**：`AccessLog(base, q)` 在 `c.Next()` 后先把 gin.Context 上的字段拷成局部变量（Context 会池化复用，闭包晚执行不能再碰它），5xx/panic 同步写，其余 `q.Enqueue`；`q` 满了由 `Queue` 内部 `dropped+1`，`reportDroppedLogs` 每 5s 打累计值；关闭顺序是 HTTP Shutdown → `queue.Close()` 排空 → 关库。
 - **被问到怎么讲**：异步的代价是丢日志，所以故障日志不同步就「看不见故障」；拷贝字段是防数据竞争的关键；`Close` 必须在停止收请求之后，否则 send on closed channel panic。
+
+## 4.5b Redis 重发冷却 `cache.Store.SetNX`
+
+- **解决什么**：重发验证邮件要限流「同一用户 60 秒只能发一封」。数据库「先查 `created_at` 再签发」两步之间有缝，两个并发请求会同时通过；Redis `SET NX EX 60` 把「判断 key 是否存在 + 写入 + 设过期」合成一条命令，只有一个请求能抢到。
+- **怎么做**：`Store` 接口加 `SetNX(ctx, key, value, ttl) (bool, error)`；`Redis` 直接调 `client.SetNX(...).Result()`；`Noop` 返回 `true`（缓存关闭时不限流，正确性由数据库 `FindLatestTokenByUser` 兜底）；key 用 `cache.VerifyCooldownKey(userID)`，前缀 `blog:v1:auth:verify-cooldown:`。service 顺序：先查库冷却 → 再 `SetNX` 防并发；Redis 报错时放行，不让缓存故障挡住重发。
+- **被问到怎么讲**：为什么原子——Redis 单线程执行命令，`SET NX` 的「看+写」不会被打断，并发请求排队，只会有一个 `true`；为什么不只用数据库——查库能挡住常规重复点击，但挡不住并发漏判，Redis 补的就是这个缝；为什么 Noop 返回 `true`——缓存是可选加速层，关了不能把所有人挡在门外。
+
+数据流（同一个用户 7）：
+
+```text
+t=0s    点重发 → DB 无记录（或 >60s）→ SETNX verify-cooldown:7 NX EX 60 → true  → 发信
+t=30s   再点   → DB 上次签发 <60s → 直接拒绝（走不到 Redis）
+t=61s   再点   → key 已过期自动删除 → SETNX → true → 发信
+```
+
+代码锚点：`pkg/cache/cache.go`（接口、`Noop.SetNX`、`VerifyCooldownKey`）、`pkg/cache/redis.go`（`Redis.SetNX`）。

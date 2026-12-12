@@ -34,6 +34,16 @@ var templates = map[string]messageTemplate{
 `),
 		html: mustTemplate("welcome_html", `<p>你好 {{.Nickname}}：</p><p>你的账号已注册成功，欢迎开始写作。</p>`),
 	},
+	models.NotificationEventRegisterVerify: {
+		subject: "验证你的邮箱",
+		text: mustTemplate("verify_text", `请点击以下链接验证你的邮箱（24 小时内有效）：
+
+{{.VerifyURL}}
+
+如果这不是你本人注册，请忽略这封邮件。
+`),
+		html: mustTemplate("verify_html", `<p>请点击以下链接验证你的邮箱（24 小时内有效）：</p><p><a href="{{.VerifyURL}}">验证邮箱</a></p><p>如果这不是你本人注册，请忽略这封邮件。</p>`),
+	},
 	models.NotificationEventLoginAlert: {
 		subject: "新登录提醒",
 		text: mustTemplate("login_text", `你的账号刚刚登录成功。
@@ -64,6 +74,17 @@ func MessageIDFor(deliveryID uint) string {
 	return fmt.Sprintf("<notification-%d@blog.local>", deliveryID)
 }
 
+// MessageIDForVerify 由 delivery_id + token_hash 派生 Message-ID。
+// 验证邮件每次重试都会重新签发 token，Message-ID 随之变化；
+// 否则收件端会把重试邮件当成上一封的重复静默丢弃。
+// 只取哈希前 16 个 hex（64 bit），既足够区分，又不让头部过长。
+func MessageIDForVerify(deliveryID uint, tokenHash string) string {
+	if len(tokenHash) > 16 {
+		tokenHash = tokenHash[:16]
+	}
+	return fmt.Sprintf("<notification-%d-%s@blog.local>", deliveryID, tokenHash)
+}
+
 // Render 按 event_type 选模板并渲染成 Message。
 // 未知事件类型、缺少必需字段、状态值非法都返回错误；
 // worker 把这些错误当作不可重试，直接写 DLQ。
@@ -87,6 +108,13 @@ func templateView(eventType string, data TemplateData) (any, error) {
 	case models.NotificationEventRegisterWelcome:
 		nickname, _ := data["nickname"].(string)
 		return struct{ Nickname string }{Nickname: nickname}, nil
+	case models.NotificationEventRegisterVerify:
+		verifyURL, _ := data["verify_url"].(string)
+		if strings.TrimSpace(verifyURL) == "" {
+			return nil, fmt.Errorf("注册验证邮件缺少 verify_url")
+		}
+		return struct{ VerifyURL string }{VerifyURL: verifyURL}, nil
+
 	case models.NotificationEventLoginAlert, models.NotificationEventPasswordChanged:
 		return struct{}{}, nil
 	case models.NotificationEventCommentModeration:

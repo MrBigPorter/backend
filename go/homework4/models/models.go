@@ -24,6 +24,8 @@ type User struct {
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
 	PasswordUpdatedAt *time.Time `json:"-"`
+	EmailVerifiedAt   *time.Time `json:"-"` // nil = 未验证；登录门禁据此返回 403
+
 }
 
 // UserPublic 是 users 表的公开投影，只用于文章/评论的作者关联。

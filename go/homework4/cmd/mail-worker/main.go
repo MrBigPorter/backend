@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -142,6 +143,11 @@ func run() int {
 	}
 
 	notifications := repository.NewNotificationRepository(conn, cfg.KafkaMailTopic, cfg.KafkaMailDLQTopic)
+	verification := repository.NewVerificationRepository(conn)
+
+	// 配置校验已保证非空且带 scheme；这里只去掉尾部斜杠，
+	// 避免拼出 https://host//api/v1/... 这种双斜杠链接。
+	verifyBaseURL := strings.TrimRight(cfg.MailVerifyBaseURL, "/")
 
 	hostname, _ := os.Hostname()
 	if hostname == "" {
@@ -158,10 +164,12 @@ func run() int {
 	for i, consumer := range consumers {
 		workers = append(workers, &worker{
 			repo:           notifications,
+			verifier:       verification,
 			mailer:         smtp,
 			consumer:       consumer,
 			log:            log,
 			workerID:       fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), i),
+			verifyBaseURL:  verifyBaseURL,
 			sendTimeout:    cfg.MailSendTimeout,
 			persistTimeout: mailPersistTimeout,
 			retryBackoff:   backoff,

@@ -37,6 +37,7 @@
 
   outbox：通用事务性发件箱（topic / partition_key / payload / published_at）
   notification_deliveries ──FK──► users(id) ON DELETE CASCADE（每用户 N 条邮件投递）
+  email_verification_tokens ──FK──► users(id) ON DELETE CASCADE（每用户最多一条未使用 token）
   posts N:M tags  ──►  post_tags (post_id, tag_id)
 ```
 
@@ -58,6 +59,7 @@
 | avatar_file_id | bigint | 可空，FK files(id) ON DELETE SET NULL |
 | role | varchar(20) | NOT NULL DEFAULT 'user'，CHECK 只允许 user/admin |
 | password_updated_at | timestamptz | 可空 |
+| email_verified_at | timestamptz | 可空；000009 把存量用户回填为 now()，空值表示邮箱未验证 |
 | created_at / updated_at | timestamptz | NOT NULL |
 
 索引：`users_email_lower_uidx UNIQUE (lower(email))`、`idx_users_username UNIQUE (username)`。
@@ -201,6 +203,27 @@
 状态机：`pending → processing → sent | failed`。`event_type` 当前为 `register_welcome` / `login_alert` / `password_changed` / `comment_moderation`，4.5b 会把注册事件换成 `register_verify`。`event_id` 约定见迭代 4.5a 的 `design.md`。
 
 **down 有损**：`000008` 的 down 直接 `DROP TABLE notification_deliveries`，所有待发与历史投递记录丢失；用户、文章、评论不受影响。
+
+### email_verification_tokens（迭代 4.5b / 000009）
+
+| 字段 | 类型 | 约束 |
+|---|---|---|
+| id | bigserial | PK |
+| user_id | bigint | NOT NULL, FK users(id) ON DELETE CASCADE |
+| token_hash | char(64) | NOT NULL, UNIQUE（SHA-256 十六进制） |
+| expires_at | timestamptz | NOT NULL，签发 + 24h |
+| used_at | timestamptz | 可空，非空表示已使用 |
+| created_at | timestamptz | NOT NULL DEFAULT now()，同时用于重发冷却 |
+
+索引：
+
+- `email_verification_tokens_token_hash_key UNIQUE (token_hash)`：按哈希定位 token，同时防止重复。
+- `email_verification_tokens_user_unused_uidx UNIQUE (user_id) WHERE used_at IS NULL`：每用户最多一条未使用 token；生成新 token 时先 `UPDATE ... SET used_at=now()`，并发插入由该索引仲裁。
+- `email_verification_tokens_expires_at_idx (expires_at)`：供后续清理任务使用。
+
+明文 token 只出现在邮件链接里，数据库只存 SHA-256 哈希。验证接口用条件 UPDATE `WHERE token_hash=? AND used_at IS NULL AND expires_at > now()` 消费 token，并在同一事务内写 `users.email_verified_at`；重复、过期或未知哈希都返回同一种 400。
+
+**down 有损**：`000009` 的 down 先删 token 表、再删 `users.email_verified_at`，验证状态与所有未使用 token 丢失；回滚后用户回到「未验证」语义，需要重新发信（存量用户升级前均已回填为已验证）。
 
 ### 迭代 1 基线说明
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -186,6 +187,16 @@ func (c *Config) validateMail() error {
 	}
 	if _, err := c.MailRetrySchedule(); err != nil {
 		add(err)
+	}
+
+	// 验证链接会直接发进邮件，发出去就撤不回：
+	// 空串或缺 scheme 的地址必须在这里拦住，而不是让用户收到坏链接。
+	base := strings.TrimSpace(c.MailVerifyBaseURL)
+	if base == "" {
+		add(errors.New("mail_verify_base_url 不能为空"))
+	} else if u, err := url.Parse(base); err != nil ||
+		(u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		add(fmt.Errorf("mail_verify_base_url 必须是 http/https 开头的完整地址，当前 %q", base))
 	}
 
 	if c.SMTPPort < 1 || c.SMTPPort > 65535 {

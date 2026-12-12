@@ -1039,6 +1039,9 @@ jwt_secret: "`+devJWTSecret+`"
 		t.Fatalf("shutdown/retention = %s/%s，期望 15s/720h",
 			cfg.MailShutdownTimeout, cfg.MailRetention)
 	}
+	if cfg.MailVerifyBaseURL != "http://localhost:8080" {
+		t.Fatalf("mail verify base url = %q，期望 http://localhost:8080", cfg.MailVerifyBaseURL)
+	}
 	if cfg.SMTPHost != "localhost" || cfg.SMTPPort != 1025 {
 		t.Fatalf("smtp address = %s:%d，期望 localhost:1025", cfg.SMTPHost, cfg.SMTPPort)
 	}
@@ -1062,6 +1065,7 @@ func TestLoadMailEnvOverride(t *testing.T) {
 	t.Setenv("MAIL_STALE_LOCK", "5m")
 	t.Setenv("MAIL_SHUTDOWN_TIMEOUT", "20s")
 	t.Setenv("MAIL_RETENTION", "48h")
+	t.Setenv("MAIL_VERIFY_BASE_URL", "https://blog.example.com")
 	t.Setenv("SMTP_HOST", "mailpit")
 	t.Setenv("SMTP_PORT", "2525")
 	t.Setenv("SMTP_USERNAME", "user")
@@ -1104,6 +1108,9 @@ jwt_secret: "`+devJWTSecret+`"
 		t.Fatalf("shutdown/retention = %s/%s，期望 20s/48h",
 			cfg.MailShutdownTimeout, cfg.MailRetention)
 	}
+	if cfg.MailVerifyBaseURL != "https://blog.example.com" {
+		t.Fatalf("mail verify base url = %q", cfg.MailVerifyBaseURL)
+	}
 	if cfg.SMTPHost != "mailpit" || cfg.SMTPPort != 2525 {
 		t.Fatalf("smtp address = %s:%d，期望 mailpit:2525", cfg.SMTPHost, cfg.SMTPPort)
 	}
@@ -1133,6 +1140,9 @@ func TestLoadMailValidation(t *testing.T) {
 		{"dlq 为空", `kafka_mail_dlq_topic: ""`, "kafka_mail_dlq_topic"},
 		{"消费组为空", `kafka_mail_consumer_group: ""`, "kafka_mail_consumer_group"},
 		{"退避非法", `mail_retry_backoff: "abc"`, "mail_retry_backoff"},
+		{"验证链接前缀为空", `mail_verify_base_url: ""`, "mail_verify_base_url"},
+		{"验证链接缺 scheme", `mail_verify_base_url: "localhost:8080"`, "mail_verify_base_url"},
+		{"验证链接 scheme 非法", `mail_verify_base_url: "ftp://blog.local"`, "mail_verify_base_url"},
 		{"端口越界", `smtp_port: 0`, "smtp_port"},
 		{"TLS 模式非法", `smtp_tls_mode: "ssl"`, "smtp_tls_mode"},
 		{"启用但 host 为空", `smtp_host: ""`, "smtp_host"},

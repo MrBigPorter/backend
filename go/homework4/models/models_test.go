@@ -4,17 +4,20 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"blog/models"
 )
 
 func TestUserJSONOmitsSensitiveFields(t *testing.T) {
 	avatarID := uint(9)
+	verifiedAt := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
 	raw, err := json.Marshal(models.User{
-		Password:     "secret-hash",
-		TokenVersion: 3,
-		Role:         models.RoleAdmin,
-		AvatarFileID: &avatarID,
+		Password:        "secret-hash",
+		TokenVersion:    3,
+		Role:            models.RoleAdmin,
+		AvatarFileID:    &avatarID,
+		EmailVerifiedAt: &verifiedAt,
 	})
 	if err != nil {
 		t.Fatalf("序列化失败: %v", err)
@@ -27,7 +30,27 @@ func TestUserJSONOmitsSensitiveFields(t *testing.T) {
 		"secret-hash",
 		"Role", "role", "admin",
 		"AvatarFileID", "avatar_file_id",
+		"EmailVerifiedAt", "email_verified_at",
 	} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("JSON 不应包含 %q: %s", forbidden, out)
+		}
+	}
+}
+
+func TestEmailVerificationTokenJSONOmitsTokenHash(t *testing.T) {
+	usedAt := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	raw, err := json.Marshal(models.EmailVerificationToken{
+		UserID:    7,
+		TokenHash: strings.Repeat("a", 64),
+		UsedAt:    &usedAt,
+	})
+	if err != nil {
+		t.Fatalf("序列化失败: %v", err)
+	}
+
+	out := string(raw)
+	for _, forbidden := range []string{"TokenHash", "token_hash", strings.Repeat("a", 64)} {
 		if strings.Contains(out, forbidden) {
 			t.Fatalf("JSON 不应包含 %q: %s", forbidden, out)
 		}

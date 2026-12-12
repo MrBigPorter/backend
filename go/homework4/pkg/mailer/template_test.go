@@ -21,6 +21,25 @@ func TestMessageIDForIsDeterministic(t *testing.T) {
 	}
 }
 
+func TestMessageIDForVerifyChangesWithToken(t *testing.T) {
+	hashA := strings.Repeat("a", 64)
+	hashB := strings.Repeat("b", 64)
+	a := MessageIDForVerify(11, hashA)
+	b := MessageIDForVerify(11, hashB)
+	if a == b {
+		t.Fatalf("同一投递换 token 后 Message-ID 不应相同: %q", a)
+	}
+	if again := MessageIDForVerify(11, hashA); again != a {
+		t.Fatalf("相同输入下 Message-ID 不稳定: %q vs %q", a, again)
+	}
+	if MessageIDForVerify(12, hashA) == a {
+		t.Fatal("不同 delivery_id 的 Message-ID 不应相同")
+	}
+	if !strings.HasPrefix(a, "<notification-11-") {
+		t.Fatalf("Message-ID 格式不对: %q", a)
+	}
+}
+
 func TestRenderRegisterWelcome(t *testing.T) {
 	msg, err := Render(
 		models.NotificationEventRegisterWelcome,
@@ -104,6 +123,45 @@ func TestRenderCommentModeration(t *testing.T) {
 	}
 }
 
+func TestRenderRegisterVerify(t *testing.T) {
+	verifyURL := "https://blog.example.com/api/v1/auth/verify-email?token=abc123"
+	msg, err := Render(
+		models.NotificationEventRegisterVerify,
+		TemplateData{
+			"verify_url": verifyURL,
+			"password":   "s3cret-password", // 不应出现在邮件里
+		},
+		"alice@example.com",
+		MessageIDFor(6),
+	)
+	if err != nil {
+		t.Fatalf("Render 返回错误: %v", err)
+	}
+	if msg.Subject != "验证你的邮箱" {
+		t.Fatalf("主题 = %q", msg.Subject)
+	}
+	if !strings.Contains(msg.Text, verifyURL) || !strings.Contains(msg.HTML, verifyURL) {
+		t.Fatalf("验证邮件缺少完整链接: text=%q html=%q", msg.Text, msg.HTML)
+	}
+	if strings.Contains(msg.Text, "s3cret-password") || strings.Contains(msg.HTML, "s3cret-password") {
+		t.Fatal("验证邮件不应包含密码字段")
+	}
+}
+
+func TestRenderRegisterVerifyRejectsMissingURL(t *testing.T) {
+	cases := []TemplateData{
+		{},                    // 完全没有 verify_url
+		{"verify_url": ""},    // 空串
+		{"verify_url": "   "}, // 只有空白
+		{"verify_url": 123},   // 类型不对
+	}
+	for _, data := range cases {
+		if _, err := Render(models.NotificationEventRegisterVerify, data, "a@example.com", ""); err == nil {
+			t.Fatalf("缺少合法 verify_url 应返回错误: %v", data)
+		}
+	}
+}
+
 func TestRenderRejectsUnknownEventType(t *testing.T) {
 	if _, err := Render("promo_blast", TemplateData{}, "a@example.com", ""); err == nil {
 		t.Fatal("未知事件类型应返回错误")
@@ -154,6 +212,7 @@ func TestRenderIgnoresSensitiveExtraData(t *testing.T) {
 func TestRenderAllKnownEventsHaveTemplates(t *testing.T) {
 	for _, eventType := range []string{
 		models.NotificationEventRegisterWelcome,
+		models.NotificationEventRegisterVerify,
 		models.NotificationEventLoginAlert,
 		models.NotificationEventPasswordChanged,
 		models.NotificationEventCommentModeration,

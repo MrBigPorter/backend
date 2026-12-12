@@ -22,6 +22,7 @@ import (
 	"blog/pkg/kafka/kafkatest"
 	"blog/pkg/mailer"
 	"blog/pkg/mailer/mailertest"
+	"blog/pkg/token"
 	"blog/repository"
 )
 
@@ -117,6 +118,43 @@ func (m *cancelOnSendMailer) Send(context.Context, mailer.Message) error {
 	return context.Canceled
 }
 
+// issuedToken 记录 worker 交给仓库的 token 哈希。
+type issuedToken struct {
+	userID    uint
+	hash      string
+	expiresAt time.Time
+}
+
+// fakeVerifier 实现 repository.VerificationRepository，只记录 CreateToken。
+// 真实的作废旧 token、部分唯一索引由 repository 测试覆盖。
+type fakeVerifier struct {
+	mu     sync.Mutex
+	err    error
+	tokens []issuedToken
+}
+
+func (v *fakeVerifier) CreateToken(userID uint, hash string, expiresAt time.Time) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.err != nil {
+		return v.err
+	}
+	v.tokens = append(v.tokens, issuedToken{userID: userID, hash: hash, expiresAt: expiresAt})
+	return nil
+}
+
+func (v *fakeVerifier) ConsumeToken(string) (uint, bool, error) { return 0, false, nil }
+
+func (v *fakeVerifier) FindLatestTokenByUser(uint) (time.Time, bool, error) {
+	return time.Time{}, false, nil
+}
+
+func (v *fakeVerifier) issued() []issuedToken {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append([]issuedToken(nil), v.tokens...)
+}
+
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
@@ -140,6 +178,8 @@ func testDelivery(opts ...func(*models.NotificationDelivery)) *models.Notificati
 	return d
 }
 
+const testVerifyBaseURL = "https://blog.test"
+
 func newTestWorker(t *testing.T, repo repository.NotificationRepository, m mailer.Mailer, consumer kafka.Consumer) (*worker, context.CancelFunc) {
 	t.Helper()
 
@@ -148,15 +188,43 @@ func newTestWorker(t *testing.T, repo repository.NotificationRepository, m maile
 
 	return &worker{
 		repo:           repo,
+		verifier:       &fakeVerifier{},
 		mailer:         m,
 		consumer:       consumer,
 		log:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 		workerID:       "worker-test",
+		verifyBaseURL:  testVerifyBaseURL,
 		sendTimeout:    time.Second,
 		persistTimeout: time.Second,
 		retryBackoff:   []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute},
 		shutdownCtx:    shutdownCtx,
 	}, cancel
+}
+
+// registerVerifyDelivery 造一条注册验证邮件的投递。
+func registerVerifyDelivery(opts ...func(*models.NotificationDelivery)) *models.NotificationDelivery {
+	return testDelivery(append([]func(*models.NotificationDelivery){
+		func(d *models.NotificationDelivery) {
+			d.EventID = "register_verify:7"
+			d.EventType = models.NotificationEventRegisterVerify
+			d.TemplateData = []byte(`{}`)
+		},
+	}, opts...)...)
+}
+
+// extractToken 从邮件正文里取出验证链接中的明文 token（43 字符 base64url）。
+func extractToken(t *testing.T, text string) string {
+	t.Helper()
+	const marker = "token="
+	i := strings.Index(text, marker)
+	if i < 0 {
+		t.Fatalf("邮件正文缺少 token 参数: %q", text)
+	}
+	rest := text[i+len(marker):]
+	if len(rest) < 43 {
+		t.Fatalf("邮件正文里的 token 太短: %q", rest)
+	}
+	return rest[:43]
 }
 
 func mailMessageBytes(t *testing.T, deliveryID uint) []byte {
@@ -473,6 +541,144 @@ func TestWorkerFailWriteErrorReturnsError(t *testing.T) {
 // ---------------------------------------------------------------------------
 // 安全
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 注册验证邮件
+// ---------------------------------------------------------------------------
+
+func TestWorkerRegisterVerifyIssuesToken(t *testing.T) {
+	repo := &fakeRepo{claim: registerVerifyDelivery()}
+	fakeMailer := mailertest.New()
+	verifier := &fakeVerifier{}
+	w, _ := newTestWorker(t, repo, fakeMailer, kafkatest.New())
+	w.verifier = verifier
+
+	if err := w.process(context.Background(), registerVerifyDelivery()); err != nil {
+		t.Fatalf("process 返回错误: %v", err)
+	}
+
+	tokens := verifier.issued()
+	if len(tokens) != 1 {
+		t.Fatalf("CreateToken 调用 %d 次，期望 1", len(tokens))
+	}
+	got := tokens[0]
+	if got.userID != 7 {
+		t.Fatalf("签发对象 user_id = %d，期望 7", got.userID)
+	}
+	if len(got.hash) != 64 {
+		t.Fatalf("token 哈希长度 = %d，期望 64", len(got.hash))
+	}
+	if d := time.Until(got.expiresAt); d < 23*time.Hour || d > 25*time.Hour {
+		t.Fatalf("过期时间离现在 %v，期望约 24h", d)
+	}
+
+	sent := fakeMailer.Sent()
+	if len(sent) != 1 {
+		t.Fatalf("发送 %d 封邮件，期望 1", len(sent))
+	}
+	if sent[0].Subject != "验证你的邮箱" {
+		t.Fatalf("主题 = %q", sent[0].Subject)
+	}
+	if !strings.Contains(sent[0].Text, testVerifyBaseURL+"/api/v1/auth/verify-email?token=") {
+		t.Fatalf("邮件缺少完整验证链接: %q", sent[0].Text)
+	}
+
+	// 邮件里是明文，仓库里只能有它的哈希：哈希后应与 CreateToken 收到的值一致。
+	plain := extractToken(t, sent[0].Text)
+	if plain == got.hash {
+		t.Fatal("库里保存的哈希不能等于邮件里的明文")
+	}
+	if token.Hash(plain) != got.hash {
+		t.Fatal("邮件里的明文哈希后应与库里保存的一致")
+	}
+	if _, markSent, _ := repo.snapshot(); len(markSent) != 1 {
+		t.Fatalf("发送成功应 MarkSent: %v", markSent)
+	}
+}
+
+func TestWorkerRegisterVerifyRetryRenewsTokenAndMessageID(t *testing.T) {
+	repo := &fakeRepo{claim: registerVerifyDelivery()}
+	fakeMailer := mailertest.New()
+	verifier := &fakeVerifier{}
+	w, _ := newTestWorker(t, repo, fakeMailer, kafkatest.New())
+	w.verifier = verifier
+
+	_ = w.process(context.Background(), registerVerifyDelivery(func(d *models.NotificationDelivery) { d.Attempts = 1 }))
+	_ = w.process(context.Background(), registerVerifyDelivery(func(d *models.NotificationDelivery) { d.Attempts = 2 }))
+
+	tokens := verifier.issued()
+	if len(tokens) != 2 {
+		t.Fatalf("两次尝试应签发两个 token，实际 %d", len(tokens))
+	}
+	if tokens[0].hash == tokens[1].hash {
+		t.Fatal("重试必须换新 token，旧 token 才能被作废")
+	}
+	sent := fakeMailer.Sent()
+	if len(sent) != 2 {
+		t.Fatalf("发送 %d 封邮件，期望 2", len(sent))
+	}
+	if sent[0].MessageID == sent[1].MessageID {
+		t.Fatalf("重试邮件 Message-ID 不应相同: %q", sent[0].MessageID)
+	}
+}
+
+func TestWorkerRegisterVerifyTokenFailureRetries(t *testing.T) {
+	repo := &fakeRepo{claim: registerVerifyDelivery()}
+	fakeMailer := mailertest.New()
+	w, _ := newTestWorker(t, repo, fakeMailer, kafkatest.New())
+	w.verifier = &fakeVerifier{err: errors.New("数据库不可用")}
+
+	if err := w.process(context.Background(), registerVerifyDelivery()); err != nil {
+		t.Fatalf("写库失败应安排重试而不是返回错误: %v", err)
+	}
+
+	_, markSent, fails := repo.snapshot()
+	if len(markSent) != 0 {
+		t.Fatalf("token 没存住不应发送: %v", markSent)
+	}
+	if len(fails) != 1 || !fails[0].retryable {
+		t.Fatalf("签发失败应按可重试错误处理: %+v", fails)
+	}
+	if len(fakeMailer.Sent()) != 0 {
+		t.Fatal("token 没存住不应发信")
+	}
+}
+
+func TestWorkerRegisterVerifyLogsDoNotLeakToken(t *testing.T) {
+	repo := &fakeRepo{claim: registerVerifyDelivery()}
+	fakeMailer := mailertest.New()
+
+	var buf bytes.Buffer
+	shutdownCtx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	w := &worker{
+		repo:           repo,
+		verifier:       &fakeVerifier{},
+		mailer:         fakeMailer,
+		log:            slog.New(slog.NewTextHandler(&buf, nil)),
+		workerID:       "worker-test",
+		verifyBaseURL:  testVerifyBaseURL,
+		sendTimeout:    time.Second,
+		persistTimeout: time.Second,
+		retryBackoff:   []time.Duration{time.Minute},
+		shutdownCtx:    shutdownCtx,
+	}
+
+	if err := w.process(context.Background(), registerVerifyDelivery()); err != nil {
+		t.Fatalf("process 返回错误: %v", err)
+	}
+	sent := fakeMailer.Sent()
+	if len(sent) != 1 {
+		t.Fatalf("发送 %d 封邮件，期望 1", len(sent))
+	}
+	logs := buf.String()
+	if strings.Contains(logs, extractToken(t, sent[0].Text)) {
+		t.Fatalf("日志不能出现明文 token: %s", logs)
+	}
+	if strings.Contains(logs, "alice@example.com") {
+		t.Fatalf("日志不能出现完整邮箱: %s", logs)
+	}
+}
 
 func TestWorkerLogsDoNotLeakSensitiveData(t *testing.T) {
 	repo := &fakeRepo{}

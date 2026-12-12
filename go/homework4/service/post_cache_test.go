@@ -96,6 +96,22 @@ func (f *fakeCache) Del(_ context.Context, key string) error {
 	return nil
 }
 
+// SetNX 只在 key 不存在（或已过期）时写入，供重发冷却等场景使用。
+func (f *fakeCache) SetNX(_ context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return false, f.err
+	}
+	if exp, ok := f.expire[key]; ok && f.now().Before(exp) {
+		return false, nil
+	}
+	f.sets++
+	f.data[key] = append([]byte(nil), value...)
+	f.expire[key] = f.now().Add(ttl)
+	return true, nil
+}
+
 func (f *fakeCache) Close() error { return nil }
 
 func (f *fakeCache) counts() (gets, sets, dels int) {

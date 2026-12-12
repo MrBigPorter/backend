@@ -25,6 +25,7 @@ import (
 	"blog/models"
 	"blog/pkg/kafka"
 	"blog/pkg/mailer"
+	"blog/pkg/token"
 	"blog/repository"
 )
 
@@ -37,11 +38,15 @@ type mailMessage struct {
 // worker 是单个 consumer 的处理循环。一个进程起 N 个 worker，
 // 同组消费，Kafka 自动把分区分给它们。
 type worker struct {
-	repo     repository.NotificationRepository
+	repo repository.NotificationRepository
+	// 邮箱验证 token 签发
+	verifier repository.VerificationRepository
 	mailer   mailer.Mailer
 	consumer kafka.Consumer
 	log      *slog.Logger
 	workerID string
+	// 验证链接前缀，来自配置 mail_verify_base_url
+	verifyBaseURL string
 
 	sendTimeout    time.Duration   // 单封邮件发送超时
 	persistTimeout time.Duration   // 写状态独立超时
@@ -170,12 +175,30 @@ func (w *worker) process(ctx context.Context, delivery *models.NotificationDeliv
 		return w.fail(delivery, fmt.Sprintf("解析模板数据: %v", err), false)
 	}
 
+	// 1.5 注册验证邮件：每次发送（包括每次重试）都签发新 token。
+	// 明文只进这封邮件的链接，哈希交给仓库存库并作废旧 token；
+	// Message-ID 随 token 变化，避免重试邮件被收件端当作重复丢弃。
+	messageID := mailer.MessageIDFor(delivery.ID)
+	if delivery.EventType == models.NotificationEventRegisterVerify {
+		plain, hash, err := token.New()
+		if err != nil {
+			return w.fail(delivery, fmt.Sprintf("生成邮箱验证 token: %v", err), true)
+		}
+		expiresAt := time.Now().Add(24 * time.Hour)
+		if err := w.verifier.CreateToken(delivery.UserID, hash, expiresAt); err != nil {
+			return w.fail(delivery, fmt.Sprintf("保存邮箱验证 token: %v", err), true)
+		}
+		data["verify_url"] = w.verifyBaseURL + "/api/v1/auth/verify-email?token=" + plain
+		messageID = mailer.MessageIDForVerify(delivery.ID, hash)
+		// 注意：plain 只放进 data，绝不进日志
+	}
+
 	// 2. 按事件类型渲染主题与正文。
 	msg, err := mailer.Render(
 		delivery.EventType,
 		data,
 		delivery.RecipientEmail,
-		mailer.MessageIDFor(delivery.ID),
+		messageID,
 	)
 	if err != nil {
 		// 未知事件类型、缺少字段、非法状态值都是永久错误。

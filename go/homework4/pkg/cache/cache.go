@@ -12,6 +12,8 @@ import (
 type Store interface {
 	Get(ctx context.Context, key string) ([]byte, error)
 	Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
+	// SetNX：key 不存在时写入并返回 true；已存在返回 false；故障返回 error。
+	SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
 	Del(ctx context.Context, key string) error
 	Close() error
 }
@@ -32,6 +34,12 @@ func (Noop) Set(ctx context.Context, key string, value []byte, ttl time.Duration
 func (Noop) Del(ctx context.Context, key string) error                                  { return nil }
 func (Noop) Close() error                                                               { return nil }
 
+// SetNX 在空实现里直接返回 true（视为抢占成功）。
+// 缓存关闭时冷却不能把所有人都挡住，正确性由数据库的 FindLatestTokenByUser 兜底。
+func (Noop) SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
+	return true, nil
+}
+
 // 业务 key 构造函数。统一加 blog:v1: 前缀：
 // blog 是应用名，v1 是快照结构版本，以后改字段可以升 v2，不用清库。
 func PostDetailKey(id uint) string {
@@ -43,4 +51,10 @@ func PostMissKey(id uint) string {
 	// 负缓存：key 存在表示「这个 id 已确认不存在/不可公开」，TTL 很短（10s）。
 	// 没有它时，反复请求不存在的 id 会每次都打数据库（穿透）。
 	return "blog:v1:post:miss:" + strconv.FormatUint(uint64(id), 10)
+}
+
+// VerifyCooldownKey 是重发验证邮件的 60 秒冷却 key。
+// 用 SET NX EX 60 原子占位：key 已存在说明刚发过，直接拒绝。
+func VerifyCooldownKey(userID uint) string {
+	return "blog:v1:auth:verify-cooldown:" + strconv.FormatUint(uint64(userID), 10)
 }

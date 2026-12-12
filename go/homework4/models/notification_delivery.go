@@ -13,6 +13,7 @@ const (
 // 四类业务事件，event_type 落库并决定模板。
 const (
 	NotificationEventRegisterWelcome   = "register_welcome"
+	NotificationEventRegisterVerify    = "register_verify"
 	NotificationEventLoginAlert        = "login_alert"
 	NotificationEventPasswordChanged   = "password_changed"
 	NotificationEventCommentModeration = "comment_moderation"

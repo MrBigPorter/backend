@@ -2,30 +2,30 @@
 
 ## 1. 前置检查与迁移 000009
 
-- [ ] 1.1 确认 `add-notification-pipeline` 已归档落地，`make migrate-version` 为 8，`notification_deliveries` 存在；验证：命令输出 8，`migrations/` 有 000008 且无 000009
-- [ ] 1.2 更新 `docs/database.md` 的 Schema 演进表：登记 000009 为 `email_verification_tokens` 与 `users.email_verified_at`；验证：编号与 `docs/roadmap.md`、`docs/requirements.md` 一致
-- [ ] 1.3 新增 `migrations/000009_email_verification.up.sql`：加 `users.email_verified_at`、回填存量用户为 `now()`、建 token 表、`token_hash` 唯一、用户外键、未使用 token 部分唯一索引、`expires_at` 索引；验证：空库 `up` 到 9 后 `\d users` 与 `\d email_verification_tokens` 显示全部列与索引
-- [ ] 1.4 新增 `migrations/000009_email_verification.down.sql`：先删 token 表与索引，再删 `email_verified_at`；验证：`down 1` 后表与列不存在、版本回到 8
-- [ ] 1.5 更新 `migrations/migrate_test.go`：8→9、up/down/up、存量回填、部分唯一索引约束、`notification_deliveries` 数据不变；验证：`go test ./migrations` 通过
-- [ ] 1.6 迁移演练：空库、有存量用户的测试库；记录耗时与 down 后结果；验证：演练记录写入 `docs/runbook.md` 的 000009 段
-- [ ] 1.7 更新 `docs/database.md` 的 ER 图、新表说明与 down 有损警告；验证：文档列名与迁移文件逐项一致
+- [x] 1.1 确认 `add-notification-pipeline` 已归档落地，`make migrate-version` 为 8，`notification_deliveries` 存在；验证：命令输出 8，`migrations/` 有 000008 且无 000009
+- [x] 1.2 更新 `docs/database.md` 的 Schema 演进表：登记 000009 为 `email_verification_tokens` 与 `users.email_verified_at`；验证：编号与 `docs/roadmap.md`、`docs/requirements.md` 一致
+- [x] 1.3 新增 `migrations/000009_email_verification.up.sql`：加 `users.email_verified_at`、回填存量用户为 `now()`、建 token 表、`token_hash` 唯一、用户外键、未使用 token 部分唯一索引、`expires_at` 索引；验证：空库 `up` 到 9 后 `\d users` 与 `\d email_verification_tokens` 显示全部列与索引
+- [x] 1.4 新增 `migrations/000009_email_verification.down.sql`：先删 token 表与索引，再删 `email_verified_at`；验证：`down 1` 后表与列不存在、版本回到 8
+- [x] 1.5 更新 `migrations/migrate_test.go`：8→9、up/down/up、存量回填、部分唯一索引约束、`notification_deliveries` 数据不变；验证：`go test ./migrations` 通过
+- [x] 1.6 迁移演练：空库、有存量用户的测试库；记录耗时与 down 后结果；验证：演练记录写入 `docs/runbook.md` 的 000009 段
+- [x] 1.7 更新 `docs/database.md` 的 ER 图、新表说明与 down 有损警告；验证：文档列名与迁移文件逐项一致
 
 ## 2. token 模型与 repository
 
-- [ ] 2.1 在 `models` 新增 `EmailVerificationToken` 与 `User.EmailVerifiedAt`；`email_verified_at` 标记 `json:"-"`；验证：模型序列化测试断言不出现该字段
-- [ ] 2.2 新增 `repository/verification.go`：`CreateToken`（事务内先失效旧 token 再插入）、`ConsumeToken`（条件 UPDATE 返回 user_id）、`FindLatestTokenByUser`（冷却判断）、`MarkUserVerified`；所有方法接收 `*gorm.DB` 事务句柄，由 service 决定事务边界；验证：repository 测试覆盖每个方法
-- [ ] 2.3 token 过期判断放在 SQL 条件 `expires_at > now()`，不依赖应用时钟；验证：测试用过期行断言 `ConsumeToken` 返回 0 行
-- [ ] 2.4 并发测试：两个 goroutine 同时消费同一 token，断言最多一个成功、`email_verified_at` 只写一次；验证：`go test ./repository -run Verification -race` 通过
-- [ ] 2.5 约束测试：同一用户已有未使用 token 时插入第二条触发部分唯一索引；验证：测试断言冲突错误
+- [x] 2.1 在 `models` 新增 `EmailVerificationToken` 与 `User.EmailVerifiedAt`；`email_verified_at` 标记 `json:"-"`；验证：模型序列化测试断言不出现该字段
+- [x] 2.2 新增 `repository/verification.go`：`CreateToken`（事务内先失效旧 token 再插入）、`ConsumeToken`（一条 CTE 同时消费 token、标记用户已验证并返回 user_id）、`FindLatestTokenByUser`（冷却判断）；事务边界在 repository 内，service 不再包事务；验证：repository 测试覆盖每个方法
+- [x] 2.3 token 过期判断放在 SQL 条件 `expires_at > now()`，不依赖应用时钟；验证：测试用过期行断言 `ConsumeToken` 返回 0 行
+- [x] 2.4 并发测试：两个 goroutine 同时消费同一 token，断言最多一个成功、`email_verified_at` 只写一次；验证：`go test ./repository -run Verification -race` 通过
+- [x] 2.5 约束测试：同一用户已有未使用 token 时插入第二条触发部分唯一索引；验证：测试断言冲突错误
 
 ## 3. worker 端验证 token 生成与发送
 
-- [ ] 3.1 `register_verify` 模板与 `event_type` 接入 mail-worker；正文验证链接由配置 `mail_verify_base_url` 拼接，不含密码；验证：模板测试断言完整链接前缀、必含字段与禁止字段
-- [ ] 3.2 渲染前生成 32 字节随机 token，存 SHA-256 哈希并失效旧 token；明文只传给模板；验证：worker 测试查库断言无明文、哈希长度 64
-- [ ] 3.3 Message-ID 由 `delivery_id + token_hash` 派生，避免重试被收件端去重；验证：两次渲染同一投递产生不同 Message-ID
-- [ ] 3.4 发送失败沿用 change 1 的 1m/5m/15m 重试；每次重试替换 token；验证：worker 测试断言旧 token `used_at` 非空、新 token 可验证
-- [ ] 3.5 日志断言：`register_verify` 处理日志不含明文 token、验证链接或完整邮箱；验证：worker 测试捕获日志并断言
-- [ ] 3.6 更新 `docs/mail-flow.md` 的验证邮件段与重试链接轮换说明；验证：文档描述与 worker 行为一致
+- [x] 3.1 `register_verify` 模板与 `event_type` 接入 mail-worker；正文验证链接由配置 `mail_verify_base_url` 拼接，不含密码；验证：`TestRenderRegisterVerify`、`TestRenderRegisterVerifyRejectsMissingURL` 断言完整链接前缀、必含字段与禁止字段
+- [x] 3.2 渲染前生成 32 字节随机 token，存 SHA-256 哈希并失效旧 token；明文只传给模板；验证：`TestWorkerRegisterVerifyIssuesToken` 断言明文哈希后与库中值一致、哈希长度 64
+- [x] 3.3 Message-ID 由 `delivery_id + token_hash` 派生，避免重试被收件端去重；验证：`TestMessageIDForVerifyChangesWithToken`、`TestWorkerRegisterVerifyRetryRenewsTokenAndMessageID`
+- [x] 3.4 发送失败沿用 change 1 的 1m/5m/15m 重试；每次重试替换 token；验证：`TestWorkerRegisterVerifyRetryRenewsTokenAndMessageID`，旧 token 失效由 `TestVerificationCreateTokenInvalidatesOld` 覆盖
+- [x] 3.5 日志断言：`register_verify` 处理日志不含明文 token、验证链接或完整邮箱；验证：`TestWorkerRegisterVerifyLogsDoNotLeakToken`
+- [x] 3.6 更新 `docs/mail-flow.md` 的验证邮件段与重试链接轮换说明；验证：文档描述与 worker 行为一致
 
 ## 4. 注册事件切换与登录门禁
 

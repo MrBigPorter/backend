@@ -103,11 +103,16 @@ RETURNING ...;
 | `event_type` | 主题 | 数据字段 |
 |---|---|---|
 | `register_welcome` | 欢迎加入 | `nickname` |
+| `register_verify` | 验证你的邮箱 | `verify_url`（worker 渲染前现场生成） |
 | `login_alert` | 新设备登录提醒 | 登录时间 |
 | `password_changed` | 密码已修改 | 无 |
 | `comment_moderation` | 评论审核结果 | `post_id`、`status`（approved/rejected） |
 
-模板只渲染白名单字段；密码、token、评论正文永远不会进入邮件。`Message-ID` 由 `delivery_id` 确定性生成，便于邮件系统去重。
+模板只渲染白名单字段；密码和评论正文永远不会进入邮件。
+
+`register_verify` 在渲染前多一步：worker 调 `token.New()` 生成 32 字节随机 token，明文拼成 `<mail_verify_base_url>/api/v1/auth/verify-email?token=...` 放进 `verify_url`；SHA-256 哈希交给 `CreateToken` 存库，同一事务里把该用户旧 token 置为已使用。明文只出现在这封邮件里，日志和数据库都不留。**每次重试都会重新签发 token**，用户手上只有最新一封邮件的链接有效。
+
+`Message-ID`：其余事件由 `delivery_id` 确定性生成，便于邮件系统去重；`register_verify` 由 `delivery_id + token_hash` 派生——重试换了 token，Message-ID 随之变化，收件端才不会把重试邮件当成重复静默丢弃。
 
 ### 5. 发送
 
@@ -157,6 +162,7 @@ pending ──Claim(attempts+1)──► processing ──SMTP ok──► sent
 | SMTP 连不上 / 超时 | 可重试 | `pending`，`attempts+1` | +1m |
 | SMTP 4xx | 可重试 | 同上 | +5m（第 2 次失败后） |
 | SMTP 5xx / 收件人非法 | 永久失败 | `failed` + DLQ | 人工重放 |
+| 验证 token 签发/存库失败 | 可重试 | `pending`，`attempts+1` | 按退避重试，下次重新签发 |
 | 模板渲染失败 | 永久失败 | `failed` + DLQ | 修代码/数据后重放 |
 | 次数耗尽（4 次） | 终态 | `failed` + DLQ | 人工重放 |
 | worker 被 `kill -9` | stale | 未耗尽回 `pending` + 补 outbox；耗尽 `failed` + DLQ | janitor 下一分钟 |

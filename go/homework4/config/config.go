@@ -126,7 +126,8 @@ type Config struct {
 	MailSendTimeout        time.Duration `mapstructure:"mail_send_timeout"`
 	MailStaleLock          time.Duration `mapstructure:"mail_stale_lock"` // processing 超过这么久视为 worker 已死
 	MailShutdownTimeout    time.Duration `mapstructure:"mail_shutdown_timeout"`
-	MailRetention          time.Duration `mapstructure:"mail_retention"` // 终态投递记录保留期
+	MailRetention          time.Duration `mapstructure:"mail_retention"`       // 终态投递记录保留期
+	MailVerifyBaseURL      string        `mapstructure:"mail_verify_base_url"` // 验证链接前缀，如 https://blog.example.com
 
 	// SMTP；密码只从环境变量注入，不写进 yaml
 	SMTPHost     string `mapstructure:"smtp_host"`
@@ -268,6 +269,7 @@ func Load() (*Config, error) {
 	v.SetDefault("mail_stale_lock", "2m")
 	v.SetDefault("mail_shutdown_timeout", "15s")
 	v.SetDefault("mail_retention", "720h")
+	v.SetDefault("mail_verify_base_url", "http://localhost:8080")
 
 	v.SetDefault("smtp_host", "localhost")
 	v.SetDefault("smtp_port", 1025)

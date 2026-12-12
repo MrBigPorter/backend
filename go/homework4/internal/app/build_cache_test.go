@@ -72,7 +72,10 @@ type closeSpy struct {
 
 func (c *closeSpy) Get(context.Context, string) ([]byte, error)              { return nil, cache.ErrMiss }
 func (c *closeSpy) Set(context.Context, string, []byte, time.Duration) error { return nil }
-func (c *closeSpy) Del(context.Context, string) error                        { return nil }
+func (c *closeSpy) SetNX(context.Context, string, []byte, time.Duration) (bool, error) {
+	return true, nil
+}
+func (c *closeSpy) Del(context.Context, string) error { return nil }
 func (c *closeSpy) Close() error {
 	c.closed = true
 	return c.err
