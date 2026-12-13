@@ -737,7 +737,7 @@ func assertNotificationDeliverySchema(t *testing.T, conn *gorm.DB) {
 	}
 }
 
-// assertEmailVerificationSchema 断言 000009 的验证时间列、token 表、外键与三个索引。
+// assertEmailVerificationSchema 断言 000009 的验证时间列、token 表、外键与四个索引。
 func assertEmailVerificationSchema(t *testing.T, conn *gorm.DB) {
 	t.Helper()
 
@@ -806,6 +806,15 @@ func assertEmailVerificationSchema(t *testing.T, conn *gorm.DB) {
 	}
 	if !indexExists(t, conn, "email_verification_tokens", "email_verification_tokens_expires_at_idx") {
 		t.Fatal("缺少索引 email_verification_tokens_expires_at_idx")
+	}
+	if !indexExists(t, conn, "email_verification_tokens", "email_verification_tokens_user_created_idx") {
+		t.Fatal("缺少索引 email_verification_tokens_user_created_idx")
+	}
+	createdDef := indexDefinition(t, conn, "email_verification_tokens_user_created_idx")
+	for _, want := range []string{"user_id", "created_at DESC"} {
+		if !strings.Contains(createdDef, want) {
+			t.Fatalf("索引 email_verification_tokens_user_created_idx 定义缺少 %q，实际: %s", want, createdDef)
+		}
 	}
 
 	// user_id 外键 ON DELETE CASCADE（confdeltype='c'）。

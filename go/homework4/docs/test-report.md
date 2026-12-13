@@ -1,4 +1,4 @@
-# 博客后端测试报告（2026-12-11 全量运行）
+# 博客后端测试报告（2026-12-13 全量运行）
 
 本报告只记录下面这一次全量自动化运行，所有结果都来自本次执行留下的日志；复现命令见第 7 节。
 
@@ -6,47 +6,47 @@
 
 | 项 | 值 |
 |---|---|
-| 运行时间 | 2026-12-11 20:57（UTC+8） |
-| 代码基线 | `43b671d` + 本次改动（迭代 4.5a 通知链路：迁移 000008 `notification_deliveries`、`cmd/mail-worker` 领取/重试/DLQ/停机、`pkg/mailer` 四类模板与 SMTP 三模式、四类事件在业务事务内写 outbox、通知链路集成验收与 100 万行数据量演练） |
+| 运行时间 | 2026-12-13 22:56（UTC+8） |
+| 代码基线 | `f74e2d0` + 本次改动（迭代 4.5b 邮箱验证：迁移 000009、`register_verify` 事件、验证/重发接口、登录 403 门禁、token 哈希存储与单次消费、Mailpit 与故障演练） |
 | 操作系统 | macOS 26.7.2（arm64） |
 | Go | 1.27.4 |
 | 数据库 | PostgreSQL 18.7，宿主端口 5433 |
-| 测试库 | `blog_test`，迁移版本 8；不使用开发库 `blog` |
+| 测试库 | `blog_test`，迁移版本 9；不使用开发库 `blog` |
 | 全量命令 | `TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' go test -race -count=1 -v ./...` |
 | 冒烟命令 | `SMOKE_BASE_URL=http://127.0.0.1:18081 go test -tags smoke -count=1 -v -run '^TestSmoke$' ./smoke` |
-| 全量日志 | `/tmp/h4-full-20261211.log`（不提交） |
+| 全量日志 | `/tmp/h4-full.log`（不提交） |
 | 冒烟日志 | `/tmp/h4-smoke-20261209.log`（不提交） |
 
 第 2–4 节只使用全量与冒烟日志作为执行证据。没有日志支撑的手工操作不写成 PASS。第 8 节的补充实测另有日志，逐项列在对应小节。
 
 ## 2. 结果总览
 
-下面的统计块由 `./scripts/test-report-stats.sh /tmp/h4-full-20261211.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
+下面的统计块由 `./scripts/test-report-stats.sh /tmp/h4-full.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
 
 <!-- stats:begin -->
 | 口径 | 数量 |
 |---|---:|
-| 顶层测试 | 635 |
-| 子测试 | 827 |
-| 合计 RUN | 1462 |
-| PASS | 1445 |
+| 顶层测试 | 677 |
+| 子测试 | 856 |
+| 合计 RUN | 1533 |
+| PASS | 1516 |
 | FAIL | 0 |
 | SKIP | 0 |
 
 | 包 | 顶层用例 | 结果 |
 |---|---:|---|
 | `blog` | 2 | ok |
-| `blog/cmd/mail-worker` | 12 | ok |
+| `blog/cmd/mail-worker` | 17 | ok |
 | `blog/cmd/migrate` | 2 | ok |
 | `blog/cmd/outbox-relay` | 8 | ok |
 | `blog/cmd/transcode-worker` | 15 | ok |
 | `blog/config` | 22 | ok |
-| `blog/db` | 9 | ok |
-| `blog/handlers` | 139 | ok |
+| `blog/db` | 11 | ok |
+| `blog/handlers` | 148 | ok |
 | `blog/internal/app` | 26 | ok |
 | `blog/middleware` | 36 | ok |
-| `blog/migrations` | 8 | ok |
-| `blog/models` | 7 | ok |
+| `blog/migrations` | 9 | ok |
+| `blog/models` | 8 | ok |
 | `blog/pkg/bloom` | 4 | ok |
 | `blog/pkg/cache` | 3 | ok |
 | `blog/pkg/counter` | 8 | ok |
@@ -54,23 +54,23 @@
 | `blog/pkg/kafka/kafkatest` | 4 | ok |
 | `blog/pkg/logger` | 10 | ok |
 | `blog/pkg/logqueue` | 5 | ok |
-| `blog/pkg/mailer` | 19 | ok |
+| `blog/pkg/mailer` | 22 | ok |
 | `blog/pkg/mailer/mailertest` | 4 | ok |
 | `blog/pkg/pagination` | 3 | ok |
 | `blog/pkg/requestid` | 3 | ok |
 | `blog/pkg/response` | 5 | ok |
 | `blog/pkg/storage` | 7 | ok |
-| `blog/pkg/token` | 2 | ok |
-| `blog/repository` | 91 | ok |
+| `blog/pkg/token` | 5 | ok |
+| `blog/repository` | 98 | ok |
 | `blog/router` | 8 | ok |
-| `blog/service` | 169 | ok |
+| `blog/service` | 180 | ok |
 | `blog/smoke` | 0 | no test files |
 <!-- stats:end -->
 
 说明：
 
-- 本次全量 0 失败：635 个顶层用例 + 827 个子测试，共 1462 次 RUN；日志中 `--- FAIL` 为 0，29 个有测试的包全部 `ok`。
-- 统计块的 PASS 是 1445，比 RUN 少 17：这 17 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
+- 本次全量 0 失败：677 个顶层用例 + 856 个子测试，共 1533 次 RUN；日志中 `--- FAIL` 为 0，29 个有测试的包全部 `ok`。
+- 统计块的 PASS 是 1516，比 RUN 少 17：这 17 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
 - `blog/smoke` 只在 `smoke` 构建标签下编译，不参与全量。
 - 冒烟是单独一次运行：1 个顶层用例 `TestSmoke` + 12 个子测试，全部 PASS。
 - 本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，普通 `go test` 显示 `[no test files]`，单独运行。`blog` 与 `blog/cmd/migrate` 是入口包，用子进程验证退出码（见 4.7、4.8）。
@@ -422,7 +422,7 @@
 
 | 项目 | 结果 |
 |---|---|
-| 全量 `go test -race ./...` | 635 顶层 + 827 子测试；1462 RUN / 0 FAIL / 0 SKIP |
+| 全量 `go test -race ./...` | 677 顶层 + 856 子测试；1533 RUN / 0 FAIL / 0 SKIP |
 | 冒烟 `TestSmoke` | 1 顶层 + 12 子测试全 PASS |
 | 覆盖率 `go test -cover ./...` | 29 个包有数字；`handlers` 85.2%、`service` 85.4%、`repository` 67.5%、`middleware` 93.1%、`blog` 85.7%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
 | `/healthz` 降级 | PASS：停库后 503 / `50301` / 无泄漏，起回恢复 200 |
@@ -537,19 +537,19 @@ TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable
 
 退出码：`0`（全部通过）。
 
-本次实测（`/tmp/h4-full-20261211.log`，20:57 启动，21:00 写完）：
+本次实测（`/tmp/h4-full.log`，23:12 启动，23:16 写完）：
 
-- 635 个顶层用例 + 827 个子测试，共 1462 次 `=== RUN`；0 FAIL、0 SKIP，29 个有测试的包全部 `ok`。
-- 统计脚本的 PASS 为 1445，少掉的 17 条是缩进 8 个空格的三级嵌套子测试，不是失败（见第 2 节说明）。
+- 677 个顶层用例 + 856 个子测试，共 1533 次 `=== RUN`；0 FAIL、0 SKIP，29 个有测试的包全部 `ok`。
+- 统计脚本的 PASS 为 1516，少掉的 17 条是缩进 8 个空格的三级嵌套子测试，不是失败（见第 2 节说明）。
 - `blog/smoke` 不参与全量。
 
 核对：
 
 ```bash
 LOG=/tmp/h4-full-20261211.log
-grep -cE '^=== RUN   Test[^/]+$'   "$LOG"   # 635  顶层用例
+grep -cE '^=== RUN   Test[^/]+$'   "$LOG"   # 677  顶层用例
 grep -cE '^=== RUN   Test[^/]+/.+$' "$LOG"  # 827  子测试
-grep -cE '^(    )?--- PASS:' "$LOG"        # 1445（另有 17 条 8 空格缩进的嵌套子测试 PASS）
+grep -cE '^(    )?--- PASS:' "$LOG"        # 1516（另有 17 条 8 空格缩进的嵌套子测试 PASS）
 grep -cE '^(    )?--- FAIL:' "$LOG"        # 0
 grep -cE '^(    )?--- SKIP:' "$LOG"        # 0
 grep -cE '^ok[[:space:]]' "$LOG"           # 29
@@ -872,7 +872,7 @@ id=14 attempts=3 published=t
 
 ## 9. 3.7 修复后复测（16:50）
 
-第 1–4、7.1 节现以 2026-12-11 20:57 的全量为基线（635 顶层 + 827 子测试，0 失败），本节保留 3.7 修复时的针对性复测作为过程证据。
+第 1–4、7.1 节现以 2026-12-13 23:12 的全量为基线（677 顶层 + 856 子测试，0 失败），本节保留 3.7 修复时的针对性复测作为过程证据。
 
 修复内容：`repository.DeleteIfUnused` 增加 `status IN ('pending','ready')`，`rejected` 行不再被用户 DELETE 改写；`DeletedAt` 已置的行仍走「重复删除幂等」，`queued`/`processing` 仍由 `NOT EXISTS` 子查询挡住。
 
@@ -1272,7 +1272,7 @@ TEST_DATABASE_URL='postgres://blog:blog@127.0.0.1:5433/blog_test?sslmode=disable
 | 包 | 覆盖点 | 结果 |
 |---|---|---|
 | `repository` | `TestNotificationRepositoryClaim`、`TestNotificationRepositoryMarkSent`、`TestNotificationRepositoryFail`、`TestNotificationRepositoryRecoverStale`、`TestNotificationRepositoryDeleteTerminalBefore`、`TestNotificationEventConstructors`、`TestUserRepositoryCreateWithEvent`、`TestUserRepositoryIncrementTokenVersionWithEvent`、`TestUserRepositoryChangePasswordWithEvent`、`TestCommentRepositoryReviewWithEvent` | ok |
-| `service` | `TestRegisterRegistersWelcomeDelivery`、`TestLoginRegistersAlertDelivery`、`TestChangePasswordRegistersDelivery`、`TestReviewCommentRegistersModerationDelivery`、`TestReviewCommentConcurrentRegistersOnce` | ok |
+| `service` | `TestRegisterRegistersVerifyDelivery`、`TestLoginRegistersAlertDelivery`、`TestChangePasswordRegistersDelivery`、`TestReviewCommentRegistersModerationDelivery`、`TestReviewCommentConcurrentRegistersOnce` | ok |
 | `config` | `TestLoadMailDefaults`、`TestLoadMailEnvOverride`、`TestLoadMailValidation`、`TestLoadMailDisabledAllowsBlankSMTP`、`TestMailRetrySchedule` | ok |
 | `models` | `TestNotificationDeliveryTableName`、`TestNotificationDeliveryStatusConstants`、`TestNotificationEventTypeConstants`、`TestNotificationDeliveryJSONOmitsSensitiveFields` | ok |
 | `cmd/outbox-relay` | `TestRelayTickPublishesNotificationMail`、`TestRelayTickSkipsFutureNotificationRow` | ok |
@@ -1301,4 +1301,93 @@ Docker Hub 在本机 daemon 侧不可达，Mailpit 镜像拉取失败；改用 `
 
 结论：Claim 与到点扫描走 `(next_run_at,id)` 部分索引；清理按批 1000 行可控，但当前无 `(status,updated_at)` 索引，数据量与保留期继续增长后应补索引或改为按 id 游标删除。
 
-未覆盖项：`make check-report TEST_LOG=<log>` 与全量统计块更新，待本次全量运行完成后统一处理。
+
+
+## 18. 迭代 4.5b 邮箱验证（2026-12-13）
+
+实现完成后跑了一次全量；第 2 节统计块即本次运行。新增/改名的用例全部来自 `/tmp/h4-full.log`，均在 `-race` 下 PASS。
+
+**token（`pkg/token`）**
+
+| 用例 | 场景 | 结果 |
+|---|---|---|
+| `TestNewTokenPair` | 32 字节随机、43 字符 base64url 明文 + SHA-256 哈希 | PASS |
+| `TestNewTokenPairRandom` | 连续生成不重复 | PASS |
+| `TestHashStable` | 同一明文哈希稳定，可直接查库 | PASS |
+
+**仓库（`repository`）**
+
+| 用例 | 场景 | 结果 |
+|---|---|---|
+| `TestVerificationCreateTokenFirstTime` | 首次签发写库 | PASS |
+| `TestVerificationCreateTokenInvalidatesOld` | 新 token 作废旧 token | PASS |
+| `TestVerificationCreateTokenPartialUniqueIndex` | 部分唯一索引：每用户最多一个未使用 token | PASS |
+| `TestVerificationFindLatestTokenByUser` | 冷却查询取最新一条 | PASS |
+| `TestVerificationConsumeToken` | CTE 条件更新：消费 token 与标记用户同一语句 | PASS |
+| `TestVerificationConsumeTokenConcurrent` | 并发消费只有一条成功 | PASS |
+| `TestUserRepositoryCreateEvent` | 注册事务内登记投递 | PASS |
+
+**service**
+
+| 用例 | 场景 | 结果 |
+|---|---|---|
+| `TestVerifyEmailSuccess` | 有效 token → 用户 `email_verified_at` 落库 | PASS |
+| `TestVerifyEmailSingleUse` | 同一 token 第二次失败 | PASS |
+| `TestVerifyEmailRejectsInvalidTokens` | 缺失/乱码/过期/已用统一错误 | PASS |
+| `TestVerifyEmailConcurrentOnlyOneSucceeds` | 并发点同一链接只成功一次 | PASS |
+| `TestLoginRejectsUnverifiedEmail` | 密码正确但未验证 → 40301，不签 JWT | PASS |
+| `TestResendVerificationSuccess` | 凭据正确登记新投递 | PASS |
+| `TestResendVerificationVerifiedUserNoop` | 已验证账号不登记投递 | PASS |
+| `TestResendVerificationRejectsBadInput` | 账号不存在/密码错误统一 401 | PASS |
+| `TestResendVerificationCooldown` | 60 秒冷却期内 429 | PASS |
+| `TestResendVerificationConcurrentOnlyOneAllowed` | 并发重发只放行一次 | PASS |
+| `TestResendVerificationOldTokenInvalidAfterWorkerSend` | 重发后旧链接失效 | PASS |
+| `TestRegisterRegistersVerifyDelivery` | 注册事件改为 `register_verify` | PASS |
+
+**handlers**
+
+| 用例 | 场景 | 结果 |
+|---|---|---|
+| `TestVerifyEmailHandlerSuccess` | 200/code=0，响应不回显 token 与哈希，随后登录放行 | PASS |
+| `TestVerifyEmailHandlerRejectsInvalidTokens` | 四种无效输入统一 400/40000 文案 | PASS |
+| `TestVerifyEmailHandlerLogsDoNotLeakToken` | 访问日志只记 path，无 query token | PASS |
+| `TestLoginHandlerRejectsUnverifiedEmail` | 403/40301，message 固定，无 token | PASS |
+| `TestResendVerificationHandlerSuccess` | 200/data=null，登记一条重发投递 | PASS |
+| `TestResendVerificationHandlerRequiresPOST` | GET 同路径 405 | PASS |
+| `TestResendVerificationHandlerRejectsBadInput` | 输入错误 400/401；账号不存在与密码错误 message 完全一致 | PASS |
+| `TestResendVerificationHandlerVerifiedUserNoop` | 已验证 200 且不登记投递 | PASS |
+| `TestResendVerificationHandlerCooldown` | 429/42900 + `Retry-After: 60`，冷却后放行 | PASS |
+
+**日志脱敏（`db`）**
+
+| 用例 | 场景 | 结果 |
+|---|---|---|
+| `TestWithSlogLoggerRedactsEmailInRawSQL` | `Raw(...).Scan` 日志路径：邮箱本地部分脱敏为 `a***@example.com` | PASS |
+| `TestWithSlogLoggerRedactsBcryptHash` | Raw SQL 日志里的 bcrypt 哈希只保留算法与 cost 前缀 | PASS |
+
+**模型与迁移**
+
+| 用例 | 场景 | 结果 |
+|---|---|---|
+| `TestEmailVerificationTokenJSONOmitsTokenHash` | token 行序列化不暴露哈希 | PASS |
+| `TestMigration000009Backfill` | 存量用户回填 `email_verified_at`，四个索引存在 | PASS |
+
+**mail-worker 与 mailer**
+
+| 用例 | 场景 | 结果 |
+|---|---|---|
+| `TestWorkerRegisterVerifyIssuesToken` | 发送时签发 token 并落哈希，邮件含链接 | PASS |
+| `TestWorkerRegisterVerifyRetryRenewsTokenAndMessageID` | 重试重新签发 token，Message-ID 随哈希变化 | PASS |
+| `TestWorkerRegisterVerifyTokenFailureRetries` | token 写库失败按可重试处理 | PASS |
+| `TestWorkerRegisterVerifyLogsDoNotLeakToken` | worker 日志无明文 token | PASS |
+| `TestRenderRegisterVerify` | 注册验证模板渲染 `verify_url` | PASS |
+| `TestRenderRegisterVerifyRejectsMissingURL` | 缺 `verify_url` 渲染失败 | PASS |
+| `TestMessageIDForVerifyChangesWithToken` | `delivery_id + token_hash` 派生 Message-ID | PASS |
+
+**端到端（`cmd/mail-worker`）**
+
+`TestRegisterVerifyLoginEndToEnd`：隔离 schema 内注册 → 捕获 `register_verify` 邮件并解析链接 → 断言邮件明文 token 的哈希与库中一致且库中无明文 → 调用验证接口 → 登录 200 拿 JWT。PASS。
+
+**集成演练**
+
+Mailpit 实收、SMTP 停机重试、消费端停机补发、10 万行 `EXPLAIN` 见 `docs/mail-flow.md` 第十节（2026-12-13 手工演练记录）。

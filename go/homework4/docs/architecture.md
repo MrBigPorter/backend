@@ -411,7 +411,8 @@ flowchart LR
 
 | `event_type` | 触发点 | `event_id` 去重键 |
 |---|---|---|
-| `register_welcome` | 注册成功 | `register_welcome:<user_id>` |
+| `register_verify` | 注册成功（迭代 4.5b 起替代欢迎信） | `register_verify:<user_id>` |
+| `register_verify`（重发） | 重发验证邮件 | `register_verify:<user_id>:<uuid>`（每次重发都是新事件） |
 | `login_alert` | 登录成功 | `login_alert:<user_id>:<uuid>`（每次登录都是独立事件） |
 | `password_changed` | 改密成功 | `password_changed:<user_id>:<token_version>` |
 | `comment_moderation` | 审核通过/拒绝 | `comment_moderation:<comment_id>:<status>` |
@@ -422,7 +423,7 @@ flowchart LR
 
 1. 解析消息 `{delivery_id}`；0 或坏 JSON 记日志后直接 Commit（毒消息不阻塞分区）。
 2. `Claim` 条件更新：`status='pending' AND attempts<max_attempts AND next_run_at<=now() AND locked_at IS NULL`，`attempts+1` 并写 `worker_id/locked_at` 后 `RETURNING`；0 行说明重复、退避未到或已被接管，直接 Commit。
-3. 回表读 `recipient_email` 与 `template_data`，按 `event_type` 渲染主题/纯文本/HTML；模板不含密码、token、评论正文。
+3. 回表读 `recipient_email` 与 `template_data`，按 `event_type` 渲染主题/纯文本/HTML。验证信在**发送这一步**才由 worker 调 `CreateToken` 生成明文 token（作废旧 token、写入新哈希），明文只拼进链接；其余模板不含密码、token、评论正文，库、outbox、日志都不出现明文。
 4. `context.WithTimeout(shutdownCtx, mail_send_timeout)` 内调 SMTP；成功用独立 `persistCtx` 执行 `MarkSent`。
 5. 失败按 `IsRetryable` 与剩余次数分流：可重试且有次数 → `pending` + `next_run_at=now+backoff` + 同时间延迟 outbox；否则 → `failed` + `last_error` + 一条 `notification.email.dlq`。
 
@@ -500,6 +501,15 @@ homework4/
 - 压测（2026-11-29）：中间件附加开销约 0.23ms（一次主键查询），串行 P99 0.43ms，低于 1ms 目标；暂不加缓存
 - `role` 不加入 claims；迭代 4 起鉴权时从数据库读取当前角色，旧 token 无需变更
 
+**邮箱验证 token（迭代 4.5b）**
+
+- 与登录 JWT 完全独立：32 字节 crypto/rand，base64url 编码；数据库只存 SHA-256 哈希
+- 24 小时过期、单次使用；有效期判断用数据库 `now()`，不依赖应用服务器时钟
+- 明文只在 mail-worker 发送时生成，只进入邮件正文的 `verify_url`；DB、outbox、Kafka 消息、日志都只有哈希或 delivery_id
+- 每用户最多一个未使用 token（部分唯一索引）；`CreateToken` 在同一事务里作废旧 token 再插新行，重发成功后旧链接立即失效
+- 消费是一条 CTE：`UPDATE ... WHERE token_hash=? AND used_at IS NULL AND expires_at>now() RETURNING user_id`，再据此更新 `users.email_verified_at`；并发点同一链接只有一条能拿到行
+- 登录门禁：密码正确但 `email_verified_at IS NULL` → 403/`40301`，不签发 JWT、不递增 `token_version`
+
 ## 八、并发设计
 
 | 场景 | 实现 | 覆盖知识点 |
@@ -518,6 +528,8 @@ homework4/
 | stale 回收（迭代 3.5） | `processing` 且 `locked_at` 超阈值时改回 queued 并补 outbox，attempts 耗尽则 failed | 崩溃恢复、超时判定 |
 | 邮件 worker（迭代 4.5） | consumer group 分区分摊；条件 UPDATE 抢占 + attempts+1；手动 Commit；双 context 停机；状态写回用独立 persistCtx | 幂等消费、停机宽限 |
 | 邮件 janitor（迭代 4.5） | 每分钟 stale 回收（`FOR UPDATE SKIP LOCKED`），每小时按保留期批删终态行 | 崩溃恢复、批量清理 |
+| 验证链接消费（迭代 4.5b） | 单条条件 UPDATE CTE：`used_at IS NULL AND expires_at>now()`，`RETURNING user_id`；并发点同一链接只有一条成功 | 条件更新、并发仲裁 |
+| 重发冷却（迭代 4.5b） | 数据库 `created_at` 60 秒兜底 + Redis `SetNX` 专门拦截并发双发；Redis 故障放行不挡正常重发 | 双层限流、降级 |
 | 详情页聚合（迭代 7） | errgroup.WithContext + 超时 + 可选依赖降级 | context 取消、并发收集 |
 | 审核/通知队列（迭代 7） | 有界 channel + worker pool + WaitGroup + 重试 + 幂等 + drain | 背压、重试、优雅退出 |
 | 计数分片（迭代 7） | 分片 atomic.Uint64 + Ticker 批量落库 + 关闭 flush | 分片、批量写 |
@@ -547,6 +559,9 @@ homework4/
 | 邮件消息泄露收件人与正文 | Kafka 或日志里出现邮箱、验证码、评论内容 | 消息只含 `delivery_id`；正文只存库；日志邮箱脱敏（`a***@example.com`）；模板不含密码/token |
 | 邮件收件人头注入 | 换行注入额外收件人或头字段 | 收件人来自库中已校验邮箱；发送前 `mail.ParseAddress`，非法地址按永久失败处理 |
 | SMTP 密码泄漏 | 配置或日志中出现邮件账号密码 | 只从配置/环境变量读取，不打印；`.env.example` 只留空变量名 |
+| 验证 token 泄漏 | 拿到链接即可验证邮箱 | 32 字节随机、24h 过期、单次使用；只存哈希；明文只进邮件；重发即作废旧 token |
+| 访问日志泄漏验证 token | 邮件链接的 query 进日志 | 访问日志只记 path，不记 query；handler 不打印 token |
+| 重发接口被滥用/枚举 | 替他人刷信、探测邮箱是否注册 | 必须同时提供密码；账号不存在与密码错误统一 401；已验证也返回 200；IP 限流 + 60 秒冷却 |
 
 ## 十、迭代 4 用户体系（已落地，2026-12-10 归档）
 
@@ -560,11 +575,13 @@ homework4/
 - 改密成功执行 `token_version + 1`，当前 token 在内的所有旧 token 立即失效；响应 `data=null` 且带 `Cache-Control: no-store`
 - `role` 不加入 JWT；`RequireAuth` 每次按 `user_id` 查询 `token_version` 与 `role`，版本不符 401，数据库故障 503；`RequireAdmin` 基于上下文中从数据库读到的角色判断
 
-## 十一、迭代 4.5a 通知链路（进行中）
+## 十一、迭代 4.5 通知与邮箱验证（4.5a 已落地；4.5b 已实现，2026-12-13）
 
 - 新表 `notification_deliveries`（迁移 000008）：业务事务内按 `event_id` 去重登记，与 `outbox` 同事务写入；API 不连 Kafka、不连 SMTP
-- 四类事件：`register_welcome`、`login_alert`、`password_changed`、`comment_moderation`；模板在 `pkg/mailer`，不含密码、token、评论正文
+- 四类事件：`register_verify`、`login_alert`、`password_changed`、`comment_moderation`；模板在 `pkg/mailer`，除验证信外不含密码、token、评论正文
 - `notification.email`（3 分区，key=`user_id`）消息体只有 `{"delivery_id":N}`；`notification.email.dlq`（1 分区）留档耗尽/永久失败
 - `mail-worker`：Claim 条件更新 → 渲染 → SMTP 发送 → MarkSent；可重试失败按 1m/5m/15m 延迟重投，耗尽或不可重试写 `failed` + DLQ
 - 配置以 `mail_*` / `smtp_*` 为前缀；`mail_enabled=false` 时 worker 启动即退出，dev 默认指向 Mailpit
-- 4.5b（邮箱验证）以后再接：注册欢迎信会切换为验证信，登录新增未验证门禁
+- 4.5b（邮箱验证）：注册事件已切换为 `register_verify`；新增 `POST /auth/resend-verification` 与 `GET /auth/verify-email`；登录新增未验证门禁（403/`40301`）；迁移 000009 加 `users.email_verified_at` 与 `email_verification_tokens`
+- 存量用户迁移时回填 `email_verified_at = now()`，避免上线即全员锁死；新注册用户为空，必须点验证链接
+- 重发接口只登记投递（`register_verify:<uid>:<uuid>`），token 在 worker 发送时生成；60 秒冷却 + Redis SetNX 双层防并发

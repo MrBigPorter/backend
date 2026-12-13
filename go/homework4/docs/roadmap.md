@@ -13,7 +13,7 @@
 | 3.5 | 文件上传、HLS 与转码 Kafka | 头像/附件预签名直传、校验、文件生命周期；视频异步转码与 HLS | R2 直传、暂存+CopyObject、事务性 outbox、Kafka consumer group、独立 ffmpeg worker、分组超时与按用户限流 | 000006 三张新表、up/down、对象存储不随迁移删除 | 已完成并归档（2026-12-08） |
 | 4 | 用户体系 | 昵称、头像绑定、角色、改密码、评论审核/管理员 | RBAC（DB 权威 role，不入 JWT）、RequireAdmin、评论审核状态机 | 加列回填、`avatar_file_id` 外键、大小写不敏感唯一索引 | 已完成并归档（2026-12-10，迁移 000007） |
 | 4.5a | 异步邮件/通知 | 注册欢迎、登录提醒、改密通知、评论审核结果 | 复用事务性 outbox 与 Kafka，`mail-worker` + SMTP，失败重试与死信 | 000008 通知投递表、唯一事件键 | 已完成并归档（2026-12-11，`add-notification-pipeline`）；唯一未验证：compose 内 Mailpit 受 Docker Hub 阻断，收信以宿主机二进制补验 |
-| 4.5b | 邮箱验证 | 一次性验证链接、重发、未验证登录门禁 | token 只存哈希、发送时生成与轮换、存量用户回填 | 000009 `users.email_verified_at` + `email_verification_tokens` | 规划完成，依赖 4.5a（`add-email-verification`） |
+| 4.5b | 邮箱验证 | 一次性验证链接、重发、未验证登录门禁 | token 只存哈希、发送时生成与轮换、存量用户回填、双层冷却 | 000009 `users.email_verified_at` + `email_verification_tokens` | 已实现并验收（2026-12-13，`add-email-verification`） |
 | 5 | 标签系统 | 标签、按标签筛选 | GORM many2many | 关联表、复合主键、唯一约束 | 可交付 |
 | 6 | 生产化收尾 | 无新业务 | Prometheus、Swagger、CORS、CI、lint、全量测试、日志采集（Vector/Alloy → Loki → Grafana）、发布演练 | 版本升级演练、兼容旧代码发布 | 可交付 |
 | 7 | 并发与高负载专项 | 详情聚合、缓存击穿防护、审核/通知队列、计数分片 | errgroup、singleflight、worker pool、atomic 分片、pprof/goleak、连接池调优、Kafka 日志缓冲演练 | 无新增结构（点赞分片依赖点赞功能） | 压测报告 + 并发测试 |
@@ -52,9 +52,9 @@
 
 **边界**：不做敏感词过滤、异步通知、头像上传本身（归 `add-file-upload`）、多实例共享限流/布隆。第 9 组验收已通过：权限矩阵、审核混合并发、头像对抗、迁移生命周期（含 `CONCURRENTLY` 中断恢复）、10 万用户/20 万 pending 数据量 `EXPLAIN`、依赖故障与 `request_id` 可观测性；测试报告见 `docs/test-report.md` 第 9 节。change 已归档到 `openspec/changes/archive/2026-12-10-add-user-system/`。
 
-## 迭代 4.5 — 异步邮件/通知与邮箱验证（已规划，拆成两个 change）
+## 迭代 4.5 — 异步邮件/通知与邮箱验证（4.5a 已归档，4.5b 已实现）
 
-迭代 4.5 拆成两个串行 change，先投递链路、后验证门禁。4.5a 已完成实现、集成验收并归档（2026-12-11，全量 635 顶层 / 0 失败）；4.5b 只规划、未实现。
+迭代 4.5 拆成两个串行 change，先投递链路、后验证门禁。4.5a 已完成实现、集成验收并归档（2026-12-11，全量 635 顶层 / 0 失败）；4.5b 已实现并完成测试矩阵与全量测试（2026-12-13），待归档。
 
 ### 4.5a — `add-notification-pipeline`
 

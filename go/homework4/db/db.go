@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"regexp"
+	"strings"
 	"time"
 
 	"blog/pkg/logger"
@@ -99,13 +101,46 @@ func (l ctxLogger) ParamsFilter(ctx context.Context, sql string, params ...any) 
 //     日志自动带 request_id；
 //  2. 没有（后台任务、测试、或者调用方忘了 WithContext）→ 回退 base，
 //     走全局 logger，和改造前完全一样。
+//
+// emailPattern 匹配 SQL 日志里出现的邮箱。
+var emailPattern = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+
+// bcryptPattern 匹配 bcrypt 哈希（$2a$/$2b$/$2y$ + cost + 53 位）。
+var bcryptPattern = regexp.MustCompile(`\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}`)
+
+// redactSQL 只处理日志文本，不碰真正执行的 SQL：
+//   - 邮箱本地部分换成「首字符 + ***」，域名保留；
+//   - bcrypt 哈希保留算法和 cost 前缀，其余掩掉。
+//
+// 背景：GORM 的 Row() 路径（Raw(...).Scan）会把拼好参数的 SQL 直接交给
+// Trace，绕过 ParamsFilter，所以密码哈希、收件邮箱会出现在日志里。
+func redactSQL(sql string) string {
+	sql = emailPattern.ReplaceAllStringFunc(sql, func(email string) string {
+		at := strings.IndexByte(email, '@')
+		if at <= 0 {
+			return "***"
+		}
+		return email[:1] + "***" + email[at:]
+	})
+	return bcryptPattern.ReplaceAllStringFunc(sql, func(hash string) string {
+		// 前 7 位是 $2a$10$ 这类算法+cost 前缀，保留便于排障。
+		return hash[:7] + "***"
+	})
+}
+
 func (l ctxLogger) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
+	// Row() 路径的 fc 返回的是已拼好参数的 SQL；两个分支都走这一份脱敏。
+	redacted := func() (string, int64) {
+		sql, rows := fc()
+		return redactSQL(sql), rows
+	}
+
 	if req := logger.FromContextIfPresent(ctx); req != nil {
 		gormlogger.NewSlogLogger(req.With("component", "gorm"), l.cfg).
-			Trace(ctx, begin, fc, err) // 带 request_id 的那份
+			Trace(ctx, begin, redacted, err) // 带 request_id 的那份
 		return
 	}
-	l.base.Trace(ctx, begin, fc, err) // 没有请求上下文，走兜底
+	l.base.Trace(ctx, begin, redacted, err) // 没有请求上下文，走兜底
 }
 
 // 编译期检查：只要签名和 gormlogger.Interface 对不上，这里就报错，

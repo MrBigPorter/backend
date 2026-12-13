@@ -24,6 +24,55 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-13 GORM 日志脱敏只对占位符生效，`Raw().Scan` 把邮箱和 bcrypt 明文写进日志
+
+- **现象**：开发环境 info 级别的 GORM 日志里出现完整收件邮箱和密码哈希：
+
+  ```text
+  SQL executed  duration=0.42ms  sql="SELECT 'alice@example.com'::text"
+  SQL executed  duration=0.38ms  sql="SELECT '$2a$10$AxxNvADpy/HDexVfDzB7Cu5U8QFd0VVMgOS43/vXO1VkLlGo2M8ka'::text"
+  ```
+
+  常规 `Where("email = ?", ...)` 生成的日志只显示 `$1`，看起来一直是安全的。
+
+- **影响**：任何用 `db.Raw(...).Scan(...)` 的查询都会把参数拼进日志。本次踩到的是 `recipient_email`（收件人邮箱）和 bcrypt 哈希；其他 raw SQL（审计、统计、人工排障脚本）同样会带出参数。日志会被采集、落盘、转发，邮箱属于个人信息，哈希则可离线暴力破解，违反「日志 MUST 对收件邮箱脱敏」的规格。
+
+- **原因**：两条路径的 SQL 文本来源不同。
+
+  - GORM 链式 API 走 `ParamsFilter`，在 `Trace` 之前把参数替换成 `$1` 占位符，所以日志里本来就没有值。
+  - `Raw(...).Scan(...)` 走 `Row()`，内部用 `traceRecorder` 作为 logger，它的 `fc` 直接返回**已经插值好的** SQL 字符串；`traceRecorder` 自己处理 `ParamsFilter`，再回调外层 logger 的 `Trace`，外层拿到的文本已经没有占位符，脱敏钩子形同虚设。
+
+  ```go
+  // 外层 ctxLogger 只包了 Trace，但 fc 返回的文本早就是拼好的
+  func (l ctxLogger) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
+      // 旧实现直接转交，fc() 里带完整参数
+  }
+  ```
+
+- **解法**（已实现，`db/db.go`）：在 `ctxLogger.Trace` 里把 `fc` 包一层，所有发给下游 logger 的 SQL 都过 `redactSQL`，覆盖链式 API 与 `Raw().Scan` 两条路径：
+
+  ```go
+  var emailPattern = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+  var bcryptPattern = regexp.MustCompile(`\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}`)
+
+  func redactSQL(sql string) string {
+      sql = emailPattern.ReplaceAllStringFunc(sql, func(email string) string {
+          at := strings.IndexByte(email, '@')
+          if at <= 0 { return "***" }
+          return email[:1] + "***" + email[at:]   // a***@example.com
+      })
+      return bcryptPattern.ReplaceAllStringFunc(sql, func(hash string) string {
+          return hash[:7] + "***"                  // 保留 $2a$10$ 前缀便于排障
+      })
+  }
+  ```
+
+  只改日志文本，不触碰真正执行的 SQL 与参数。`token_hash` 是 32 字节随机的 SHA-256，反推不出明文，不额外处理。
+
+- **怎么提前发现**：`TestWithSlogLoggerRedactsEmailInRawSQL` 与 `TestWithSlogLoggerRedactsBcryptHash`（[db/db_test.go](../db/db_test.go)）都用 `conn.Raw("SELECT ?::text", value).Scan(&got)` 复现 `Row()` 的插值路径，断言原始值不在日志里、脱敏形式存在。原则：**日志脱敏要落在 Trace 的最终文本上，而不是只依赖参数过滤器**；凡是绕过 GORM 链式 API 的 raw SQL，都要单独验一遍日志。
+
+- **关联**：[db/db.go](../db/db.go) 的 `redactSQL`、`ctxLogger.Trace`；[db/db_test.go](../db/db_test.go)；[docs/testing.md](testing.md) 的 GORM 日志说明；[docs/test-report.md](test-report.md) §18「日志脱敏（db）」；`add-email-verification` 任务 8.9。
+
 ## 2026-12-08 SIGTERM 后进程卡住，最多等 30s 才退出
 
 - **现象**：`SIGTERM` 后进程迟迟不退出，`janitorWG.Wait()` 卡住。按代码路径推演：若信号恰好落在某一轮 `RunOnce` 执行中，要等这轮自己返回（最坏 30s）才会命中 `case <-stop`。测试里用阻塞 fake 复现了等价场景：取消父 ctx 后，旧实现仍要求等满该轮超时。

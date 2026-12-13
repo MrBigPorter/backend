@@ -1,6 +1,6 @@
 # 邮件通知全链路：业务事务 → outbox → relay → Kafka → mail-worker → SMTP
 
-以「用户 7 注册成功」为例，把一封欢迎信从数据库走到 Mailpit 的每一步拆开。
+以「用户 7 注册成功」为例，把一封验证信从数据库走到 Mailpit 的每一步拆开（迭代 4.5b 起注册信改为 `register_verify`；重发走同一条链路，只是 `event_id` 带随机后缀）。
 配套阅读：[architecture.md](architecture.md) §4.3（架构边界）、[runbook.md](runbook.md) §1.12（排障命令）、[testing.md](testing.md)（测试清单）。
 
 ## 30 秒版：先记住两件事
@@ -49,7 +49,7 @@ sequenceDiagram
     W->>K: Commit offset
 ```
 
-## 三、一条数据走完全程（用户 7，`register_welcome`）
+## 三、一条数据走完全程（用户 7，`register_verify`）
 
 ### 1. 业务事务（`service/auth.go:67`）
 
@@ -59,8 +59,8 @@ sequenceDiagram
 INSERT INTO notification_deliveries
   (event_id, event_type, user_id, recipient_email, template_data,
    status, attempts, max_attempts, next_run_at)
-VALUES ('register_welcome:7', 'register_welcome', 7, 'u7@example.com',
-        '{"nickname":"neo"}', 'pending', 0, 4, now())
+VALUES ('register_verify:7', 'register_verify', 7, 'u7@example.com',
+        '{}', 'pending', 0, 4, now())
 ON CONFLICT (event_id) DO NOTHING
 RETURNING id;
 ```
@@ -215,4 +215,54 @@ pending ──Claim(attempts+1)──► processing ──SMTP ok──► sent
 | worker 主循环与失败分流 | `cmd/mail-worker/worker.go`、`main.go`、`janitor.go` |
 | 模板与 `Message-ID` | `pkg/mailer/template.go` |
 | 配置字段与校验 | `config/config.go` `Mail*`/`SMTP*`、`config/validate.go` `validateMail` |
-| 迁移 | `migrations/000008_notification_deliveries.{up,down}.sql` |
+| 迁移 | `migrations/000008_notification_deliveries.{up,down}.sql`、`migrations/000009_email_verification.{up,down}.sql` |
+
+## 十、手工演练记录（迭代 4.5b，2026-12-13）
+
+环境：本机 Compose 起 `blog-mailpit`（SMTP `:1025`，UI `:8025`）、`blog-kafka`（宿主 `:19092`）、PostgreSQL `:5433`，开发库 `blog` 已迁到版本 9；API `go run .`、`mail-worker` 走默认 SMTP（`localhost:1025`）与 `KAFKA_BROKERS=localhost:19092`。
+
+### 10.1 Mailpit 收信 → 点链接 → 登录（任务 8.3）
+
+| 步骤 | 操作 | 结果 |
+|---|---|---|
+| 1 | `POST /api/v1/register` 注册 `drill_...@example.com` | 201，返回八字段用户，无 token |
+| 2 | Mailpit API `GET /api/v1/messages` 取最新一封「验证你的邮箱」 | 收到，正文含 `http://localhost:8080/api/v1/auth/verify-email?token=...` |
+| 3 | 浏览器/curl 打开邮件里的 `verify_url` | 200，`data:null`；`notification_deliveries` 对应行 `sent` |
+| 4 | 用同一账号密码 `POST /api/v1/auth/login` | 200，返回 JWT；不再走 403 门禁 |
+
+结论：真实 SMTP 路径（Mailpit）下注册 → 收信 → 验证 → 登录闭环成立；邮件里的 token 是唯一出现明文的位置。
+
+### 10.2 SMTP 停机：注册仍 201，恢复后重试可达（任务 8.4）
+
+| 步骤 | 操作 | 结果 |
+|---|---|---|
+| 1 | `docker stop blog-mailpit`（本次演练启动的容器） | 端口 1025 拒绝连接 |
+| 2 | 注册 `fault_smtp_...@example.com`（user 38） | **201**；`notification_deliveries` id=13 `pending` |
+| 3 | worker 首次领取并发送失败 | `attempts=1`，`last_error` 为 SMTP 连接拒绝，按 1m 退避回 `pending` |
+| 4 | `docker start blog-mailpit`，把 id=13 的 `next_run_at` 与对应 outbox `available_at` 置为 `now()` 加速验证 | worker 重试 |
+| 5 | 再查投递与 Mailpit | id=13 `sent`、`attempts=2`；Mailpit 收到「验证你的邮箱」 |
+
+结论：SMTP 不可用时业务事务照常提交，请求不阻塞；恢复后按退避重试成功，未丢信。
+
+### 10.3 消费端停机：注册不阻塞，恢复后补发（任务 8.4）
+
+| 步骤 | 操作 | 结果 |
+|---|---|---|
+| 1 | 停掉本机 `mail-worker`（确认无残留进程） | 消费端下线 |
+| 2 | 注册 `fault_worker_...@example.com`（user 39） | **201**；delivery id=14 `pending/attempts=0` |
+| 3 | 查 outbox | 对应行 `published_at` 已置（relay 正常发布），消息留在 Kafka 分区 1 |
+| 4 | 重启 worker（`KAFKA_BROKERS=localhost:19092`） | consumer group 追上 lag，id=14 领取后 `sent`、`attempts=1`；Mailpit 收到信 |
+
+说明：本次只停了消费端，未停共享 Kafka 容器。API 代码路径不连 Kafka（只写 outbox），因此注册在「broker 不可达 / 消费端下线」两种情况下都不受影响；本演练用消费端下线验证了 API 与投递链路的故障隔离。
+
+### 10.4 10 万行下的索引实测（任务 8.5）
+
+在事务里插入 10 万用户 + 10 万 token，`EXPLAIN (ANALYZE, BUFFERS)` 后回滚：
+
+| 查询 | 计划 | 耗时 |
+|---|---|---|
+| `ConsumeToken`（按 `token_hash` 条件 UPDATE + 标记用户） | `Index Scan using email_verification_tokens_token_hash_key` | 3.638 ms（含外键触发器） |
+| 冷却 `FindLatestTokenByUser`（`user_id` 最新一条） | 加 `(user_id, created_at DESC)` 索引后：`Index Only Scan using email_verification_tokens_user_created_idx` | 0.170 ms |
+| 同上，加索引前 | `Seq Scan`，过滤掉 99999 行 | 3.852 ms |
+
+结论：`ConsumeToken` 命中 token 哈希唯一索引；冷却查询依赖 `000009` 新增的 `email_verification_tokens_user_created_idx`，避免随 token 总量线性退化。

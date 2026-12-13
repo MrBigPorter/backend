@@ -4,6 +4,7 @@ package smoke
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 const defaultBaseURL = "http://localhost:8080"
@@ -167,6 +170,8 @@ func requireRegistered(t *testing.T, st *state) {
 }
 
 // registerUser 注册一个用户，失败直接 Fatal。
+// 迭代 4.5b 起新用户默认未验证，登录会被 403 拦下；冒烟没有收信能力，
+// 因此注册后直连数据库把 email_verified_at 置为 now()，只为继续验证登录之后的接口。
 func registerUser(t *testing.T, username, email, password string) {
 	t.Helper()
 
@@ -174,6 +179,69 @@ func registerUser(t *testing.T, username, email, password string) {
 	resp, raw := post(t, "/register", body)
 	wantStatus(t, resp, raw, http.StatusCreated)
 	wantCode(t, decode(t, raw), 0)
+	markEmailVerified(t, email)
+}
+
+// markEmailVerified 直连数据库标记邮箱已验证。
+// 优先 SMOKE_DATABASE_URL，其次 DATABASE_URL；必须和被测服务连同一个库。
+// 冒烟是手工运行的，缺数据库地址直接失败，避免登录用例被 403 误伤。
+func markEmailVerified(t *testing.T, email string) {
+	t.Helper()
+
+	dsn := os.Getenv("SMOKE_DATABASE_URL")
+	if dsn == "" {
+		dsn = os.Getenv("DATABASE_URL")
+	}
+	if dsn == "" {
+		t.Fatalf("SMOKE_DATABASE_URL 或 DATABASE_URL 未设置，无法把 %s 标记为已验证", email)
+	}
+
+	conn, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("连接数据库失败: %v", err)
+	}
+	defer conn.Close()
+
+	res, err := conn.Exec(
+		`UPDATE users SET email_verified_at = now() WHERE email = $1 AND email_verified_at IS NULL`,
+		email,
+	)
+	if err != nil {
+		t.Fatalf("标记 %s 邮箱已验证失败: %v", email, err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("标记 %s 邮箱已验证影响 %d 行，期望 1 行（用户是否存在？）", email, n)
+	}
+}
+
+// approveComments 直连数据库把评论置为 approved：
+// 迭代 4 起评论默认 pending，公开列表只展示 approved，冒烟要先「审核」。
+func approveComments(t *testing.T, ids []uint) {
+	t.Helper()
+
+	dsn := os.Getenv("SMOKE_DATABASE_URL")
+	if dsn == "" {
+		dsn = os.Getenv("DATABASE_URL")
+	}
+	if dsn == "" {
+		t.Fatalf("SMOKE_DATABASE_URL 或 DATABASE_URL 未设置，无法审核评论")
+	}
+
+	conn, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("连接数据库失败: %v", err)
+	}
+	defer conn.Close()
+
+	for _, id := range ids {
+		res, err := conn.Exec(`UPDATE comments SET status = 'approved' WHERE id = $1 AND status = 'pending'`, id)
+		if err != nil {
+			t.Fatalf("审核评论 %d 失败: %v", id, err)
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			t.Fatalf("审核评论 %d 影响 %d 行，期望 1 行", id, n)
+		}
+	}
 }
 
 // login 登录并返回 token 和用户 id。
@@ -232,7 +300,11 @@ func TestSmoke(t *testing.T) {
 		}
 
 		// 响应字段必须和 DTO 完全一致，多一个字段都算契约变化。
-		wantKeys := []string{"id", "username", "email", "created_at"}
+		// 迭代 4 起统一为八字段用户视图。
+		wantKeys := []string{
+			"id", "username", "email", "nickname",
+			"avatar_url", "role", "created_at", "updated_at",
+		}
 		if len(got.Data) != len(wantKeys) {
 			t.Fatalf("响应字段数 = %d, 期望 %d，实际: %+v", len(got.Data), len(wantKeys), got.Data)
 		}
@@ -242,6 +314,8 @@ func TestSmoke(t *testing.T) {
 			}
 		}
 
+		// 冒烟不读邮件：直接改库标记已验证，否则后面的登录全部 403。
+		markEmailVerified(t, st.email)
 		st.registered = true
 	})
 
@@ -622,8 +696,8 @@ func TestSmoke(t *testing.T) {
 			if got.Data["username"] != st.username {
 				t.Fatalf("username = %v, 期望 %q", got.Data["username"], st.username)
 			}
-			// DTO 六字段，不能泄露 status/deleted_at。
-			wantKeys := []string{"id", "content", "post_id", "user_id", "username", "created_at"}
+			// DTO 九字段；status 由服务端决定为 pending，伪造值被忽略。
+			wantKeys := []string{"id", "content", "post_id", "user_id", "username", "nickname", "avatar_url", "status", "created_at"}
 			if len(got.Data) != len(wantKeys) {
 				t.Fatalf("评论字段数 = %d, 期望 %d，实际: %+v",
 					len(got.Data), len(wantKeys), got.Data)
@@ -633,6 +707,9 @@ func TestSmoke(t *testing.T) {
 					t.Fatalf("评论缺少字段 %q: %+v", k, got.Data)
 				}
 			}
+			if got.Data["status"] != "pending" {
+				t.Fatalf("status = %v, 期望 pending（伪造的 rejected 应被忽略）", got.Data["status"])
+			}
 
 			id, _ := got.Data["id"].(float64)
 			commentIDs = append(commentIDs, uint(id))
@@ -641,7 +718,24 @@ func TestSmoke(t *testing.T) {
 			t.Fatalf("评论 id 异常: %+v", commentIDs)
 		}
 
-		// 公开列表：无 token 可读，按 created_at ASC, id ASC 返回。
+		// 未审核的评论不出现在公开列表。
+		resp, raw = request(t, http.MethodGet, commentsPath, "", "")
+		wantStatus(t, resp, raw, http.StatusOK)
+		var pendingList struct {
+			Code int `json:"code"`
+			Data struct {
+				Items []map[string]any `json:"items"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &pendingList); err != nil {
+			t.Fatalf("评论列表不是合法 JSON: %v，原始内容: %s", err, raw)
+		}
+		if len(pendingList.Data.Items) != 0 {
+			t.Fatalf("pending 评论出现在公开列表: %s", raw)
+		}
+
+		// 审核通过后公开列表：无 token 可读，按 created_at ASC, id ASC 返回。
+		approveComments(t, commentIDs)
 		resp, raw = request(t, http.MethodGet, commentsPath, "", "")
 		wantStatus(t, resp, raw, http.StatusOK)
 

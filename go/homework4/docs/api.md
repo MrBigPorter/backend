@@ -60,7 +60,11 @@
 | 4 | PUT | /api/v1/users/me/password | 是 | 修改密码 |
 | 4 | GET | /api/v1/admin/comments/pending | 是（admin） | 待审核评论队列 |
 | 4 | PATCH | /api/v1/admin/comments/:id/status | 是（admin） | 审核评论：通过/拒绝 |
+| 4.5b | GET | /api/v1/auth/verify-email?token= | 否 | 点击邮件链接完成邮箱验证 |
+| 4.5b | POST | /api/v1/auth/resend-verification | 否 | 重发验证邮件，凭据正确 + 60 秒冷却 |
 | 5 | POST | /api/v1/posts | 是 | 创建文章时带 `tags: ["go","gorm"]` |
+
+**迭代 4.5b（邮箱验证）新增两个公开接口，并改变登录语义。** 未验证邮箱的用户密码正确也不能登录，返回 403/`40301`。注册响应结构不变；验证邮件由 mail-worker 在发送时才生成 token，明文只出现在邮件链接里。
 
 **迭代 4.5a（通知邮件）不新增 HTTP 接口。** 注册、登录、改密、评论审核的请求与响应保持不变；邮件由服务端在业务事务里写 `notification_deliveries` + `outbox`，再经 `outbox-relay → Kafka → mail-worker → SMTP` 异步发送。发送失败不会改变本次 HTTP 状态码，也不会回滚已提交的业务。链路细节见 [mail-flow.md](mail-flow.md)。
 
@@ -89,7 +93,7 @@ Content-Type: application/json
 {"code":0,"message":"ok","data":{"id":1,"username":"porter","email":"porter@example.com","nickname":"porter","avatar_url":"","role":"user","created_at":"2026-11-28T10:00:00Z","updated_at":"2026-11-28T10:00:00Z"}}
 ```
 
-注册成功后 `nickname` 默认等于 `username`，`avatar_url` 为空字符串，`role` 为 `user`。
+注册成功后 `nickname` 默认等于 `username`，`avatar_url` 为空字符串，`role` 为 `user`。同一事务会登记一封 `register_verify` 投递，mail-worker 随后发送验证邮件；在用户点击链接前，登录会返回 403/`40301`（详见下文「邮箱验证」）。
 
 - 400 缺字段 / 长度或字符不合法 / 邮箱格式错误 / body 不是合法 JSON（`code=40000`）
 - 409 用户名或邮箱已被注册，统一提示「用户名或邮箱已被注册」，不区分具体字段（`code=40900`）
@@ -126,11 +130,68 @@ Content-Type: application/json
 
 - 400 缺字段 / 非法 JSON / password 超过 72 字节 / body 超过 1MB（`code=40000`）
 - 401 账号不存在或密码错误，统一「用户名或密码错误」，不区分原因（`code=40100`）
+- 403 密码正确但邮箱未验证（`code=40301`，message「邮箱未验证，请先完成邮箱验证」）；不签发 token，不递增 `token_version`，现有 token 不受影响
 - 500 数据库或 token 签发失败（`code=50000`）
 
 **单端登录**：同一账号再次登录成功后，之前签发的 token 立即失效（受保护接口返回 401「登录已失效，请重新登录」）。登录失败不会影响现有 token。
 
 完整错误码见 [errors.md](errors.md)。
+
+### 邮箱验证（迭代 4.5b）
+
+两个接口都免鉴权，挂在公开组，受 IP 限流与 3s 超时约束。注册成功后 mail-worker 会发一封验证邮件，链接形如：
+
+```text
+{mail_verify_base_url}/api/v1/auth/verify-email?token=<32 字节随机串>
+```
+
+token 只出现在邮件正文里：数据库只存 SHA-256 哈希，outbox 与日志都没有明文，24 小时过期、单次使用。
+
+#### 点击验证链接
+
+```http
+GET /api/v1/auth/verify-email?token=abc123...
+```
+
+成功返回 200，`data` 为 `null`：
+
+```json
+{"code":0,"message":"ok","data":null}
+```
+
+错误：
+
+- 400 `token` 缺失/空串/不存在/已使用/已过期/已被重发替换，统一 message「验证链接无效或已过期」（`code=40000`）
+- 500 数据库故障（`code=50000`）
+
+同一链接只能成功一次。验证成功后用户仍需用账号密码重新登录；此时 `email_verified_at` 已写入，登录不再返回 403。
+
+#### 重发验证邮件
+
+```http
+POST /api/v1/auth/resend-verification
+Content-Type: application/json
+
+{"email":"porter@example.com","password":"123456"}
+```
+
+| 字段 | 规则 |
+|---|---|
+| email | 必填，trim + 转小写，合法邮箱格式 |
+| password | 必填，≤72 字节；用于证明是账号本人，防止替他人刷信 |
+
+成功返回 200，`data` 为 `null`：
+
+```json
+{"code":0,"message":"ok","data":null}
+```
+
+- 邮箱已验证：同样返回 200，但不登记投递、不发信，避免通过响应差异判断验证状态
+- 账号不存在或密码错误：401/`40100`「用户名或密码错误」；账号不存在时也执行 dummy bcrypt，抹平时间差
+- 60 秒冷却内重复请求：429/`42900`「操作过于频繁，请稍后再试」，`Retry-After: 60`
+- 400 字段缺失/空串/非法 JSON/密码超 72 字节（`code=40000`）；500 数据库或事件登记失败（`code=50000`）
+
+重发只登记一条 `register_verify:<user_id>:<uuid>` 投递事件，真正生成新 token 是在 mail-worker 发送时；发送事务会作废旧 token，因此旧链接在重发成功后立即失效。冷却由数据库最近签发时间（60 秒）与 Redis `SetNX` 两层组成：数据库是重启不丢的兜底，Redis 只拦并发双发。
 
 ### 当前用户资料（迭代 4）
 

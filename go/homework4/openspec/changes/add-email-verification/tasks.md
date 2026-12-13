@@ -57,23 +57,24 @@
 
 ## 7. 错误码、配置与文档
 
-- [ ] 7.1 `docs/errors.md` 新增 `40301`（403，「邮箱未验证」）与验证/重发接口的错误映射；验证：总表与接口表覆盖 40000/40100/40301/42900/50000
-- [ ] 7.2 `docs/api.md` 新增两个接口的请求、响应、错误码与限流说明；验证：示例与 handler 测试一致
-- [ ] 7.3 `docs/environment.md` 与 `.env.example` 新增 `mail_verify_base_url`（dev 默认 `http://localhost:8080`，prod 必填）；确认无需新增 SMTP 变量；验证：变量名与 config 字段、模板测试一致
-- [ ] 7.4 `docs/architecture.md` 的并发表与安全风险加入验证 token 生命周期与门禁；验证：文档与 `design.md` 一致
-- [ ] 7.5 `docs/requirements.md`、`docs/roadmap.md`、`README.md` 更新 4.5b 状态与能力清单；验证：三处描述一致
-- [ ] 7.6 `docs/runbook.md` 增加 token 表清理建议（如 `DELETE FROM email_verification_tokens WHERE expires_at < now() - interval '7 days';`）、000009 回滚、全员未验证的应急处理；验证：命令可在本地测试库执行
+- [x] 7.1 `docs/errors.md` 新增 `40301`（403，「邮箱未验证」）与验证/重发接口的错误映射；验证：总表与接口表覆盖 40000/40100/40301/42900/50000
+- [x] 7.2 `docs/api.md` 新增两个接口的请求、响应、错误码与限流说明；验证：示例与 handler 测试一致
+- [x] 7.3 `docs/environment.md` 与 `.env.example` 新增 `mail_verify_base_url`（dev 默认 `http://localhost:8080`，prod 必填）；确认无需新增 SMTP 变量；验证：变量名与 config 字段、模板测试一致
+- [x] 7.4 `docs/architecture.md` 的并发表与安全风险加入验证 token 生命周期与门禁；验证：文档与 `design.md` 一致
+- [x] 7.5 `docs/requirements.md`、`docs/roadmap.md`、`README.md` 更新 4.5b 状态与能力清单；验证：三处描述一致
+- [x] 7.6 `docs/runbook.md` 增加 token 表清理建议（如 `DELETE FROM email_verification_tokens WHERE expires_at < now() - interval '7 days';`）、000009 回滚、全员未验证的应急处理；验证：命令可在本地测试库执行
 
 ## 8. 测试影响与集成验收
 
-- [ ] 8.1 更新 `registerAndLogin`、`registerAdmin` 与 smoke 辅助：注册后直连测试库置 `email_verified_at=now()`；验证：既有集成与 smoke 测试恢复通过
-- [ ] 8.2 新增真实链路辅助：注册 → 用 `mailertest.Fake` 捕获 `register_verify` 渲染结果并解析出验证链接 → 调用验证接口 → 登录成功；验证：端到端测试通过，断言链接 token 与库中哈希匹配
-- [ ] 8.3 集成：compose 起 Mailpit，注册后在 Mailpit 取验证链接并完成验证、登录；镜像不可达时沿用 4.5a 做法，用 `go install` 的 Mailpit 二进制在宿主机补验；验证：手工演练记录写入 `docs/mail-flow.md`
-- [ ] 8.4 故障：SMTP 停机时注册仍 201，验证信重试后可达；Kafka 停机不阻塞注册；验证：演练记录
-- [ ] 8.5 数据量：10 万 token 行下 `ConsumeToken` 走 `token_hash` 唯一索引、冷却查询走 `user_id` 索引；验证：`EXPLAIN (ANALYZE, BUFFERS)` 记录
-- [ ] 8.6 安全：日志无 token、响应无 token/哈希、重发不泄露账号、40301 不泄露密码对错之外的信息；验证：日志抽查与测试断言
-- [ ] 8.7 运行 `make check-matrix`、`make check-tests`、`make check-report TEST_LOG=<log>`；验证：三条命令全部通过
-- [ ] 8.8 `openspec validate add-email-verification --strict` 通过，MODIFIED 场景与 change 1 归档后的主 spec 对齐；验证：命令输出 valid
+- [x] 8.1 更新 `registerAndLogin`、`registerAdmin` 与 smoke 辅助：注册后直连测试库置 `email_verified_at=now()`；验证：既有集成与 smoke 测试恢复通过
+- [x] 8.2 新增真实链路辅助：注册 → 用 `mailertest.Fake` 捕获 `register_verify` 渲染结果并解析出验证链接 → 调用验证接口 → 登录成功；验证：端到端测试通过，断言链接 token 与库中哈希匹配
+- [x] 8.3 集成：compose 起 Mailpit，注册后在 Mailpit 取验证链接并完成验证、登录；镜像不可达时沿用 4.5a 做法，用 `go install` 的 Mailpit 二进制在宿主机补验；验证：手工演练记录写入 `docs/mail-flow.md`
+- [x] 8.4 故障：SMTP 停机时注册仍 201，验证信重试后可达；Kafka 停机不阻塞注册；验证：演练记录
+- [x] 8.5 数据量：10 万 token 行下 `ConsumeToken` 走 `token_hash` 唯一索引、冷却查询走 `user_id` 索引；验证：`EXPLAIN (ANALYZE, BUFFERS)` 记录
+- [x] 8.6 安全：日志无 token、响应无 token/哈希、重发不泄露账号、40301 不泄露密码对错之外的信息；验证：日志抽查与测试断言
+- [x] 8.7 运行 `make check-matrix`、`make check-tests`、`make check-report TEST_LOG=<log>`；验证：三条命令全部通过
+- [x] 8.8 `openspec validate add-email-verification --strict` 通过，MODIFIED 场景与 change 1 归档后的主 spec 对齐；验证：命令输出 valid
+- [x] 8.9 修复 GORM `Raw().Scan` 绕过参数过滤导致的 SQL 日志泄漏：`db/db.go` 的 `ctxLogger.Trace` 统一过 `redactSQL`，邮箱脱敏为 `a***@example.com`、bcrypt 保留 `$2a$10$` 前缀；回灌 `TestWithSlogLoggerRedactsEmailInRawSQL`、`TestWithSlogLoggerRedactsBcryptHash`，记录见 `docs/bugs.md` 2026-12-13 条目；验证：两个测试通过、`make check-report` 一致
 
 ### 测试矩阵
 
@@ -85,7 +86,7 @@
 | 异常故障 | 覆盖 | 任务 3.4、8.4 |
 | 生命周期 | 覆盖 | 任务 1.3–1.6、2.5、3.2–3.4、5.3、6.6 |
 | 数据量 | 覆盖 | 任务 1.6、8.5 |
-| 安全 | 覆盖 | 任务 2.1、3.5、5.4–5.5、6.2、8.6 |
+| 安全 | 覆盖 | 任务 2.1、3.5、5.4–5.5、6.2、8.6、8.9 |
 
 ## Workflow follow-up
 

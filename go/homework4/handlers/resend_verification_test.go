@@ -91,6 +91,9 @@ func TestResendVerificationHandlerRejectsBadInput(t *testing.T) {
 		{"邮箱为空", `{"email":"","password":"secret123"}`, http.StatusBadRequest, 40000},
 		{"非法 JSON", `{`, http.StatusBadRequest, 40000},
 	}
+	// 账号不存在与密码错误必须返回完全相同的 401 响应，
+	// 否则攻击者能通过文案差异枚举已注册邮箱。
+	sameCredentialMessage := ""
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := postJSON(t, engine, "/api/v1/auth/resend-verification", tc.body)
@@ -103,6 +106,14 @@ func TestResendVerificationHandlerRejectsBadInput(t *testing.T) {
 			}
 			if resp.Message == "" {
 				t.Fatal("message 不能为空")
+			}
+			if tc.wantStatus == http.StatusUnauthorized {
+				if sameCredentialMessage == "" {
+					sameCredentialMessage = resp.Message
+				} else if resp.Message != sameCredentialMessage {
+					t.Fatalf("账号不存在与密码错误的 message 不一致: %q vs %q",
+						sameCredentialMessage, resp.Message)
+				}
 			}
 		})
 	}

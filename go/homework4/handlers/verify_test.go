@@ -67,6 +67,14 @@ func TestVerifyEmailHandlerSuccess(t *testing.T) {
 	if strings.Contains(rec.Body.String(), plain) {
 		t.Fatal("响应回显了 token")
 	}
+	// 响应也不能回显库里的哈希：哈希同样是可重放的凭据材料。
+	var tokenRow models.EmailVerificationToken
+	if err := conn.First(&tokenRow, "user_id = ?", userID).Error; err != nil {
+		t.Fatalf("查询 token 行失败: %v", err)
+	}
+	if strings.Contains(rec.Body.String(), tokenRow.TokenHash) {
+		t.Fatal("响应回显了 token 哈希")
+	}
 
 	var user models.User
 	if err := conn.First(&user, userID).Error; err != nil {

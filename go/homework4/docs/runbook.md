@@ -441,6 +441,58 @@ janitor 每小时删一批 `sent`/`failed` 且 `updated_at < now() - mail_retent
 
 SIGTERM 后 worker 停止拉取，但已领取的邮件会在 `mail_shutdown_timeout`（默认 15s）内发完并写回状态；未 commit 的 Kafka 消息下次重投。容器 `stop_grace_period` 为 40s，比宽限期长，正常不会被强杀。
 
+### 1.13 邮箱验证 token 维护（迭代 4.5b）
+
+验证 token 存在 `email_verification_tokens`，只存 SHA-256 哈希，字段：`user_id`、`token_hash`、`expires_at`、`used_at`、`created_at`。过期或已用 token 不再有业务作用，可定期清理：
+
+```bash
+# 先看规模
+docker exec blog-db psql -U blog -d blog -c \
+  "SELECT count(*) FILTER (WHERE used_at IS NULL AND expires_at > now()) AS active,
+          count(*) FILTER (WHERE used_at IS NOT NULL OR expires_at <= now()) AS stale
+   FROM email_verification_tokens;"
+
+# 删除过期超过 7 天的；无需停服
+docker exec blog-db psql -U blog -d blog -c \
+  "DELETE FROM email_verification_tokens WHERE expires_at < now() - interval '7 days';"
+```
+
+排查用户收不到验证邮件时，按顺序看：
+
+```bash
+# 1. 用户是否真的未验证
+docker exec blog-db psql -U blog -d blog -c \
+  "SELECT id, email, email_verified_at FROM users WHERE email = 'user@example.com';"
+
+# 2. 是否登记了投递、卡在哪个状态
+docker exec blog-db psql -U blog -d blog -c \
+  "SELECT id, event_id, status, attempts, next_run_at, last_error
+   FROM notification_deliveries
+   WHERE event_id LIKE 'register_verify:%' ORDER BY id DESC LIMIT 10;"
+
+# 3. 是否真的签发过 token（created_at 也是重发冷却的依据）
+docker exec blog-db psql -U blog -d blog -c \
+  "SELECT id, user_id, expires_at, used_at, created_at
+   FROM email_verification_tokens WHERE user_id = 1 ORDER BY created_at DESC;"
+```
+
+常见原因：`mail_verify_base_url` 还是 `http://localhost:8080`（用户点不开）、SMTP/Mailpit 未启动、投递行 `failed`（看 `last_error`）、60 秒冷却内重复点击。修复外部依赖后可让用户重新点“重发”，或按 1.12 重放投递行。
+
+**紧急放行（所有用户都被门禁挡住）**：迁移 000009 已把存量用户回填为已验证；若新环境顺序错误或迁移回填失败，可手工解锁全部未验证用户：
+
+```bash
+docker exec blog-db psql -U blog -d blog -c \
+  "UPDATE users SET email_verified_at = now() WHERE email_verified_at IS NULL;"
+```
+
+这会让这些账号跳过邮箱验证，只应作为事故止损；恢复后应审计哪些账号被手工放行。
+
+**迁移 000009 回滚是有损的**：`down` 会删除 `email_verification_tokens` 和 `users.email_verified_at`，所有验证状态与未使用 token 一并丢失；回滚后必须同时回退到不含门禁的二进制，否则登录门禁会因缺列报错。生产回滚前先备份：
+
+```bash
+docker exec blog-db pg_dump -U blog -d blog -t email_verification_tokens -t users > backup-000009.sql
+```
+
 ## 二、测试环境
 
 测试用独立库 `blog_test`，不碰开发库。
@@ -758,7 +810,7 @@ go run ./cmd/migrate up        # 8，结构恢复
 
 ### 3.5 迭代 4.5b（000009 邮箱验证）迁移
 
-前置：`make migrate-version` 必须是 `version=8 dirty=false`，且 `notification_deliveries` 表已存在。000009 给 `users` 加 `email_verified_at`（存量回填 `now()`）、新建 `email_verification_tokens` 与三个索引；不改投递表，没有 `CONCURRENTLY`。
+前置：`make migrate-version` 必须是 `version=8 dirty=false`，且 `notification_deliveries` 表已存在。000009 给 `users` 加 `email_verified_at`（存量回填 `now()`）、新建 `email_verification_tokens` 与四个索引（`token_hash` 唯一、未使用 token 部分唯一、`expires_at`、`(user_id, created_at DESC)`）；不改投递表，没有 `CONCURRENTLY`。
 
 **空库演练**
 

@@ -53,6 +53,7 @@ UPDATE users SET email_verified_at = now() WHERE email_verified_at IS NULL; -- �
 - `UNIQUE (token_hash)`
 - `UNIQUE (user_id) WHERE used_at IS NULL`：每用户最多一个未使用 token；生成新 token 时先把旧的 `used_at=now()`。
 - `(expires_at)` 供清理任务使用（清理不在本 change 实现，登记为后续任务）。
+- `(user_id, created_at DESC)` 供重发冷却取最近一次签发时间；10 万 token 下必须走索引，不能全表扫描。
 
 不存 `delivery_id`：token 生命周期与投递重试解耦，避免重试把已发送的链接状态搞乱；重试生成新 token，最新邮件为准。
 
@@ -119,7 +120,7 @@ SELECT user_id FROM consumed;
 
 1. 查账号（含 `password`、`token_version`、`email_verified_at`）。
 2. bcrypt 校验；失败 → 401/`40100`（与不存在账号耗时等价）。
-3. 密码正确但 `email_verified_at IS NULL` → 403/`40301`、message「邮箱未验证」，不签 JWT、不递增 `token_version`、不登记 `login_alert`。
+3. 密码正确但 `email_verified_at IS NULL` → 403/`40301`、message「邮箱未验证，请先完成邮箱验证」，不签 JWT、不递增 `token_version`、不登记 `login_alert`。
 4. 已验证 → 原有签发流程 + `login_alert` 投递。
 
 `40301` 为新错误码，与 `40300`（无权限）区分；错误响应仍走统一信封与 `request_id`。

@@ -200,7 +200,7 @@
 - `idx_notification_deliveries_stale (locked_at) WHERE status='processing'`：崩溃回收。
 - `idx_notification_deliveries_user (user_id, created_at DESC, id DESC)`：按用户排查。
 
-状态机：`pending → processing → sent | failed`。`event_type` 当前为 `register_welcome` / `login_alert` / `password_changed` / `comment_moderation`，4.5b 会把注册事件换成 `register_verify`。`event_id` 约定见迭代 4.5a 的 `design.md`。
+状态机：`pending → processing → sent | failed`。`event_type` 当前为 `register_verify` / `login_alert` / `password_changed` / `comment_moderation`（迭代 4.5b 起注册事件由 `register_welcome` 切换为 `register_verify`）。`event_id` 约定见迭代 4.5a 的 `design.md`。
 
 **down 有损**：`000008` 的 down 直接 `DROP TABLE notification_deliveries`，所有待发与历史投递记录丢失；用户、文章、评论不受影响。
 
@@ -220,6 +220,7 @@
 - `email_verification_tokens_token_hash_key UNIQUE (token_hash)`：按哈希定位 token，同时防止重复。
 - `email_verification_tokens_user_unused_uidx UNIQUE (user_id) WHERE used_at IS NULL`：每用户最多一条未使用 token；生成新 token 时先 `UPDATE ... SET used_at=now()`，并发插入由该索引仲裁。
 - `email_verification_tokens_expires_at_idx (expires_at)`：供后续清理任务使用。
+- `email_verification_tokens_user_created_idx (user_id, created_at DESC)`：重发冷却取最近一条 token 的签发时间；没有它 10 万行时冷却查询会全表扫描。
 
 明文 token 只出现在邮件链接里，数据库只存 SHA-256 哈希。验证接口用条件 UPDATE `WHERE token_hash=? AND used_at IS NULL AND expires_at > now()` 消费 token，并在同一事务内写 `users.email_verified_at`；重复、过期或未知哈希都返回同一种 400。
 
@@ -451,7 +452,7 @@ CREATE INDEX idx_notification_deliveries_user
 ```
 
 - 只新建一张表，**不改** `users`/`posts`/`comments`/`outbox`，旧代码可在版本 8 上继续运行。
-- `event_type` 不设 CHECK：4.5b 会把 `register_welcome` 换成 `register_verify`，加枚举会逼出一次额外迁移。
+- `event_type` 不设 CHECK：事件类型随迭代演进（4.5b 已把 `register_welcome` 换成 `register_verify`），加枚举会逼出额外迁移。
 - down 先删三个索引再删表；投递记录全部丢失，属于有损回退。
 
 ## 四、迁移规范

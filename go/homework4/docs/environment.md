@@ -142,8 +142,9 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 | `SMTP_FROM` | `no-reply@blog.local` | 发件地址，必须是合法邮箱 |
 | `SMTP_FROM_NAME` | `博客` | 显示名，按 QEncoding 编码 |
 | `SMTP_TLS_MODE` | `none`（dev）/ `starttls`（prod） | `none` / `starttls` / `tls` |
+| `MAIL_VERIFY_BASE_URL` | `http://localhost:8080` | 验证邮件链接前缀，必须是 http/https 完整地址；prod 必须改成对外可访问的域名（如 `https://blog.example.com`），否则用户收到的链接打不开 |
 
-- 启动校验：`mail_workers` 1–8；`mail_max_attempts` 1–10；发送超时 1–30s；stale lock 1–30m 且大于发送超时；关闭宽限 5s–1m；保留期 1–365 天；topic/消费组非空；退避可解析；SMTP 端口 1–65535、TLS 模式三选一。`mail_enabled=true` 时 `smtp_host`、`smtp_from` 必填，且 `smtp_from` 必须能通过 `mail.ParseAddress`
+- 启动校验：`mail_verify_base_url` 非空且为 http/https 完整地址；`mail_workers` 1–8；`mail_max_attempts` 1–10；发送超时 1–30s；stale lock 1–30m 且大于发送超时；关闭宽限 5s–1m；保留期 1–365 天；topic/消费组非空；退避可解析；SMTP 端口 1–65535、TLS 模式三选一。`mail_enabled=true` 时 `smtp_host`、`smtp_from` 必填，且 `smtp_from` 必须能通过 `mail.ParseAddress`
 - 关闭邮件功能：`mail_enabled=false` 时 worker 在连库、连 SMTP 之前正常退出，进程不会反复重启
 - 本地 Mailpit：`docker compose up -d mailpit mail-worker`；1025 是 SMTP 端口，8025 是 Web UI。Mailpit 无认证、明文，只用于本地
 - 优先级与其它配置一致：环境变量 > yaml。生产只通过环境变量注入 `SMTP_*`，yaml 里保持空值

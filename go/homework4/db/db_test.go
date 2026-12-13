@@ -67,6 +67,49 @@ func TestWithSlogLoggerParameterizedSQL(t *testing.T) {
 	}
 }
 
+// 原始 SQL 的 Row 路径（Raw(...).Scan，投递登记用的就是它）会绕过 ParamsFilter，
+// 参数值会被拼进日志；日志层必须对邮箱做脱敏，否则 dev 的 Info 日志与
+// 排障时的生产日志都会出现 PII。
+// 期望规则：本地部分保留首字符，其余替换为 ***，域名保留。
+func TestWithSlogLoggerRedactsEmailInRawSQL(t *testing.T) {
+	conn, buf := openTestDB(t, slog.LevelInfo)
+
+	var got string
+	if err := conn.Raw(
+		`SELECT ?::text`,
+		"alice@example.com",
+	).Scan(&got).Error; err != nil {
+		t.Fatalf("执行原始 SQL 失败: %v", err)
+	}
+
+	out := buf.String()
+	if strings.Contains(out, "alice@example.com") {
+		t.Fatalf("SQL 日志泄露了原始邮箱: %s", out)
+	}
+	if !strings.Contains(out, "a***@example.com") {
+		t.Fatalf("SQL 日志没有出现脱敏邮箱 %q: %s", "a***@example.com", out)
+	}
+}
+
+// bcrypt 哈希属于凭据材料，Raw SQL 日志里同样不能出现完整值。
+func TestWithSlogLoggerRedactsBcryptHash(t *testing.T) {
+	conn, buf := openTestDB(t, slog.LevelInfo)
+
+	const hash = "$2a$10$AxxNvADpy/HDexVfDzB7Cu5U8QFd0VVMgOS43/vXO1VkLlGo2M8ka"
+	var got string
+	if err := conn.Raw(`SELECT ?::text`, hash).Scan(&got).Error; err != nil {
+		t.Fatalf("执行原始 SQL 失败: %v", err)
+	}
+
+	out := buf.String()
+	if strings.Contains(out, hash) {
+		t.Fatalf("SQL 日志泄露了完整 bcrypt 哈希: %s", out)
+	}
+	if !strings.Contains(out, "$2a$10$***") {
+		t.Fatalf("SQL 日志没有出现脱敏哈希前缀: %s", out)
+	}
+}
+
 func TestWithSlogLoggerSlowQuery(t *testing.T) {
 	conn, buf := openTestDB(t, slog.LevelWarn)
 

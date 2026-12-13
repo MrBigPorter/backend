@@ -26,3 +26,8 @@ CREATE UNIQUE INDEX email_verification_tokens_user_unused_uidx
 -- 供后续清理过期 token 使用
 CREATE INDEX email_verification_tokens_expires_at_idx
     ON email_verification_tokens (expires_at);
+
+-- 重发冷却按 user_id 取最近一条 created_at；没有这个索引，10 万行时会全表扫描。
+-- 部分唯一索引只覆盖「未使用」的 token，不能替代这里「所有 token」的排序查询。
+CREATE INDEX email_verification_tokens_user_created_idx
+    ON email_verification_tokens (user_id, created_at DESC);
