@@ -8,7 +8,7 @@
 
 ### Requirement: 版本化数据库迁移
 
-数据库结构 MUST 由 `migrations/` 下的版本化 SQL 管理，通过 `schema_migrations` 记录当前版本；应用启动 MUST NOT 执行 `AutoMigrate`。空库执行 `up` MUST 建立与现有环境一致的 `users`、`posts`、`comments` 表及索引/外键；`down` MUST 能按版本回退。000004 MUST 按「加可空无默认列 → 回填 `status='published'` → 设置默认 `draft` 与 NOT NULL → 建 CHECK/索引」的顺序执行，down 1 属有损回退。000006 MUST 在版本 5 之上创建 `files`、`video_transcodes`、`outbox`，down MUST 先删 `outbox`、`video_transcodes`，再删 `files`。000007 MUST 在版本 6 之上增加用户资料列、`avatar_file_id` 外键、角色约束与两个索引，down MUST 按相反顺序回退。000008 MUST 在版本 7 之上创建 `notification_deliveries` 及其唯一约束与查询索引，MUST NOT 修改既有表；down MUST 先删索引再删表。
+数据库结构 MUST 由 `migrations/` 下的版本化 SQL 管理，通过 `schema_migrations` 记录当前版本；应用启动 MUST NOT 执行 `AutoMigrate`。空库执行 `up` MUST 建立与现有环境一致的 `users`、`posts`、`comments` 表及索引/外键；`down` MUST 能按版本回退。000004 MUST 按「加可空无默认列 → 回填 `status='published'` → 设置默认 `draft` 与 NOT NULL → 建 CHECK/索引」的顺序执行，down 1 属有损回退。000006 MUST 在版本 5 之上创建 `files`、`video_transcodes`、`outbox`，down MUST 先删 `outbox`、`video_transcodes`，再删 `files`。000007 MUST 在版本 6 之上增加用户资料列、`avatar_file_id` 外键、角色约束与两个索引，down MUST 按相反顺序回退。000008 MUST 在版本 7 之上创建 `notification_deliveries` 及其唯一约束与查询索引，MUST NOT 修改既有表；down MUST 先删索引再删表。000009 MUST 在版本 8 之上增加 `users.email_verified_at` 可空列并把存量用户回填为 `now()`，同时创建 `email_verification_tokens`（`user_id` 外键、`token_hash` 唯一、`expires_at`、`used_at`、`created_at`）与「每用户最多一个未使用 token」的部分唯一索引；down MUST 先删 token 表再删列，属有损回退。
 
 #### Scenario: 空库执行迁移
 
@@ -90,6 +90,26 @@
 - **WHEN** 在测试库执行 `up` → `down 1` → `up`
 - **THEN** 每次结构与首次 `up` 一致，无重复建表、约束或索引错误
 
+#### Scenario: 从版本 8 升级到 000009
+
+- **WHEN** 版本 8 的数据库执行 `up`
+- **THEN** `users` 增加 `email_verified_at` 列并回填为 `now()`，创建 `email_verification_tokens` 表、`token_hash` 唯一约束、用户外键与未使用 token 部分唯一索引，版本变为 9；`notification_deliveries` 数据不变
+
+#### Scenario: 000009 存量用户视为已验证
+
+- **WHEN** 版本 8 已存在用户，执行 `up` 到 000009
+- **THEN** 迁移后这些用户的 `email_verified_at` 非空，可正常登录；迁移后新注册用户该列为空
+
+#### Scenario: 000009 down 有损
+
+- **WHEN** 从版本 9 执行 `down 1`
+- **THEN** 先删除 token 表与索引，再删除 `email_verified_at` 列，版本回到 8；全部验证状态与 token 丢失，其他表不受影响
+
+#### Scenario: 000009 重复升降级
+
+- **WHEN** 在测试库执行 `up` → `down 1` → `up`
+- **THEN** 每次结构与首次 `up` 一致，无重复建列、约束或索引错误
+
 ### Requirement: 健康检查
 
 `GET /healthz` MUST 免鉴权、位于 `/api/v1` 之外。服务 MUST 在 2 秒内完成一次数据库连通性检查；可用时返回 200，不可用时 MUST 返回 503 与 `code=50301`，响应 MUST NOT 包含 SQL 或内部错误细节。
@@ -135,7 +155,7 @@
 
 ### Requirement: 结构化日志
 
-运行日志 MUST 使用 `log/slog` 输出到 stdout，包含级别、时间、消息与结构化字段；开发环境 MUST 使用文本格式与 info 级别，生产环境 MUST 使用 JSON 格式与 warn 级别，且 MUST 可通过 `LOG_LEVEL`、`LOG_FORMAT` 覆盖。每个请求 MUST 产生一条访问日志，包含 `request_id`、method、path、status、latency；2xx/3xx 记为 info，4xx 记为 warn，5xx 记为 error。访问日志 SHALL 通过有界队列异步写入，队列满时 MAY 丢弃并 MUST 累计丢弃计数，且 MUST 按固定周期输出累计值（如 `access_log_dropped_total`）；错误日志、panic 日志与启动/关闭日志 MUST 同步写入。日志 MUST NOT 包含密码、token、Authorization 头或请求体。GORM SQL 日志 MUST 使用同一 logger，保留参数化占位符与 200ms 慢查询阈值，并 MUST 在请求上下文中携带同一 `request_id`。`mail-worker` 日志 MUST 包含 `delivery_id`、`event_type`、`user_id`、`attempt`，MUST 对收件邮箱脱敏，MUST NOT 记录邮件正文、SMTP 用户名或密码。
+运行日志 MUST 使用 `log/slog` 输出到 stdout，包含级别、时间、消息与结构化字段；开发环境 MUST 使用文本格式与 info 级别，生产环境 MUST 使用 JSON 格式与 warn 级别，且 MUST 可通过 `LOG_LEVEL`、`LOG_FORMAT` 覆盖。每个请求 MUST 产生一条访问日志，包含 `request_id`、method、path、status、latency；2xx/3xx 记为 info，4xx 记为 warn，5xx 记为 error。访问日志 SHALL 通过有界队列异步写入，队列满时 MAY 丢弃并 MUST 累计丢弃计数，且 MUST 按固定周期输出累计值（如 `access_log_dropped_total`）；错误日志、panic 日志与启动/关闭日志 MUST 同步写入。日志 MUST NOT 包含密码、token、Authorization 头或请求体；`GET /api/v1/auth/verify-email` 的访问日志 MUST 只记录 path，MUST NOT 记录 query 中的验证 token。GORM SQL 日志 MUST 使用同一 logger，保留参数化占位符与 200ms 慢查询阈值，并 MUST 在请求上下文中携带同一 `request_id`。`mail-worker` 日志 MUST 包含 `delivery_id`、`event_type`、`user_id`、`attempt`，MUST 对收件邮箱脱敏，MUST NOT 记录邮件正文、验证 token、SMTP 用户名或密码。
 
 #### Scenario: 访问日志字段与级别
 
@@ -162,6 +182,11 @@
 - **WHEN** 请求携带密码、token 或 Authorization 头
 - **THEN** 访问日志与错误日志均不包含这些值，也不包含请求体
 
+#### Scenario: 验证接口不记录 query
+
+- **WHEN** 请求 `GET /api/v1/auth/verify-email?token=...`
+- **THEN** 访问日志只有 method、path、status、latency，不出现 token 或完整查询串
+
 #### Scenario: 异步队列满时丢弃
 
 - **WHEN** 访问日志队列达到容量上限
@@ -185,7 +210,7 @@
 #### Scenario: 邮件 worker 日志字段与脱敏
 
 - **WHEN** `mail-worker` 处理一条投递
-- **THEN** 日志包含 delivery_id、event_type、user_id、attempt，收件邮箱为脱敏形式，不出现邮件正文或 SMTP 凭据
+- **THEN** 日志包含 delivery_id、event_type、user_id、attempt，收件邮箱为脱敏形式，不出现邮件正文、验证 token 或 SMTP 凭据
 
 ### Requirement: 请求超时
 
