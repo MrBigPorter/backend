@@ -58,6 +58,19 @@ func NewRegisterVerifyEvent(userID uint, email string) NotificationEvent {
 	}
 }
 
+// NewRegisterVerifyResendEvent 构造重发的验证信。
+// 每次重发都是一封新信，event_id 必须带随机 UUID：用 user_id 会被
+// ON CONFLICT 当成重复事件吞掉，用户永远收不到第二封。
+func NewRegisterVerifyResendEvent(userID uint, email string) NotificationEvent {
+	return NotificationEvent{
+		EventID:        fmt.Sprintf("register_verify:%d:%s", userID, newEventUUID()),
+		EventType:      models.NotificationEventRegisterVerify,
+		UserID:         userID,
+		RecipientEmail: email,
+		TemplateData:   map[string]any{},
+	}
+}
+
 // NewLoginAlertEvent 构造登录提醒。
 // 每次登录都是独立事件，因此 event_id 带一个随机 UUID。
 // 模板数据留空：提醒正文只需要「账号刚登录」这一事实，不含 IP 等客户端信息。

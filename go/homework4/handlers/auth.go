@@ -30,6 +30,7 @@ func (h *AuthHandler) AuthRoutes(rg *gin.RouterGroup) {
 	rg.POST("/register", h.Register)
 	rg.POST("/login", h.Login)
 	rg.GET("/auth/verify-email", h.VerifyEmail)
+	rg.POST("/auth/resend-verification", h.ResendVerification)
 }
 
 // Register 处理 POST /api/v1/register。
@@ -125,4 +126,30 @@ func (h *AuthHandler) VerifyEmail(c *gin.Context) {
 		return
 	}
 	response.Ok(c, nil)
+}
+
+func (h *AuthHandler) ResendVerification(c *gin.Context) {
+	var req resendVerificationRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "参数不合法") // 400/40000
+		return
+	}
+	err := h.auth.RegisterVerifyResend(c.Request.Context(), req.Email, req.Password)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrInvalidInput):
+			response.BadRequest(c, "参数不合法")
+		case errors.Is(err, service.ErrInvalidCredentials):
+			response.Unauthorized(c, "用户名或密码错误")
+		case errors.Is(err, service.ErrResendTooSoon):
+			response.TooManyRequests(c, "操作过于频繁，请稍后再试", 60)
+		default:
+			logger.FromContext(c.Request.Context()).Error("resend verification failed", "err", err)
+			respondInternal(c, err, "服务器内部错误") // 500/50000
+		}
+		return
+	}
+
+	response.Ok(c, nil)
+
 }

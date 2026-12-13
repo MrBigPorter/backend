@@ -186,6 +186,82 @@ func TestUserRepositoryCreateWithEvent(t *testing.T) {
 	})
 }
 
+func TestUserRepositoryCreateEvent(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("只登记投递与 outbox", func(t *testing.T) {
+		repo, conn := newTestEnv(t)
+		user := createUser(t, conn, "alice")
+
+		ev := repository.NewRegisterVerifyResendEvent(user.ID, user.Email)
+		if err := repo.CreateEvent(ctx, ev); err != nil {
+			t.Fatalf("CreateEvent 失败: %v", err)
+		}
+
+		delivery := findDeliveryByEventID(t, conn, ev.EventID)
+		if delivery.EventType != models.NotificationEventRegisterVerify {
+			t.Fatalf("event_type = %q，期望 register_verify", delivery.EventType)
+		}
+		if delivery.UserID != user.ID || delivery.RecipientEmail != user.Email {
+			t.Fatalf("delivery 用户/邮箱不对: %+v", delivery)
+		}
+		if string(delivery.TemplateData) != "{}" {
+			t.Fatalf("template_data = %s，期望空对象", delivery.TemplateData)
+		}
+		if delivery.Status != models.NotificationStatusPending {
+			t.Fatalf("status = %q，期望 pending", delivery.Status)
+		}
+
+		outbox := listOutbox(t, conn, testNotificationMailTopic)
+		if len(outbox) != 1 {
+			t.Fatalf("outbox 行数 = %d，期望 1", len(outbox))
+		}
+		assertOutboxPayloadOnlyDeliveryID(t, outbox[0], delivery.ID, user.Email)
+	})
+
+	t.Run("两次重发生成两封独立投递", func(t *testing.T) {
+		repo, conn := newTestEnv(t)
+		user := createUser(t, conn, "bob")
+
+		first := repository.NewRegisterVerifyResendEvent(user.ID, user.Email)
+		second := repository.NewRegisterVerifyResendEvent(user.ID, user.Email)
+		for _, ev := range []repository.NotificationEvent{first, second} {
+			if err := repo.CreateEvent(ctx, ev); err != nil {
+				t.Fatalf("CreateEvent(%s) 失败: %v", ev.EventID, err)
+			}
+		}
+
+		if n := countDeliveries(t, conn); n != 2 {
+			t.Fatalf("投递行数 = %d，期望 2（两次重发不能去重）", n)
+		}
+		if n := countOutbox(t, conn, testNotificationMailTopic); n != 2 {
+			t.Fatalf("outbox 行数 = %d，期望 2", n)
+		}
+	})
+
+	t.Run("用户不存在时整体失败", func(t *testing.T) {
+		repo, conn := newTestEnv(t)
+
+		// 外键失败：投递与 outbox 都应回滚。
+		err := repo.CreateEvent(ctx, repository.NotificationEvent{
+			EventID:        "register_verify:999999:ghost",
+			EventType:      models.NotificationEventRegisterVerify,
+			UserID:         999999,
+			RecipientEmail: "ghost@example.com",
+			TemplateData:   map[string]any{},
+		})
+		if err == nil {
+			t.Fatal("外键失败应返回错误")
+		}
+		if n := countDeliveries(t, conn); n != 0 {
+			t.Fatalf("投递行数 = %d，期望 0", n)
+		}
+		if n := countOutbox(t, conn, testNotificationMailTopic); n != 0 {
+			t.Fatalf("outbox 行数 = %d，期望 0", n)
+		}
+	})
+}
+
 func TestUserRepositoryIncrementTokenVersionWithEvent(t *testing.T) {
 	ctx := context.Background()
 

@@ -120,7 +120,7 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 
 	userRepo := repository.NewUserRepository(dbConn)
 	verification := repository.NewVerificationRepository(dbConn)
-	authSvc := service.NewAuthService(userRepo, cfg.JWTSecret, verification)
+	authSvc := service.NewAuthService(userRepo, cfg.JWTSecret, verification, cacheStore)
 	authHandler := handlers.NewAuthHandler(authSvc)
 
 	postRepo := repository.NewPostRepository(dbConn)

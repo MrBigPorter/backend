@@ -69,6 +69,10 @@ type UserRepository interface {
 	// fn 只在用户插入成功后调用；通知登记失败会连用户一起回滚。
 	CreateWithEvent(ctx context.Context, user *models.User, fn func(userID uint) NotificationEvent) error
 
+	// CreateEvent 只登记一封通知投递，不改业务数据（重发验证邮件用）。
+	// 投递与 outbox 同事务：要么都写入，要么都回滚。
+	CreateEvent(ctx context.Context, ev NotificationEvent) error
+
 	// IncrementTokenVersionWithEvent 登录：token_version 原子自增，
 	// 并用新版本号登记登录提醒，同一事务。用户不存在返回 ErrNotFound。
 	IncrementTokenVersionWithEvent(ctx context.Context, userID uint, fn func(version uint) NotificationEvent) (uint, error)
@@ -414,6 +418,13 @@ func (r *userRepository) CreateWithEvent(ctx context.Context, user *models.User,
 			return err
 		}
 		return createDeliveryWithOutbox(tx, fn(user.ID))
+	})
+}
+
+// CreateEvent 只登记一封通知投递：没有业务写入，事务仅包住投递 + outbox。
+func (r *userRepository) CreateEvent(ctx context.Context, ev NotificationEvent) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return createDeliveryWithOutbox(tx, ev)
 	})
 }
 

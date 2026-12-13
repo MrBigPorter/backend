@@ -118,6 +118,11 @@ func newTestEngineWithRouterOptions(t *testing.T, store cache.Store, filesEnable
 	t.Cleanup(func() {
 		// 连接可能已被某个用例关掉，这里失败也无所谓，忽略错误。
 		conn.Exec("TRUNCATE TABLE files, comments, posts, users RESTART IDENTITY CASCADE")
+		// 每个用例都会新建连接池；全量几十个用例不关的话，会把
+		// Postgres 的 max_connections 耗尽（service 包同样处理）。
+		if sqlDB, err := conn.DB(); err == nil {
+			sqlDB.Close()
+		}
 	})
 
 	gin.SetMode(gin.TestMode) // 关掉 debug 日志，测试输出干净
@@ -132,6 +137,7 @@ func newTestEngineWithRouterOptions(t *testing.T, store cache.Store, filesEnable
 		repository.NewUserRepository(conn),
 		"test-secret",
 		repository.NewVerificationRepository(conn),
+		cache.Noop{},
 	)
 	// 用户资料接口还要用 UserService（改昵称+头像的同事务写入）。
 	userSvc := service.NewUserService(

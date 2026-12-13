@@ -12,6 +12,7 @@ import (
 	"blog/db"
 	"blog/migrations"
 	"blog/models"
+	"blog/pkg/cache"
 	"blog/pkg/storage"
 	"blog/repository"
 
@@ -73,7 +74,7 @@ func newTestAuthService(t *testing.T) *authTestEnv {
 	userRepo := repository.NewUserRepository(conn)
 
 	return &authTestEnv{
-		AuthService: NewAuthService(userRepo, "test-secret", repository.NewVerificationRepository(conn)),
+		AuthService: NewAuthService(userRepo, "test-secret", repository.NewVerificationRepository(conn), cache.Noop{}),
 		userSvc:     NewUserService(userRepo, repository.NewFileRepository(conn), storage.Disabled{}, testAvatarBucket, testAvatarBaseURL),
 		db:          conn,
 	}

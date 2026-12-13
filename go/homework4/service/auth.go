@@ -2,6 +2,7 @@ package service
 
 import (
 	"blog/models"
+	"blog/pkg/cache"
 	"blog/pkg/logger"
 	"blog/pkg/token"
 	"blog/repository"
@@ -19,17 +20,27 @@ import (
 // “密码错误”的耗时接近，避免攻击者通过响应时间枚举账号。
 var dummyHash = []byte("$2a$10$AxxNvADpy/HDexVfDzB7Cu5U8QFd0VVMgOS43/vXO1VkLlGo2M8ka")
 
+// verifyResendCooldown 是重发验证邮件的冷却窗口。
+// 规格：同一用户 60 秒内重复重发返回 429/42900 并带 Retry-After。
+const verifyResendCooldown = 60 * time.Second
+
 // AuthService 负责注册、登录等账号相关业务。
 type AuthService struct {
 	users     repository.UserRepository
 	verifier  repository.VerificationRepository
 	jwtSecret string
+	// store 是可选缓存：未配置 Redis 时注入 cache.Noop，行为退化为只查库。
+	// 重发冷却的第二层（并发占位）用它，故障时放行，正确性由数据库兜底。
+	store cache.Store
 }
 
-// NewAuthService 注入用户仓库和 JWT 密钥。
+// NewAuthService 注入用户仓库、JWT 密钥与缓存。
 // service 不再直接持有 *gorm.DB，SQL 由 repository 负责。
-func NewAuthService(users repository.UserRepository, jwtSecret string, verifier repository.VerificationRepository) *AuthService {
-	return &AuthService{users: users, jwtSecret: jwtSecret, verifier: verifier}
+func NewAuthService(users repository.UserRepository, jwtSecret string, verifier repository.VerificationRepository, store cache.Store) *AuthService {
+	if store == nil {
+		store = cache.Noop{}
+	}
+	return &AuthService{users: users, jwtSecret: jwtSecret, verifier: verifier, store: store}
 }
 
 // Register 注册新用户。
@@ -284,5 +295,76 @@ func (s *AuthService) VerifyEmail(ctx context.Context, plainToken string) error 
 		return ErrInvalidVerificationToken
 	}
 	logger.FromContext(ctx).Info("email verified", "user_id", userID)
+	return nil
+}
+
+// RegisterVerifyResend 重发验证邮件。
+//
+// 对应规格 email-verification「验证邮件重发」：
+//   - 仅账号存在、密码正确、邮箱未验证时登记新的 register_verify 投递；
+//   - 账号不存在或密码错误统一返回 ErrInvalidCredentials（handler 映射 401/40100），
+//     对不存在的账号也跑一次 dummy bcrypt，抹平响应时间差；
+//   - 已验证账号返回 nil（handler 200/code=0），不登记投递、不发信；
+//   - 60 秒内重复重发返回 ErrResendTooSoon（handler 映射 429/42900 + Retry-After）。
+//
+// 冷却分两层：数据库是正确性兜底（重启不丢），Redis 只是补「两个并发请求
+// 同时通过数据库检查」的缝；Redis 未启用或故障时放行，不能挡住正常重发。
+func (s *AuthService) RegisterVerifyResend(ctx context.Context, email, password string) error {
+	// 1. 归一化与字段校验，与登录共用规则：空值、超长密码 -> ErrInvalidInput（400/40000）。
+	email = normalizeAccount(email)
+	if err := validateLoginInput(email, password); err != nil {
+		return err
+	}
+
+	// 2. 查账号。不存在时也做一次 bcrypt 比较，避免用响应时间探测邮箱是否注册。
+	user, err := s.users.FindByAccount(ctx, email)
+	if errors.Is(err, repository.ErrNotFound) {
+		bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
+		return ErrInvalidCredentials
+	}
+	if err != nil {
+		return err
+	}
+
+	// 3. 密码必须正确。重发会真的发信，不能只凭邮箱让任何人替别人刷信。
+	if bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)) != nil {
+		return ErrInvalidCredentials
+	}
+
+	// 4. 已验证账号与重发成功返回同样的结果，但不产生任何副作用，
+	//    避免攻击者用响应差异判断邮箱当前状态。
+	if user.EmailVerifiedAt != nil {
+		return nil
+	}
+
+	// 5. 冷却第一层（数据库）：最近一次 token 签发不足 60 秒 -> 拒绝。
+	//    只看 created_at，不区分 used/expired；从没签发过（ok=false）不触发冷却。
+	//    数据库错误必须原样返回（handler 500），不能当成「没有记录」放行。
+	latest, ok, err := s.verifier.FindLatestTokenByUser(user.ID)
+	if err != nil {
+		return err
+	}
+	if ok && time.Since(latest) < verifyResendCooldown {
+		return ErrResendTooSoon
+	}
+
+	// 6. 冷却第二层（Redis）：SET NX EX 原子占位。acquired=false 说明 60 秒内
+	//    已有另一个请求抢到；Noop 实现返回 true；故障只记日志、放行。
+	acquired, err := s.store.SetNX(ctx, cache.VerifyCooldownKey(user.ID), []byte("1"), verifyResendCooldown)
+	if err != nil {
+		logger.FromContext(ctx).Warn("verify resend cooldown cache failed", "user_id", user.ID, "err", err)
+	} else if !acquired {
+		return ErrResendTooSoon
+	}
+
+	// 7. 只登记投递，不在这里签发 token：worker 发送时会作废旧 token、生成新哈希。
+	//    event_id 带随机 UUID，保证每次重发都是独立事件，不会被 ON CONFLICT 去重。
+	//    登记失败时清掉刚占的 Redis key，让用户可以立即重试，而不是白等 60 秒。
+	if err := s.users.CreateEvent(ctx, repository.NewRegisterVerifyResendEvent(user.ID, user.Email)); err != nil {
+		if delErr := s.store.Del(ctx, cache.VerifyCooldownKey(user.ID)); delErr != nil {
+			logger.FromContext(ctx).Warn("verify resend cooldown cleanup failed", "user_id", user.ID, "err", delErr)
+		}
+		return err
+	}
 	return nil
 }

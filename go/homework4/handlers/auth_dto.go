@@ -31,6 +31,12 @@ type loginResponse struct {
 	User  userResponse `json:"user"`
 }
 
+// 必须带密码：否则任何人都能凭一个邮箱替别人刷验证信。
+type resendVerificationRequest struct {
+	Email    string `json:"email" binding:"required"`
+	Password string `json:"password" binding:"required"`
+}
+
 // toUserResponse 把数据库模型转成八字段对外结构，注册和登录共用。
 // avatar_url 是 *string，无头像时转成空字符串，避免解引用 nil。
 func toUserResponse(u *models.User) userResponse {

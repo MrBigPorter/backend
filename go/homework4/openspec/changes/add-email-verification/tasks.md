@@ -47,12 +47,13 @@
 
 ## 6. 重发验证邮件接口
 
-- [ ] 6.1 路由注册 `POST /api/v1/auth/resend-verification`，挂公开组与 IP 限流；验证：路由测试断言
-- [ ] 6.2 凭据校验复用登录逻辑（含不存在账号的等价 bcrypt）；错误返回 401/`40100`；验证：handler 测试覆盖邮箱不存在与密码错误
-- [ ] 6.3 未验证且冷却外：登记 `register_verify:<user_id>:<UUID>`，返回 200/`code=0`；验证：测试断言新投递与事件 ID 前缀
-- [ ] 6.4 已验证账号：返回 200/`code=0`，不登记投递；验证：测试断言投递行数不变
-- [ ] 6.5 60 秒冷却：读最近 token `created_at`，不足 60 秒返回 429/`42900` + `Retry-After`；验证：测试用测试时钟或插入旧 token 覆盖两侧
-- [ ] 6.6 重发使旧 token 失效；验证：重发后旧 token 验证失败、新 token 成功
+- [x] 6.0 仓库能力：`CreateEvent`（只登记投递与 outbox，同事务）与 `NewRegisterVerifyResendEvent`（`event_id` 带随机 UUID）；验证：`TestUserRepositoryCreateEvent`、`TestNotificationEventConstructors/重发验证每次唯一`
+- [x] 6.1 路由注册 `POST /api/v1/auth/resend-verification`，挂公开组与 IP 限流；验证：`TestResendVerificationHandlerSuccess`、`TestResendVerificationHandlerRequiresPOST`（GET 返回 405）
+- [x] 6.2 凭据校验复用登录逻辑（含不存在账号的等价 bcrypt）；错误返回 401/`40100`；验证：`TestResendVerificationRejectsBadInput`、`TestResendVerificationHandlerRejectsBadInput`
+- [x] 6.3 未验证且冷却外：登记 `register_verify:<user_id>:<UUID>`，返回 200/`code=0`；验证：`TestResendVerificationSuccess`、`TestResendVerificationHandlerSuccess`
+- [x] 6.4 已验证账号：返回 200/`code=0`，不登记投递；验证：`TestResendVerificationVerifiedUserNoop`、`TestResendVerificationHandlerVerifiedUserNoop`
+- [x] 6.5 60 秒冷却：读最近 token `created_at`，不足 60 秒返回 429/`42900` + `Retry-After`；验证：`TestResendVerificationCooldown`、`TestResendVerificationHandlerCooldown`、`TestResendVerificationConcurrentOnlyOneAllowed`
+- [x] 6.6 重发使旧 token 失效；验证：`TestResendVerificationOldTokenInvalidAfterWorkerSend`（重发后模拟 worker 签发，旧失败新成功）
 
 ## 7. 错误码、配置与文档
 

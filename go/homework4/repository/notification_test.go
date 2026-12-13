@@ -547,6 +547,28 @@ func TestNotificationEventConstructors(t *testing.T) {
 		}
 	})
 
+	t.Run("重发验证每次唯一", func(t *testing.T) {
+		a := repository.NewRegisterVerifyResendEvent(42, "alice@example.com")
+		b := repository.NewRegisterVerifyResendEvent(42, "alice@example.com")
+		for _, ev := range []repository.NotificationEvent{a, b} {
+			if !strings.HasPrefix(ev.EventID, "register_verify:42:") {
+				t.Fatalf("EventID = %q，前缀不对", ev.EventID)
+			}
+			if ev.EventType != models.NotificationEventRegisterVerify {
+				t.Fatalf("EventType = %q", ev.EventType)
+			}
+			if ev.UserID != 42 || ev.RecipientEmail != "alice@example.com" {
+				t.Fatalf("用户/邮箱不对: %+v", ev)
+			}
+			if len(ev.TemplateData) != 0 {
+				t.Fatalf("TemplateData 应为空（token 发送时才生成），实际 %+v", ev.TemplateData)
+			}
+		}
+		if a.EventID == b.EventID {
+			t.Fatal("两次重发应生成不同 event_id")
+		}
+	})
+
 	t.Run("登录提醒每次唯一", func(t *testing.T) {
 		a := repository.NewLoginAlertEvent(42, "alice@example.com")
 		b := repository.NewLoginAlertEvent(42, "alice@example.com")
