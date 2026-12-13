@@ -2,6 +2,7 @@ package service
 
 import (
 	"blog/models"
+	"blog/pkg/logger"
 	"blog/pkg/token"
 	"blog/repository"
 	"context"
@@ -21,13 +22,14 @@ var dummyHash = []byte("$2a$10$AxxNvADpy/HDexVfDzB7Cu5U8QFd0VVMgOS43/vXO1VkLlGo2
 // AuthService 负责注册、登录等账号相关业务。
 type AuthService struct {
 	users     repository.UserRepository
+	verifier  repository.VerificationRepository
 	jwtSecret string
 }
 
 // NewAuthService 注入用户仓库和 JWT 密钥。
 // service 不再直接持有 *gorm.DB，SQL 由 repository 负责。
-func NewAuthService(users repository.UserRepository, jwtSecret string) *AuthService {
-	return &AuthService{users: users, jwtSecret: jwtSecret}
+func NewAuthService(users repository.UserRepository, jwtSecret string, verifier repository.VerificationRepository) *AuthService {
+	return &AuthService{users: users, jwtSecret: jwtSecret, verifier: verifier}
 }
 
 // Register 注册新用户。
@@ -271,4 +273,16 @@ func mapUniqueViolation(err error) error {
 		}
 	}
 	return err
+}
+
+func (s *AuthService) VerifyEmail(ctx context.Context, plainToken string) error {
+	userID, ok, err := s.verifier.ConsumeToken(token.Hash(plainToken))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrInvalidVerificationToken
+	}
+	logger.FromContext(ctx).Info("email verified", "user_id", userID)
+	return nil
 }

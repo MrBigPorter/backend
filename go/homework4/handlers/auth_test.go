@@ -128,7 +128,11 @@ func newTestEngineWithRouterOptions(t *testing.T, store cache.Store, filesEnable
 		t.Fatalf("获取底层 sql.DB 失败: %v", err)
 	}
 
-	svc := service.NewAuthService(repository.NewUserRepository(conn), "test-secret")
+	svc := service.NewAuthService(
+		repository.NewUserRepository(conn),
+		"test-secret",
+		repository.NewVerificationRepository(conn),
+	)
 	// 用户资料接口还要用 UserService（改昵称+头像的同事务写入）。
 	userSvc := service.NewUserService(
 		repository.NewUserRepository(conn),

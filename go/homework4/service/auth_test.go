@@ -73,7 +73,7 @@ func newTestAuthService(t *testing.T) *authTestEnv {
 	userRepo := repository.NewUserRepository(conn)
 
 	return &authTestEnv{
-		AuthService: NewAuthService(userRepo, "test-secret"),
+		AuthService: NewAuthService(userRepo, "test-secret", repository.NewVerificationRepository(conn)),
 		userSvc:     NewUserService(userRepo, repository.NewFileRepository(conn), storage.Disabled{}, testAvatarBucket, testAvatarBaseURL),
 		db:          conn,
 	}

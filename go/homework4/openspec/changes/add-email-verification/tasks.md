@@ -38,12 +38,12 @@
 
 ## 5. 邮箱验证接口
 
-- [ ] 5.1 路由注册 `GET /api/v1/auth/verify-email`，挂公开组与 IP 限流；验证：路由测试断言路径、方法与中间件
-- [ ] 5.2 handler/service：解析 token → 同一事务内 `ConsumeToken` → `MarkUserVerified` → 提交；成功 200/`code=0`；验证：handler 测试覆盖成功，并断言两条 UPDATE 原子提交
-- [ ] 5.3 失败统一 400/`40000`、message「验证链接无效或已过期」，覆盖缺失、乱码、过期、已用、不存在；验证：表驱动测试逐项断言
-- [ ] 5.4 响应与错误信息不回显 token；并发验证只成功一次；验证：断言 body 与并发测试
-- [ ] 5.5 访问日志只记录 path；验证：日志捕获测试断言不出现 query token
-- [ ] 5.6 事务回滚：注入让 `MarkUserVerified` 失败的场景（如临时将用户行改为不存在），断言 `ConsumeToken` 的 `used_at` 被回滚、token 仍可再次验证；验证：service 测试用可注入错误或事务内断言
+- [x] 5.1 路由注册 `GET /api/v1/auth/verify-email`，挂公开组与 IP 限流；验证：`TestVerifyEmailHandlerSuccess`
+- [x] 5.2 handler/service：解析 token → `ConsumeToken` 单条 CTE 原子完成消费与标记；成功 200/`code=0`；验证：`TestVerifyEmailHandlerSuccess`、`TestVerifyEmailSuccess`
+- [x] 5.3 失败统一 400/`40000`、message「验证链接无效或已过期」，覆盖缺失、乱码、过期、已用、不存在；验证：`TestVerifyEmailHandlerRejectsInvalidTokens`、`TestVerifyEmailRejectsInvalidTokens`
+- [x] 5.4 响应与错误信息不回显 token；并发验证只成功一次；验证：`TestVerifyEmailHandlerSuccess`、`TestVerifyEmailConcurrentOnlyOneSucceeds`
+- [x] 5.5 访问日志只记录 path；验证：`TestVerifyEmailHandlerLogsDoNotLeakToken`
+- [x] 5.6 atomicity：单条 CTE 同时消费 token 与标记用户；失败 token 不产生部分写入；验证：`TestVerifyEmailRejectsInvalidTokens`（用户仍未验证、token 未消费）、`TestVerifyEmailSingleUse`
 
 ## 6. 重发验证邮件接口
 

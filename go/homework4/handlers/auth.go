@@ -7,6 +7,7 @@ import (
 	"blog/pkg/response"
 	"blog/service"
 	"errors"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -28,6 +29,7 @@ func NewAuthHandler(auth *service.AuthService) *AuthHandler {
 func (h *AuthHandler) AuthRoutes(rg *gin.RouterGroup) {
 	rg.POST("/register", h.Register)
 	rg.POST("/login", h.Login)
+	rg.GET("/auth/verify-email", h.VerifyEmail)
 }
 
 // Register 处理 POST /api/v1/register。
@@ -103,4 +105,24 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	// 3. 成功：token 不能被浏览器或代理缓存。
 	c.Header("Cache-Control", "no-store")
 	response.Ok(c, toLoginResponse(result.Token, result.User))
+}
+
+func (h *AuthHandler) VerifyEmail(c *gin.Context) {
+	//校验参数query
+	token := strings.TrimSpace(c.Query("token"))
+	if token == "" {
+		response.BadRequest(c, "验证链接无效或已过期")
+		return
+	}
+	//调用service
+	err := h.auth.VerifyEmail(c.Request.Context(), token)
+	if err != nil {
+		if errors.Is(err, service.ErrInvalidVerificationToken) {
+			response.BadRequest(c, "验证链接无效或已过期")
+			return
+		}
+		respondInternal(c, err, "服务器内部错误")
+		return
+	}
+	response.Ok(c, nil)
 }
