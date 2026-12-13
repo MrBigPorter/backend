@@ -128,6 +128,14 @@ func registerAndLogin(t *testing.T, engine *gin.Engine, username string) (string
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("注册 %s 失败: 状态码 %d, 响应 %s", username, rec.Code, rec.Body.String())
 	}
+	// 迭代 4.5b 起注册用户默认未验证，登录会被门禁拦下返回 403。
+	// 这里直接改库标记已验证；真正的验证接口流程由 email-verification 用例覆盖。
+	err := handlerTestDB.Model(&models.User{}).
+		Where("username = ?", username).
+		Update("email_verified_at", gorm.Expr("now()")).Error
+	if err != nil {
+		t.Fatalf("标记 %s 邮箱已验证失败: %v", username, err)
+	}
 	return loginToken(t, engine, username)
 }
 

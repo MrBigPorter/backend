@@ -34,6 +34,7 @@ func TestNotificationDeliveryStatusConstants(t *testing.T) {
 func TestNotificationEventTypeConstants(t *testing.T) {
 	want := map[string]string{
 		"register_welcome":   models.NotificationEventRegisterWelcome,
+		"register_verify":    models.NotificationEventRegisterVerify,
 		"login_alert":        models.NotificationEventLoginAlert,
 		"password_changed":   models.NotificationEventPasswordChanged,
 		"comment_moderation": models.NotificationEventCommentModeration,

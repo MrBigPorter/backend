@@ -531,6 +531,22 @@ func TestNotificationEventConstructors(t *testing.T) {
 		}
 	})
 
+	t.Run("注册验证", func(t *testing.T) {
+		ev := repository.NewRegisterVerifyEvent(42, "alice@example.com")
+		if ev.EventID != "register_verify:42" {
+			t.Fatalf("EventID = %q", ev.EventID)
+		}
+		if ev.EventType != models.NotificationEventRegisterVerify {
+			t.Fatalf("EventType = %q", ev.EventType)
+		}
+		if ev.UserID != 42 || ev.RecipientEmail != "alice@example.com" {
+			t.Fatalf("用户/邮箱不对: %+v", ev)
+		}
+		if len(ev.TemplateData) != 0 {
+			t.Fatalf("TemplateData 应为空（token 发送时才生成），实际 %+v", ev.TemplateData)
+		}
+	})
+
 	t.Run("登录提醒每次唯一", func(t *testing.T) {
 		a := repository.NewLoginAlertEvent(42, "alice@example.com")
 		b := repository.NewLoginAlertEvent(42, "alice@example.com")

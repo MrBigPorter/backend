@@ -8,6 +8,7 @@ import (
 	"blog/db"
 	"blog/handlers"
 	"blog/migrations"
+	"blog/models"
 	"blog/pkg/cache"
 	"blog/pkg/storage"
 	"blog/repository"
@@ -290,9 +291,14 @@ func parseResponse(t *testing.T, rec *httptest.ResponseRecorder) apiResponse {
 }
 
 func TestLoginHandlerSuccess(t *testing.T) {
-	engine, _ := newTestEngine(t)
+	engine, conn := newTestEngine(t)
 
 	postJSON(t, engine, "/api/v1/register", `{"username":"porter","email":"porter@example.com","password":"secret123"}`)
+	// 迭代 4.5b 起未验证账号登录会 403；这个用例只测登录成功契约。
+	if err := conn.Model(&models.User{}).Where("username = ?", "porter").
+		Update("email_verified_at", gorm.Expr("now()")).Error; err != nil {
+		t.Fatalf("标记邮箱已验证失败: %v", err)
+	}
 
 	rec := postJSON(t, engine, "/api/v1/login", `{"account":" Porter","password":"secret123"}`)
 
@@ -335,6 +341,30 @@ func TestLoginHandlerSuccess(t *testing.T) {
 	}
 	if user["nickname"] != "porter" || user["avatar_url"] != "" || user["role"] != "user" {
 		t.Fatalf("登录响应资料字段不符合预期: %+v", user)
+	}
+}
+
+// 密码正确但邮箱未验证：403/40301，且不返回 token。
+// 与 401 区分开，客户端才能引导用户去收验证邮件。
+func TestLoginHandlerRejectsUnverifiedEmail(t *testing.T) {
+	engine, _ := newTestEngine(t)
+
+	postJSON(t, engine, "/api/v1/register", `{"username":"porter","email":"porter@example.com","password":"secret123"}`)
+
+	rec := postJSON(t, engine, "/api/v1/login", `{"account":"porter","password":"secret123"}`)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("状态码 = %d, 期望 403，响应: %s", rec.Code, rec.Body.String())
+	}
+	resp := parseResponse(t, rec)
+	if resp.Code != 40301 {
+		t.Fatalf("业务码 = %d, 期望 40301", resp.Code)
+	}
+	if resp.Message != "邮箱未验证" {
+		t.Fatalf("message = %q, 期望 邮箱未验证", resp.Message)
+	}
+	if _, ok := resp.Data["token"]; ok {
+		t.Fatalf("未验证登录不应返回 token: %+v", resp.Data)
 	}
 }
 

@@ -6,6 +6,7 @@ var (
 	ErrInvalidInput       = errors.New("invalid input")
 	ErrUsernameTaken      = errors.New("username taken")
 	ErrEmailTaken         = errors.New("email taken")
+	ErrEmailNotVerified   = errors.New("email not verified")
 	ErrInvalidCredentials = errors.New("invalid credentials")
 	ErrPostNotFound       = errors.New("not found the post")
 	ErrCommentNotFound    = errors.New("comment not found")

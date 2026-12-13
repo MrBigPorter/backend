@@ -90,6 +90,11 @@ func (h *AuthHandler) Login(c *gin.Context) {
 			return
 		}
 
+		if errors.Is(err, service.ErrEmailNotVerified) {
+			response.EmailNotVerified(c, "邮箱未验证")
+			return
+		}
+
 		logger.FromContext(c.Request.Context()).Error("login failed", "err", err)
 		respondInternal(c, err, "服务器内部错误")
 		return

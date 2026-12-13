@@ -29,12 +29,12 @@
 
 ## 4. 注册事件切换与登录门禁
 
-- [ ] 4.1 注册改为登记 `register_verify:<user_id>`，删除 `register_welcome` 登记；注册响应 201/八字段/无 JWT 不变；验证：注册 handler/service 测试通过
-- [ ] 4.2 登录查询补 `email_verified_at`；密码正确但为空时返回 403/`40301`；验证：未验证登录测试断言状态码、code、无 token
-- [ ] 4.3 未验证登录不递增 `token_version`、不登记 `login_alert`；验证：测试查库断言 `token_version` 不变、投递行数不变
-- [ ] 4.4 密码错误仍返回 401/`40100`，与不存在账号耗时等价；验证：既有登录失败测试保持通过
-- [ ] 4.5 已验证用户登录行为不变，仍登记 `login_alert`；验证：登录成功测试与连续登录事件测试通过
-- [ ] 4.6 辅助函数改造后，回归 `TestRegisterHandlerSuccess` 的八字段断言与登录 JWT claims 断言；验证：`TestRegisterHandlerSuccess` 零修改通过，`registerAndLogin` 相关断言保持不变
+- [x] 4.1 注册改为登记 `register_verify:<user_id>`，删除 `register_welcome` 登记；注册响应 201/八字段/无 JWT 不变；验证：`TestRegisterRegistersVerifyDelivery`、`TestNotificationEventConstructors`
+- [x] 4.2 登录查询补 `email_verified_at`；密码正确但为空时返回 403/`40301`；验证：`TestLoginRejectsUnverifiedEmail`、`TestLoginHandlerRejectsUnverifiedEmail`
+- [x] 4.3 未验证登录不递增 `token_version`、不登记 `login_alert`；验证：`TestLoginRejectsUnverifiedEmail` 查库断言 `token_version` 不变、投递行数不变
+- [x] 4.4 密码错误仍返回 401/`40100`，与不存在账号耗时等价；验证：`TestLoginFail`、`TestLoginHandlerIndistinguishableFailures` 保持通过
+- [x] 4.5 已验证用户登录行为不变，仍登记 `login_alert`；验证：`TestLoginSuccess`、`TestLoginRegistersAlertDelivery` 通过
+- [x] 4.6 辅助函数改造后，回归 `TestRegisterHandlerSuccess` 的八字段断言与登录 JWT claims 断言；验证：`TestRegisterHandlerSuccess` 零修改通过，`registerAndLogin` 相关断言保持不变
 
 ## 5. 邮箱验证接口
 

@@ -79,6 +79,19 @@ func newTestAuthService(t *testing.T) *authTestEnv {
 	}
 }
 
+// markEmailVerified 模拟用户点完验证邮件里的链接，把账号置为已验证。
+// 迭代 4.5b 组 4 加了登录门禁后，凡是要登录的用例都得先调它。
+func markEmailVerified(t *testing.T, env *authTestEnv, userID uint) {
+	t.Helper()
+
+	err := env.db.Model(&models.User{}).
+		Where("id = ?", userID).
+		Update("email_verified_at", gorm.Expr("now()")).Error
+	if err != nil {
+		t.Fatalf("标记邮箱已验证失败: %v", err)
+	}
+}
+
 func TestRegisterSuccess(t *testing.T) {
 	svc := newTestAuthService(t)
 
@@ -311,9 +324,12 @@ func TestLoginSuccess(t *testing.T) {
 	svc := newTestAuthService(t)
 
 	//注册一个用户
-	if _, err := svc.Register(context.Background(), "porter", "porter@example.com", "qweer124"); err != nil {
+	user, err := svc.Register(context.Background(), "porter", "porter@example.com", "qweer124")
+	if err != nil {
 		t.Fatalf("注册失败: %v", err)
 	}
+	// 登录门禁要求邮箱已验证，这里模拟点完验证链接。
+	markEmailVerified(t, svc, user.ID)
 
 	//登陆
 	result, err := svc.Login(context.Background(), "porter", "qweer124")
@@ -379,15 +395,50 @@ func TestLoginFail(t *testing.T) {
 
 }
 
+// 密码正确但邮箱未验证：拒绝登录，且不递增 token_version、不登记登录提醒。
+func TestLoginRejectsUnverifiedEmail(t *testing.T) {
+	svc := newTestAuthService(t)
+
+	user, err := svc.Register(context.Background(), "porter", "porter@example.com", "123456")
+	if err != nil {
+		t.Fatalf("注册失败: %v", err)
+	}
+
+	_, err = svc.Login(context.Background(), "porter", "123456")
+	if !errors.Is(err, ErrEmailNotVerified) {
+		t.Fatalf("err = %v，期望 ErrEmailNotVerified", err)
+	}
+
+	var stored models.User
+	if err := svc.db.First(&stored, user.ID).Error; err != nil {
+		t.Fatalf("查询用户失败: %v", err)
+	}
+	if stored.TokenVersion != 0 {
+		t.Fatalf("未验证登录不应递增 token_version，实际 %d", stored.TokenVersion)
+	}
+
+	var alerts int64
+	if err := svc.db.Model(&models.NotificationDelivery{}).
+		Where("user_id = ? AND event_type = ?", user.ID, models.NotificationEventLoginAlert).
+		Count(&alerts).Error; err != nil {
+		t.Fatalf("统计登录提醒失败: %v", err)
+	}
+	if alerts != 0 {
+		t.Fatalf("未验证登录不应登记 login_alert，实际 %d 条", alerts)
+	}
+}
+
 func TestLoginVersionIncrement(t *testing.T) {
 	//连接数据库
 	svc := newTestAuthService(t)
 	//1. 注册成功         → 准备用户，版本 0
-	_, err := svc.Register(context.Background(), "porter", "porter@sssss.com", "1234qwe")
+	created, err := svc.Register(context.Background(), "porter", "porter@sssss.com", "1234qwe")
 	//注册成功，如果有err就说明失败了
 	if err != nil {
 		t.Fatalf("注册失败: %v", err)
 	}
+	// 未验证账号会被登录门禁拦下，先模拟完成验证。
+	markEmailVerified(t, svc, created.ID)
 
 	//查库 -> 断言版本为0
 	var user models.User
@@ -450,9 +501,12 @@ func TestLoginSuccessVariants(t *testing.T) {
 	//连接数据库
 	svc := newTestAuthService(t)
 	//注册新账户
-	if _, err := svc.Register(context.Background(), "porter", "porter@example.com", "123qwe"); err != nil {
+	user, err := svc.Register(context.Background(), "porter", "porter@example.com", "123qwe")
+	if err != nil {
 		t.Fatalf("注册失败： %v", err)
 	}
+	// 未验证账号会被登录门禁拦下，先模拟完成验证。
+	markEmailVerified(t, svc, user.ID)
 
 	cases := []struct {
 		name    string
@@ -516,12 +570,15 @@ func TestLoginPassword72(t *testing.T) {
 	//连接数据库
 	svc := newTestAuthService(t)
 	//注册
-	if _, err := svc.Register(context.Background(), "porter", "porter@xxx.com", strings.Repeat("a", 72)); err != nil {
+	user, err := svc.Register(context.Background(), "porter", "porter@xxx.com", strings.Repeat("a", 72))
+	if err != nil {
 		t.Fatalf("注册失败： %v", err)
 	}
+	// 未验证账号会被登录门禁拦下，先模拟完成验证。
+	markEmailVerified(t, svc, user.ID)
 
 	//使用72位登陆成功，不成功表明错误
-	_, err := svc.Login(context.Background(), "porter", strings.Repeat("a", 72))
+	_, err = svc.Login(context.Background(), "porter", strings.Repeat("a", 72))
 	if err != nil {
 		t.Fatalf("登陆失败: %v 期望登陆成功", err)
 	}

@@ -44,6 +44,20 @@ func NewRegisterWelcomeEvent(userID uint, email, nickname string) NotificationEv
 	}
 }
 
+// NewRegisterVerifyEvent 构造注册验证信。
+// 验证 token 不在事件里：由 mail-worker 每次发送（含重试）时现签，
+// 库里只存哈希，事件只负责告诉 worker「给这个用户发一封验证信」。
+// 每个用户只会注册一次，event_id 用 user_id 即可去重。
+func NewRegisterVerifyEvent(userID uint, email string) NotificationEvent {
+	return NotificationEvent{
+		EventID:        fmt.Sprintf("register_verify:%d", userID),
+		EventType:      models.NotificationEventRegisterVerify,
+		UserID:         userID,
+		RecipientEmail: email,
+		TemplateData:   map[string]any{},
+	}
+}
+
 // NewLoginAlertEvent 构造登录提醒。
 // 每次登录都是独立事件，因此 event_id 带一个随机 UUID。
 // 模板数据留空：提醒正文只需要「账号刚登录」这一事实，不含 IP 等客户端信息。

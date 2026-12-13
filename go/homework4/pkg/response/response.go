@@ -97,6 +97,10 @@ func UnsupportedMediaType(c *gin.Context, msg string) {
 	write(c, http.StatusUnsupportedMediaType, 41500, msg, nil)
 }
 
+func EmailNotVerified(c *gin.Context, msg string) {
+	write(c, http.StatusForbidden, 40301, msg, nil)
+}
+
 // Timeout 返回 504，用于请求超过 deadline 且响应尚未写出。
 func Timeout(c *gin.Context, msg string) {
 	write(c, http.StatusGatewayTimeout, 50400, msg, nil)

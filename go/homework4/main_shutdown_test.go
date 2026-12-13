@@ -221,6 +221,10 @@ func TestRunGracefulShutdownWithInFlightProfileWrites(t *testing.T) {
 	if status != http.StatusCreated {
 		t.Fatalf("注册失败: %d %s", status, body)
 	}
+	// 迭代 4.5b 起未验证账号登录返回 403；这个用例测的是优雅关闭，直接标已验证。
+	if err := conn.Exec("UPDATE users SET email_verified_at = now() WHERE username = ?", "bob").Error; err != nil {
+		t.Fatalf("标记 bob 邮箱已验证失败: %v", err)
+	}
 	status, body = postJSON(t, client, baseURL+"/api/v1/login",
 		`{"account":"bob","password":"secret123"}`, "")
 	if status != http.StatusOK {

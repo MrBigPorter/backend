@@ -65,7 +65,9 @@ func countDeliveriesForUser(t *testing.T, conn *gorm.DB, userID uint) int64 {
 	return n
 }
 
-func TestRegisterRegistersWelcomeDelivery(t *testing.T) {
+// 迭代 4.5b 起注册登记的是验证信，不再是欢迎信。
+// 事件里不带 token：token 由 mail-worker 发送时现签。
+func TestRegisterRegistersVerifyDelivery(t *testing.T) {
 	env := newTestAuthService(t)
 
 	user, err := env.Register(context.Background(), "alice", "alice@example.com", "123456")
@@ -73,8 +75,8 @@ func TestRegisterRegistersWelcomeDelivery(t *testing.T) {
 		t.Fatalf("注册失败: %v", err)
 	}
 
-	delivery := findDeliveryByEventID(t, env.db, fmt.Sprintf("register_welcome:%d", user.ID))
-	if delivery.EventType != models.NotificationEventRegisterWelcome {
+	delivery := findDeliveryByEventID(t, env.db, fmt.Sprintf("register_verify:%d", user.ID))
+	if delivery.EventType != models.NotificationEventRegisterVerify {
 		t.Fatalf("event_type = %q", delivery.EventType)
 	}
 	if delivery.UserID != user.ID || delivery.RecipientEmail != user.Email {
@@ -87,8 +89,8 @@ func TestRegisterRegistersWelcomeDelivery(t *testing.T) {
 	if err := json.Unmarshal(delivery.TemplateData, &data); err != nil {
 		t.Fatalf("解析 template_data 失败: %v", err)
 	}
-	if data["nickname"] != "alice" {
-		t.Fatalf("template_data.nickname = %v，期望 alice", data["nickname"])
+	if len(data) != 0 {
+		t.Fatalf("template_data 应为空（token 发送时才生成），实际: %+v", data)
 	}
 	assertOneMailOutbox(t, env.db, delivery.ID)
 }
@@ -101,6 +103,8 @@ func TestLoginRegistersAlertDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("注册失败: %v", err)
 	}
+	// 未验证账号会被登录门禁拦下，先模拟完成验证。
+	markEmailVerified(t, env, user.ID)
 
 	loginAndFindLatest := func() models.NotificationDelivery {
 		t.Helper()

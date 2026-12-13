@@ -62,9 +62,10 @@ func (s *AuthService) Register(ctx context.Context, username, email, password st
 
 		// 昵称默认等于用户名；用户之后可以通过资料接口改。
 		user = models.User{Username: username, Nickname: username, Email: email, Password: string(hash), Role: models.RoleUser}
-		// 用户与欢迎投递同事务：投递登记失败会连用户一起回滚，不会出现「注册成功但没信」。
+		// 用户与验证投递同事务：投递登记失败会连用户一起回滚，不会出现「注册成功但没信」。
+		// 事件里不含 token；mail-worker 发送时才生成明文并只存哈希。
 		if err := s.users.CreateWithEvent(ctx, &user, func(userID uint) repository.NotificationEvent {
-			return repository.NewRegisterWelcomeEvent(userID, email, username)
+			return repository.NewRegisterVerifyEvent(userID, email)
 		}); err != nil {
 			// 并发注册时唯一索引会兜底，这里把约束错误翻译成业务错误。
 			return nil, mapUniqueViolation(err)
@@ -138,6 +139,10 @@ func (s *AuthService) Login(ctx context.Context, account, password string) (*Log
 	// bcrypt 会从库里的哈希中取出 salt 再计算，不能重新生成后比字符串。
 	if err := bcrypt.CompareHashAndPassword([]byte(existing.Password), []byte(password)); err != nil {
 		return nil, ErrInvalidCredentials
+	}
+
+	if existing.EmailVerifiedAt == nil {
+		return nil, ErrEmailNotVerified
 	}
 
 	// 原子自增并取回新版本号；每成功登录一次，旧 token 就失效。
