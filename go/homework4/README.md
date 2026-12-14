@@ -20,6 +20,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 | [docs/environment.md](docs/environment.md) | Viper 配置、环境变量与工具清单 |
 | [docs/runbook.md](docs/runbook.md) | 开发 / 测试 / 生产环境的启动、发布与回滚、验证与排错命令 |
 | [docs/observability.md](docs/observability.md) | 指标、日志采集（Alloy → Loki → Grafana）与告警栈配置 |
+| [docs/observability-flow.md](docs/observability-flow.md) | 可观测性全链路：服务间谁拉谁推、stdout 日志如何进 Loki、告警如何发邮件 |
 | [docs/drills/2026-12-14-observability-alerting.md](docs/drills/2026-12-14-observability-alerting.md) | 可观测性与告警本地演练记录 |
 | [docs/drills/2026-12-14-release-upgrade-rollback.md](docs/drills/2026-12-14-release-upgrade-rollback.md) | 发布升级与回滚本地演练记录 |
 | [docs/api.md](docs/api.md) | 接口清单、请求/响应、冒烟脚本 |

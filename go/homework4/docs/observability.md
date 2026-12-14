@@ -179,6 +179,7 @@ Loki ruler 规则：
 
 ## 8. 相关文件
 
+- 全链路说明（谁拉谁、日志如何进 Loki、告警如何发邮件）：[observability-flow.md](observability-flow.md)
 - 观测配置：`deploy/observability/`（共享 compose、Loki/Alloy/Prometheus/Alertmanager 配置与规则、Grafana provisioning/看板）
 - 本地/部署接入：`docker-compose.yml`、`deploy/compose.base.yml`
 - 部署预检与 profile：`deploy/scripts/deploy.sh`
