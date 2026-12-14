@@ -1441,3 +1441,94 @@ func TestMailRetrySchedule(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadMetricsDefaults(t *testing.T) {
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if !cfg.MetricsEnabled {
+		t.Fatal("MetricsEnabled 默认 = false，期望 true")
+	}
+	if cfg.MetricsBind != "127.0.0.1:9091" {
+		t.Fatalf("MetricsBind 默认 = %q，期望 127.0.0.1:9091", cfg.MetricsBind)
+	}
+}
+
+func TestLoadMetricsEnvOverride(t *testing.T) {
+	t.Setenv("METRICS_ENABLED", "false")
+	dir := t.TempDir()
+	writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+metrics_bind: ""
+`)
+	cfg, err := loadWith(t, "dev", dir)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if cfg.MetricsEnabled {
+		t.Fatal("环境变量 METRICS_ENABLED=false 未生效")
+	}
+	if cfg.MetricsBind != "" {
+		t.Fatalf("MetricsBind = %q，期望空串", cfg.MetricsBind)
+	}
+}
+
+func TestValidateMetricsBindRejectsInvalid(t *testing.T) {
+	for _, bind := range []string{"127.0.0.1:9091", ":9091", "0.0.0.0:9091", "localhost:9100"} {
+		if err := (&Config{MetricsEnabled: true, MetricsBind: bind}).validateMetrics(); err != nil {
+			t.Fatalf("合法地址 %q 不应报错: %v", bind, err)
+		}
+	}
+
+	if err := (&Config{MetricsEnabled: false, MetricsBind: ""}).validateMetrics(); err != nil {
+		t.Fatalf("关闭指标时允许空地址: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		bind    string
+		wantErr string
+	}{
+		{"空地址", "", "不能为空"},
+		{"缺端口", "9091", "host:port"},
+		{"端口为 0", "127.0.0.1:0", "1-65535"},
+		{"端口越界", "127.0.0.1:65536", "1-65535"},
+		{"端口非数字", "127.0.0.1:abc", "1-65535"},
+		{"带协议前缀", "http://127.0.0.1:9091", "协议前缀"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := (&Config{MetricsEnabled: true, MetricsBind: tc.bind}).validateMetrics()
+			if err == nil {
+				t.Fatalf("地址 %q 应报错", tc.bind)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("错误信息 = %q，期望包含 %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("Load 接入", func(t *testing.T) {
+		dir := t.TempDir()
+		writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+metrics_bind: "http://127.0.0.1:9091"
+`)
+		_, err := loadWith(t, "dev", dir)
+		if err == nil || !strings.Contains(err.Error(), "metrics_bind") {
+			t.Fatalf("期望 metrics_bind 校验错误，实际 %v", err)
+		}
+	})
+}

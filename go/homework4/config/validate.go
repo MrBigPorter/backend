@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/mail"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -274,6 +275,29 @@ func (c *Config) validateTrustedProxies() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// validateMetrics 校验指标监听地址。指标关闭时允许留空，不做校验。
+func (c *Config) validateMetrics() error {
+	if !c.MetricsEnabled {
+		return nil
+	}
+	bind := strings.TrimSpace(c.MetricsBind)
+	if bind == "" {
+		return errors.New("metrics_bind 不能为空")
+	}
+	if strings.Contains(bind, "://") {
+		return fmt.Errorf("metrics_bind 不能带协议前缀，当前 %q", bind)
+	}
+	_, port, err := net.SplitHostPort(bind)
+	if err != nil {
+		return fmt.Errorf("metrics_bind 必须是 host:port，当前 %q", bind)
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		return fmt.Errorf("metrics_bind 端口必须在 1-65535 之间，当前 %q", bind)
+	}
+	return nil
 }
 
 // checkUploadTimeoutBudget 保证上传组超时不会顶到 HTTP 层硬超时：

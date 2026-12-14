@@ -80,3 +80,6 @@ swagger_enabled: true
 cors_allowed_origins: ""
 # 可信代理：逗号分隔的 IP/CIDR，如 127.0.0.1/32；空表示不信任任何代理
 trusted_proxies: ""
+# Prometheus 指标：独立端口只暴露 /metrics，主端口不暴露
+metrics_enabled: true
+metrics_bind: "127.0.0.1:9091"

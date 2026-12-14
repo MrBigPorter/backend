@@ -39,6 +39,11 @@ func Run(ctx context.Context) error {
 	defer close(dropStop)
 	go reportDroppedLogs(dropStop, d.logQueue, appLog, dropReportInterval)
 
+	// 运行心跳：每 5 分钟一条 Info，6b-2 用日志断流告警检测进程或采集链路。
+	heartbeatStop := make(chan struct{})
+	defer close(heartbeatStop)
+	go runHeartbeat(heartbeatStop, heartbeatInterval, appLog)
+
 	// 浏览量落库 goroutine：每 ViewFlushInterval 调一次 FlushViews。
 	// 分工：请求 goroutine 只负责 Inc 内存，这里负责定时把增量写进数据库。
 	// viewStop 只用来通知它退出；viewWG 用来在关闭时确认它真的退出了。
@@ -93,6 +98,14 @@ func Run(ctx context.Context) error {
 	// LIFO：它比 FlushAll 的 defer 晚注册，所以先执行——
 	// HTTP Shutdown 后先排空访问日志，再落浏览量，最后 d.close 关 limiter/cache/db。
 	defer d.drainLogs(appLog)
+
+	// 指标 server：启用时在 serve 主服务前监听；端口被占用直接启动失败。
+	// defer 放在 drainLogs 之后注册，LIFO 保证主服务退出后先停指标端口再收尾。
+	ms, err := startMetricsIfEnabled(cfg, d.metrics, appLog)
+	if err != nil {
+		return err
+	}
+	defer ms.Shutdown(config.HTTPShutdownTimeout, appLog)
 
 	srv := newServer(fmt.Sprintf(":%d", cfg.Port), d.handler)
 

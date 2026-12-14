@@ -12,6 +12,7 @@ import (
 	"blog/config"
 	"blog/db"
 	"blog/handlers"
+	"blog/internal/metrics"
 	"blog/middleware"
 	"blog/pkg/bloom"
 	"blog/pkg/cache"
@@ -36,6 +37,7 @@ type deps struct {
 	rateLimiter       *middleware.RateLimiter // 公开 IP 限流；nil 表示限流关闭
 	uploadRateLimiter *middleware.RateLimiter // 上传按用户限流；nil 表示未启用
 	janitor           *service.FileJanitor    // 过期 pending 清理；nil 表示上传未启用
+	metrics           *metrics.Metrics        // Prometheus 指标集合
 	drainOnce         sync.Once               // 访问日志只排空一次
 }
 
@@ -69,9 +71,17 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 		logQueue = logqueue.New(cfg.LogQueueSize)
 	}
 
+	// 指标集合：连接池快照来自底层 sql.DB，丢弃数来自访问日志队列；
+	// 队列未启用（logQueue == nil）时传 nil，metrics.New 内部兜底成 0。
+	var dropped func() int64
+	if logQueue != nil {
+		dropped = logQueue.Dropped
+	}
+	m := metrics.New(func() sql.DBStats { return sqlDB.Stats() }, dropped)
+
 	// 队列同时交给 router（请求侧入队）和 deps（关闭时排空），
 	// 两边持有的是同一个实例，所以 Close 一定能等到所有已入队闭包执行完。
-	d := &deps{db: dbConn, sqlDB: sqlDB, logQueue: logQueue}
+	d := &deps{db: dbConn, sqlDB: sqlDB, logQueue: logQueue, metrics: m}
 
 	// 结构不对就快速失败；先把刚打开的连接池关掉，旧代码是直接 os.Exit 走人。
 	if err := checkSchema(dbConn); err != nil {
@@ -214,6 +224,7 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 		router.WithTrustedProxies(cfg.TrustedProxyList()),
 		router.WithSwagger(cfg.SwaggerEnabled),
 		router.WithCORS(cfg.CORSAllowedOriginList()),
+		router.WithMetrics(m),
 	}
 	// 限流只挂在公开读接口与登录/注册；受保护写接口不受影响。
 	if d.rateLimiter != nil {

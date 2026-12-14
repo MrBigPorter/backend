@@ -104,3 +104,27 @@ t=61s   再点   → key 已过期自动删除 → SETNX → true → 发信
 ```
 
 代码锚点：`pkg/cache/cache.go`（接口、`Noop.SetNX`、`VerifyCooldownKey`）、`pkg/cache/redis.go`（`Redis.SetNX`）。
+
+## 6b-1 应用指标 Prometheus（`add-metrics`）
+
+- **解决什么**：线上需要知道 QPS、错误率、延迟、在途请求、连接池和日志丢弃情况；不能把监控逻辑塞进每个 handler，也不能把指标暴露在业务端口上（增加攻击面、混在一起不好隔离）。
+- **怎么做**：
+  - `internal/metrics/metrics.go`：独立 `prometheus.NewRegistry()`，注册 `http_requests_total{method,route,status}`（CounterVec）、`http_request_duration_seconds{method,route}`（HistogramVec）、`http_inflight_requests`（Gauge）、`access_log_dropped_total`（CounterFunc）和 `db_pool_*`（GaugeFunc/CounterFunc），外加 Go / 进程 collector。
+  - `middleware/metrics.go`：挂在 `RequestID` 之后、`AccessLog` 之前；请求开始 `InflightInc` + `defer InflightDec`，`c.Next()` 后取 `c.FullPath()`（空则 `unmatched`）和最终状态码（panic 记 500），调 `ObserveRequest`。
+  - `internal/app/build.go`：把现成的 `sqlDB.Stats()` 和 `logQueue.Dropped()` 包成回调传给 `metrics.New`；`router.WithMetrics(m)` 注入中间件。
+  - `internal/app/metrics.go` + `app.go`：`METRICS_ENABLED=true` 时在主服务监听前另起 `http.Server` 监听 `127.0.0.1:9091`，只挂 `GET /metrics`；失败直接启动失败；退出时 `defer ms.Shutdown` 关闭；每 5 分钟 `runHeartbeat` 输出 `msg=heartbeat`。
+- **被问到怎么讲**：为什么用独立 registry——全局默认 registry 在测试里重复注册会 panic 且互相污染；为什么 `route` 用模板而不是原始 URL——标签基数会随文章 ID 无限增长，且会把 token/邮箱等敏感值带进监控；为什么 `CounterFunc/GaugeFunc`——连接池和丢弃数在别处维护，抓取时才现读即可，无需额外 goroutine；为什么单独端口——主端口少一个入口、可只绑回环/内网，关掉不影响业务；为什么心跳——给 Loki 的「10 分钟没有 heartbeat」告警当探针，区分「进程挂了」和「进程活着但日志链路断了」。
+
+数据流：
+
+```text
+请求 → RequestID → Metrics → AccessLog → Recovery → handler
+                  │ Inc inflight            │
+                  └─ c.Next() 后：FullPath/status/耗时 → ObserveRequest
+抓取 GET /metrics → mux → promhttp → registry
+                  ├─ 内存里的 CounterVec / HistogramVec / Gauge
+                  ├─ 回调 dropped() / sqlDB.Stats() 现读
+                  └─ Go / process collector
+```
+
+代码锚点：`internal/metrics/metrics.go`、`middleware/metrics.go`、`router/router.go` 的 `WithMetrics`、`internal/app/build.go`、`internal/app/metrics.go`、`internal/app/heartbeat.go`；文档见 [observability.md](observability.md)。

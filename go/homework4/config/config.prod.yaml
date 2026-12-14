@@ -78,3 +78,6 @@ swagger_enabled: false
 cors_allowed_origins: ""
 # 可信代理：同宿主机 Caddy 反代配 127.0.0.1/32；空表示不信任任何代理（限流会全站共用反代 IP 桶）
 trusted_proxies: ""
+# Prometheus 指标：容器里由环境变量覆盖为 0.0.0.0:9091，宿主只发布回环端口
+metrics_enabled: true
+metrics_bind: "127.0.0.1:9091"

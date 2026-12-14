@@ -111,7 +111,7 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 - HTTP 硬超时：`ReadHeaderTimeout=5s`、`ReadTimeout=10s`、`WriteTimeout=45s`、`IdleTimeout=60s`；SIGTERM 后优雅关闭最多等 35s。`WriteTimeout`/关闭等待与 `UPLOAD_REQUEST_TIMEOUT` 的预算校验见 §3.1 启动校验
 
 - 优先级：环境变量 > 配置文件（Viper `AutomaticEnv` + `SetEnvKeyReplacer(".", "_")`）
-- 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT` 覆盖 yaml，不把密钥写进文件；连接池用 `DB_MAX_OPEN_CONNS`、`DB_MAX_IDLE_CONNS`、`DB_CONN_MAX_LIFETIME`、`DB_CONN_MAX_IDLE_TIME`（如 `30m`）覆盖；请求与后台任务用 `REQUEST_TIMEOUT`、`VIEW_FLUSH_INTERVAL`、`VIEW_FLUSH_TIMEOUT`、`VIEW_FLUSH_BATCH_SIZE`、`LOG_QUEUE_SIZE` 覆盖；缓存用 `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB`、`CACHE_TTL_SECONDS` 覆盖；限流用 `RATE_LIMIT_ENABLED`、`RATE_LIMIT_RPS`、`RATE_LIMIT_BURST`、`RATE_LIMIT_IDLE_SECONDS` 覆盖
+- 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT` 覆盖 yaml，不把密钥写进文件；连接池用 `DB_MAX_OPEN_CONNS`、`DB_MAX_IDLE_CONNS`、`DB_CONN_MAX_LIFETIME`、`DB_CONN_MAX_IDLE_TIME`（如 `30m`）覆盖；请求与后台任务用 `REQUEST_TIMEOUT`、`VIEW_FLUSH_INTERVAL`、`VIEW_FLUSH_TIMEOUT`、`VIEW_FLUSH_BATCH_SIZE`、`LOG_QUEUE_SIZE` 覆盖；缓存用 `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB`、`CACHE_TTL_SECONDS` 覆盖；限流用 `RATE_LIMIT_ENABLED`、`RATE_LIMIT_RPS`、`RATE_LIMIT_BURST`、`RATE_LIMIT_IDLE_SECONDS` 覆盖；指标用 `METRICS_ENABLED`、`METRICS_BIND` 覆盖
 - 日志只写 stdout，不落文件、不进数据库；`LOG_LEVEL` 支持 `debug/info/warn/error`，`LOG_FORMAT` 支持 `text/json`，非法值启动失败
 - prod 默认 `warn`：2xx 访问日志不出，排障时临时 `LOG_LEVEL=info`；采集、存储与告警链路见 [roadmap.md](roadmap.md)「日志与可观测链路」
 - 启动校验：`env` 只能是 `dev/test/prod`；端口 1–65535；`DATABASE_URL` 去空白后非空；`JWT_SECRET` 非空，且 prod 拒绝开发默认值。任一不满足都在连库、监听前退出
@@ -165,6 +165,18 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 - Caddy 反代示例（与本机同宿主机，Caddy 反代到 `127.0.0.1:8080`）：`trusted_proxies: "127.0.0.1/32"`；生产 Compose 已在 `deploy/compose.prod.yml` 默认注入 `TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32}`。容器视角下若来源是 Docker 网桥网关（如 `172.18.0.1`），改为实际网段（如 `172.18.0.0/16`），只填真实反代网段，切勿写 `0.0.0.0/0`
 - CORS 行为：只对名单内 origin 回 `Access-Control-Allow-Origin`、`Vary: Origin`、`Access-Control-Expose-Headers: X-Request-ID`；不启用 `Access-Control-Allow-Credentials`（认证走 Bearer）。预检 `OPTIONS` 在鉴权与限流之前直接返回 204；不在名单的 origin 不发 CORS 头，业务请求照常处理
 - 生产示例：前端与 API 不同 origin 时设 `CORS_ALLOWED_ORIGINS=https://app.example.com`（多个用逗号分隔）；同域经 Caddy 反代则留空。验证：`curl -i -X OPTIONS http://127.0.0.1:8080/api/v1/posts -H 'Origin: https://app.example.com' -H 'Access-Control-Request-Method: POST'`，期望 204 且带 `Access-Control-Allow-Origin`
+
+### 3.4 可观测性指标（Prometheus）
+
+| key | 默认 | 说明 |
+|---|---|---|
+| `METRICS_ENABLED` | `true` | 是否启动独立指标 server；`false` 时完全不监听 |
+| `METRICS_BIND` | `127.0.0.1:9091` | 指标监听 `host:port`；不能带 `http://` 前缀，端口 1–65535；启动前校验 |
+
+- 指标只走独立端口 `GET /metrics`，主端口 8080 不提供 `/metrics`（404）
+- 监听失败（端口占用等）直接让启动失败，不静默降级；关闭超时只记日志，不改变退出码
+- 完整指标清单、标签规则与排错见 `docs/observability.md`
+- 验证：`curl -s http://127.0.0.1:9091/metrics | grep -E 'http_requests_total|db_pool_'`
 
 ## 4. Go 模块与依赖
 

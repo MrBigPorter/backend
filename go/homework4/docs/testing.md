@@ -536,7 +536,13 @@ head -c 1024 /tmp/sample-h264.mp4 > /tmp/truncated.mp4
   - 归属包：以上五个测试都在 `router` 包（`router/swagger_test.go`，外部测试包 `router_test`），因为需要同时访问真实路由表与 gin-swagger 路由。
   - 可信代理：`TestRouterTrustedProxiesDefaultIgnoresForwardedFor`（未配置/空列表/非法列表回退）、`TestRouterTrustedProxiesConfiguredUsesForwardedFor`（回环 CIDR、单 IP、多级 XFF、X-Real-IP）、`TestRouterTrustedProxiesRejectsUntrustedSource` 均在 `router` 包（`router/router_test.go`），通过 `/api/v1/client-ip` 回显 `ClientIP()` 并设置不同 `RemoteAddr` 验证。
   - CORS：`middleware/cors_test.go` 覆盖允许来源预检 204 与头齐全（`TestCORSAllowListPreflight`）、预检不触发鉴权（`TestCORSPreflightSkipsAuth`）、不允许来源无 CORS 头（`TestCORSDisallowedOriginNoHeaders`）、无凭据头（`TestCORSNoCredentialsHeader`）、空允许列表不启用（`TestCORSDisabledWhenEmpty`）、50 并发预检无竞争（`TestCORSConcurrentPreflightIsStateless`，需 `-race`）；`router/cors_test.go` 的 `TestRouterCORSPreflightBypassesAuthAndRateLimit` 验证真实路由上预检不消耗限流桶、不触发 401。
-- 指标：请求后 `/metrics` 增长
+- 6b-1 应用指标（`add-metrics`）：
+  - 指标包（`internal/metrics/metrics_test.go`）：`TestMetricsHandlerServesRegistry`（200、文本格式、含 `http_requests_total` 与 Go/进程指标）、`TestMetricsNewRegistriesAreIndependent`、`TestMetricsObserveRequest`（计数与直方图样本）、`TestMetricsInflightGauge`、`TestMetricsRegistryExposesSeries`（连接池 5 项与 `access_log_dropped_total`）、`TestMetricsDroppedCounterFunc`（每次抓取读最新值）。
+  - 中间件（`middleware/metrics_test.go`）：`TestMetricsMiddlewareRecordsRequest`（计数/耗时/inflight）、`TestMetricsRouteLabelUsesTemplate`（1000 个不同文章 ID 只产生 `/api/v1/posts/:id` 一个 `route` 值；未匹配记 `unmatched`）、`TestMetricsMiddlewareConcurrentRequests`（100 并发计数精确为 100、inflight 回 0，`-race`）、`TestMetricsNoSensitiveLabels`（标签不含邮箱、token、原始路径、请求体）。
+  - 路由隔离（`router/metrics_test.go`）：`TestRouterMetricsNotExposedOnMainPort`（主端口 `/metrics` 404 且无指标文本；指标端口正常；业务路由仍计入指标）。
+  - 配置（`config/config_test.go`）：`TestLoadMetricsDefaults`、`TestLoadMetricsEnvOverride`、`TestValidateMetricsBindRejectsInvalid`（缺端口、越界、带 `http://` 前缀均启动失败；关闭时允许空地址）。
+  - 进程生命周期（`internal/app/metrics_test.go`）：`TestStartMetricsServer`（启动并抓取）、`TestStartMetricsServerPortInUse`（端口占用返回错误）、`TestMetricsServerShutdown`（端口释放、`Serve` 返回 `http.ErrServerClosed`、重复 Shutdown 安全）、`TestMetricsDisabledNoListener`（关闭时不监听）、`TestHeartbeat`（按周期输出 `msg=heartbeat` 与 `uptime`，停止后退出不再输出）。
+  - 装配（`internal/app/build_test.go`）：`TestBuildWiresDependencies` 断言 `d.metrics` 非 nil。
 - CI：`go test -race` + golangci-lint 通过
 - 覆盖率：service ≥ 70%
 - 发布演练：迁移后跑旧版本接口用例，验证向后兼容

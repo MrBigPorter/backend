@@ -80,6 +80,7 @@ type options struct {
 	trustedProxies    []string
 	swaggerEnabled    bool
 	corsOrigins       []string
+	metrics           middleware.MetricsRecorder
 }
 
 // WithLogger 指定访问日志和 panic 日志使用的 logger。
@@ -100,6 +101,13 @@ func WithEnv(env string) Option {
 func WithLogQueue(q *logqueue.Queue) Option {
 	return func(o *options) {
 		o.logQueue = q
+	}
+}
+
+// WithMetrics 挂上指标中间件；不传则不采集 HTTP 请求指标。
+func WithMetrics(rec middleware.MetricsRecorder) Option {
+	return func(o *options) {
+		o.metrics = rec
 	}
 }
 
@@ -187,9 +195,13 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 	// 全局请求 ID：每个请求生成一个唯一 ID，写入响应头，日志里也带上。
 	//RequestID 必须是第一个,BodyLimit 遇到超大请求体会直接中断
 	r.Use(middleware.RequestID())
+	if o.metrics != nil {
+		r.Use(middleware.Metrics(o.metrics))
+	}
 	// AccessLog 记录结构化访问日志；Recovery 把 panic 转成 500，避免进程退出。
 	// AccessLog 必须在 Recovery 外层，才能记录 panic 后的 500。
 	r.Use(middleware.AccessLog(o.logger, o.logQueue))
+
 	r.Use(middleware.Recovery())
 	// 全局限制请求体为 1MB（1 << 20 字节），登录/注册共用。
 	r.Use(middleware.BodyLimit(1 << 20))

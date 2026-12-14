@@ -39,6 +39,10 @@ type Config struct {
 	ViewFlushBatchSize int           `mapstructure:"view_flush_batch_size"`
 	LogQueueSize       int           `mapstructure:"log_queue_size"`
 
+	// Prometheus 指标独立端口；关闭后不监听
+	MetricsEnabled bool   `mapstructure:"metrics_enabled"`
+	MetricsBind    string `mapstructure:"metrics_bind"`
+
 	// Redis 详情缓存；RedisAddr 为空表示不启用（上层注入 Noop）
 	RedisAddr       string `mapstructure:"redis_addr"`
 	RedisPassword   string `mapstructure:"redis_password"`
@@ -192,6 +196,10 @@ func Load() (*Config, error) {
 	v.SetDefault("view_flush_timeout", "2s")
 	v.SetDefault("view_flush_batch_size", 500)
 	v.SetDefault("log_queue_size", 1024)
+
+	// Prometheus 指标：默认开启，监听本机回环；主端口不暴露 /metrics
+	v.SetDefault("metrics_enabled", true)
+	v.SetDefault("metrics_bind", "127.0.0.1:9091")
 
 	// Redis 详情缓存：默认不启用，开发环境在 config.dev.yaml 里指向本地容器
 	v.SetDefault("redis_addr", "")
@@ -407,6 +415,9 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if err := cfg.validateTrustedProxies(); err != nil {
+		return nil, err
+	}
+	if err := cfg.validateMetrics(); err != nil {
 		return nil, err
 	}
 
