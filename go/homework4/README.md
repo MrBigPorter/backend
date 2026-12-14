@@ -1,8 +1,8 @@
 # Blog 后端 — 设计文档
 
-Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 5「标签系统」已完成并归档**（2026-12-14，`openspec/changes/archive/2026-12-14-add-tags/`，迁移 `000010_tags`）：文章按名字自动创建/复用标签、`GET /api/v1/posts?tag=` 单标签筛选、公开 `GET /api/v1/tags`，详情与列表返回 `tags`；全量 1615 次 RUN 零失败，并发/故障回滚/10 万数据量 `EXPLAIN` 验收通过，`tags`、`posts`、`production-baseline` 主 specs 已同步。迭代 4.5b「邮箱验证」已实现并归档（2026-12-13，`openspec/changes/archive/2026-12-13-add-email-verification/`，迁移 000009）：注册改发一次性验证链接，未验证账号登录返回 403/`40301`。迭代 4.5a「异步邮件/通知」已完成并归档（2026-12-11，迁移 000008）：四类事件在业务事务里写 `notification_deliveries` + `outbox`，经 `outbox-relay → Kafka → mail-worker → SMTP` 异步发送；失败 1m/5m/15m 重试，耗尽进 DLQ。迭代 4「用户体系」已于 2026-12-10 归档（`openspec/changes/archive/2026-12-10-add-user-system/`，迁移 000007）：昵称/头像绑定（复用 `file-upload` 的 `avatar_file_id`）、DB 权威角色与 `RequireAdmin`、改密码（`token_version` 全失效）、评论默认 pending + 管理员审核队列、admin 改删任意文章、详情缓存命中实时补作者资料。迭代 3.5「文件上传、HLS 与转码 Kafka」已归档（2026-12-08）；迭代 3、2、1、0 与用户数据访问收口、审计修复均已归档。
+Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭代 5「标签系统」已完成并归档**（2026-12-14，`openspec/changes/archive/2026-12-14-add-tags/`，迁移 `000010_tags`）：文章按名字自动创建/复用标签、`GET /api/v1/posts?tag=` 单标签筛选、公开 `GET /api/v1/tags`，详情与列表返回 `tags`；全量 1615 次 RUN 零失败，并发/故障回滚/10 万数据量 `EXPLAIN` 验收通过，`tags`、`posts`、`production-baseline` 主 specs 已同步。迭代 4.5b「邮箱验证」已实现并归档（2026-12-13，`openspec/changes/archive/2026-12-13-add-email-verification/`，迁移 000009）：注册改发一次性验证链接，未验证账号登录返回 403/`40301`。迭代 4.5a「异步邮件/通知」已完成并归档（2026-12-11，迁移 000008）：四类事件在业务事务里写 `notification_deliveries` + `outbox`，经 `outbox-relay → Kafka → mail-worker → SMTP` 异步发送；失败 1m/5m/15m 重试，耗尽进 DLQ。迭代 4「用户体系」已于 2026-12-10 归档（`openspec/changes/archive/2026-12-10-add-user-system/`，迁移 000007）：昵称/头像绑定（复用 `file-upload` 的 `avatar_file_id`）、DB 权威角色与 `RequireAdmin`、改密码（`token_version` 全失效）、评论默认 pending + 管理员审核队列、admin 改删任意文章、详情缓存命中实时补作者资料。迭代 3.5「文件上传、HLS 与转码 Kafka」已归档（2026-12-08）；迭代 3、2、1 与用户数据访问收口、审计修复均已归档。
 
-迭代 4 任务 1.1–9.9 已全部完成（迁移、模型、repository、service、handler、审核队列、缓存一致性、文件服务关闭 503、SIGTERM 在途写回归、TESTING 文档、权限矩阵、审核并发、头像对抗、迁移生命周期、10 万/20 万数据量 `EXPLAIN`、依赖故障、`request_id` 可观测性与测试报告），规格已同步为 `user-profile`、`comment-moderation`、`user-auth`、`posts`、`comments`、`user-data-access`、`production-baseline` 七个主规格。迭代 4.5b「邮箱验证」已完成注册/验证/重发/门禁四条链路与测试矩阵，并于 2026-12-13 归档；迭代 5「标签系统」已完成并归档（迁移/模型、repository 事务与筛选、service 归一化/缓存、HTTP DTO 与 `GET /tags`、集成/并发/故障回滚/数据量验收、测试报告与主 specs 同步）；迭代 7 的日志 Kafka 缓冲作为后续独立 change。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 0–6 完成后进行。
+迭代 4 任务 1.1–9.9 已全部完成（迁移、模型、repository、service、handler、审核队列、缓存一致性、文件服务关闭 503、SIGTERM 在途写回归、TESTING 文档、权限矩阵、审核并发、头像对抗、迁移生命周期、10 万/20 万数据量 `EXPLAIN`、依赖故障、`request_id` 可观测性与测试报告），规格已同步为 `user-profile`、`comment-moderation`、`user-auth`、`posts`、`comments`、`user-data-access`、`production-baseline` 七个主规格。迭代 4.5b「邮箱验证」已完成注册/验证/重发/门禁四条链路与测试矩阵，并于 2026-12-13 归档；迭代 5「标签系统」已完成并归档（迁移/模型、repository 事务与筛选、service 归一化/缓存、HTTP DTO 与 `GET /tags`、集成/并发/故障回滚/数据量验收、测试报告与主 specs 同步）；迭代 7 的日志 Kafka 缓冲作为后续独立 change。迭代 7「并发与高负载专项」已排入 [docs/roadmap.md](docs/roadmap.md)，在迭代 6 完成后进行。
 
 ## 文档
 
@@ -24,7 +24,7 @@ Gin + GORM + PostgreSQL 的博客后端，按迭代演进。当前阶段：**迭
 | [docs/testing.md](docs/testing.md) | 测试分层与每轮测试用例 |
 | [docs/adversarial-checklist.md](docs/adversarial-checklist.md) | 新功能反面/暴力场景反查清单（并发、数据量、生命周期、权限、坏输入、依赖故障） |
 | [docs/timing.md](docs/timing.md) | 跨层时序：双写、缓存回填、超时预算、关闭顺序等 15 类问题、失败轨迹与验证方法 |
-| [docs/test-report.md](docs/test-report.md) | 最近一次全量自动化测试报告（2026-12-08） |
+| [docs/test-report.md](docs/test-report.md) | 最近一次全量自动化测试报告（2026-12-14） |
 | [docs/request-chain.html](docs/request-chain.html) | 公开请求全链路图（限流 → 布隆 → 缓存 → 数据库，含数据轨迹与边界） |
 | [docs/bugs.md](docs/bugs.md) | 项目踩坑记录与排查模板（现象 / 原因 / 解法） |
 | [docs/roadmap.md](docs/roadmap.md) | 迭代路线与交付节点 |
@@ -57,7 +57,7 @@ set -a; source .env; set +a
 
 热重载（可选）：`go install github.com/air-verse/air@latest` 安装一次，之后在项目根目录运行 `~/go/bin/air` 代替 `go run .`；详见 runbook 1.3。
 
-## 接口清单·
+## 接口清单
 
 统一前缀 `/api/v1`；公开组的登录/注册与读接口按 IP 限流，上传组按用户限流（见 [docs/api.md](docs/api.md)）。
 
@@ -66,11 +66,12 @@ set -a; source .env; set +a
 | GET | `/healthz` | 否 | 健康检查，不在 `/api/v1` 下 |
 | POST | `/api/v1/register` | 否 | 注册 |
 | POST | `/api/v1/login` | 否 | 登录，返回 JWT |
-| GET | `/api/v1/posts?page=&size=&q=` | 否 | 公开列表：分页 + 标题搜索，仅已发布 |
+| GET | `/api/v1/posts?page=&size=&q=&tag=` | 否 | 公开列表：分页 + 标题搜索 + 标签筛选，仅已发布 |
+| GET | `/api/v1/tags` | 否 | 标签列表：名称 + 已发布文章数 |
 | GET | `/api/v1/posts/hot?limit=` | 否 | 热门文章，按 `view_count` 近似 Top N |
 | GET | `/api/v1/posts/:id` | 否 | 文章详情（Redis 缓存，故障时直查） |
-| POST | `/api/v1/posts` | 是 | 创建文章 |
-| PUT | `/api/v1/posts/:id` | 是 | 更新，仅作者 |
+| POST | `/api/v1/posts` | 是 | 创建文章，可带 `tags` |
+| PUT | `/api/v1/posts/:id` | 是 | 更新，仅作者；`tags` 支持不改/清空/整体替换 |
 | DELETE | `/api/v1/posts/:id` | 是 | 软删除，仅作者 |
 | PATCH | `/api/v1/posts/:id/publish` | 是 | 草稿发布，重复发布幂等 |
 | GET | `/api/v1/users/me/posts?page=&size=` | 是 | 作者列表，含草稿 |
@@ -99,18 +100,18 @@ openspec show user-auth                      # 查看注册规格
 openspec list                                # 进行中的变更
 ```
 
-当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 已完成并归档（2026-11-29）。`add-post-crud` 已完成并归档（2026-11-30）：规格并入 `openspec/specs/posts/`，5 个文章接口、作者校验与端到端冒烟全部通过。`harden-user-data-access` 已完成并归档（2026-12-01）：`UserPublic` 类型隔离、`repository/` 层与 context 贯通，规格并入 `openspec/specs/user-data-access/`。`fix-audit-findings` 已完成并归档（2026-12-02）：并发丢更新、`(created_at, id)` 索引、gin 运行模式、trusted proxies、启动校验、`make test` 守卫、`.env` 脱管；posts 增量并入 `openspec/specs/posts/`，并新建 `openspec/specs/runtime-hardening/`。迭代 1 的 `add-comments-and-production-baseline` 已完成并归档（2026-12-02）：评论接口、版本化迁移、迁移测试、测试建库约定、Request-ID、slog 结构化日志、统一 404/405/panic、`/healthz`、优雅关闭与 HTTP 超时；规格并入 `openspec/specs/comments/` 与 `openspec/specs/production-baseline/`。迭代 2 的 `add-post-lifecycle` 已完成并归档（2026-12-04）：draft/published 状态机、发布、软删除、浏览量内存计数与批量落库、异步访问日志、优雅关闭与关闭顺序；规格并入 `openspec/specs/posts/` 与 `openspec/specs/production-baseline/`。迭代 3 的 `add-scale-and-query` 已完成并归档（2026-12-05）：分页、搜索、热门、查询索引、Redis 缓存、布隆过滤与 IP 限流；规格并入 `openspec/specs/posts/`、`openspec/specs/comments/` 与 `openspec/specs/production-baseline/`。迭代 3.5 的 `add-file-upload` 已完成并归档（2026-12-08）：规格并入 `openspec/specs/file-upload/` 与 `openspec/specs/video-hls/`。迭代 4 的 `add-user-system` 已完成并归档（2026-12-10）：任务 1.1–9.9 全部完成，规格并入 `openspec/specs/user-profile/`、`openspec/specs/comment-moderation/`、`openspec/specs/user-auth/`、`openspec/specs/posts/`、`openspec/specs/comments/`、`openspec/specs/user-data-access/` 与 `openspec/specs/production-baseline/`。`add-notification-pipeline` 已完成并归档（2026-12-11）：规格并入 `openspec/specs/notification-delivery/`、`user-auth`、`user-profile`、`comment-moderation` 与 `production-baseline`。`add-email-verification`（迭代 4.5b，邮箱验证）已实现并验收，待归档。后续独立变更：`add-log-pipeline`（迭代 6/7，日志 Kafka 缓冲）。
+当前状态：`add-user-registration` 已完成并归档为 `openspec/specs/user-auth/`（2026-11-28）。`add-user-login` 已完成并归档（2026-11-29）。`add-post-crud` 已完成并归档（2026-11-30）：规格并入 `openspec/specs/posts/`，5 个文章接口、作者校验与端到端冒烟全部通过。`harden-user-data-access` 已完成并归档（2026-12-01）：`UserPublic` 类型隔离、`repository/` 层与 context 贯通，规格并入 `openspec/specs/user-data-access/`。`fix-audit-findings` 已完成并归档（2026-12-02）：并发丢更新、`(created_at, id)` 索引、gin 运行模式、trusted proxies、启动校验、`make test` 守卫、`.env` 脱管；posts 增量并入 `openspec/specs/posts/`，并新建 `openspec/specs/runtime-hardening/`。迭代 1 的 `add-comments-and-production-baseline` 已完成并归档（2026-12-02）：评论接口、版本化迁移、迁移测试、测试建库约定、Request-ID、slog 结构化日志、统一 404/405/panic、`/healthz`、优雅关闭与 HTTP 超时；规格并入 `openspec/specs/comments/` 与 `openspec/specs/production-baseline/`。迭代 2 的 `add-post-lifecycle` 已完成并归档（2026-12-04）：draft/published 状态机、发布、软删除、浏览量内存计数与批量落库、异步访问日志、优雅关闭与关闭顺序；规格并入 `openspec/specs/posts/` 与 `openspec/specs/production-baseline/`。迭代 3 的 `add-scale-and-query` 已完成并归档（2026-12-05）：分页、搜索、热门、查询索引、Redis 缓存、布隆过滤与 IP 限流；规格并入 `openspec/specs/posts/`、`openspec/specs/comments/` 与 `openspec/specs/production-baseline/`。迭代 3.5 的 `add-file-upload` 已完成并归档（2026-12-08）：规格并入 `openspec/specs/file-upload/` 与 `openspec/specs/video-hls/`。迭代 4 的 `add-user-system` 已完成并归档（2026-12-10）：任务 1.1–9.9 全部完成，规格并入 `openspec/specs/user-profile/`、`openspec/specs/comment-moderation/`、`openspec/specs/user-auth/`、`openspec/specs/posts/`、`openspec/specs/comments/`、`openspec/specs/user-data-access/` 与 `openspec/specs/production-baseline/`。`add-notification-pipeline` 已完成并归档（2026-12-11）：规格并入 `openspec/specs/notification-delivery/`、`user-auth`、`user-profile`、`comment-moderation` 与 `production-baseline`。`add-email-verification`（迭代 4.5b，邮箱验证）已完成并归档（2026-12-13）：规格并入 `openspec/specs/email-verification/`、`user-auth`、`notification-delivery` 与 `production-baseline`。`add-tags`（迭代 5，标签系统）已完成并归档（2026-12-14）：规格并入 `openspec/specs/tags/`、`posts` 与 `production-baseline`。后续独立变更：`add-log-pipeline`（迭代 6/7，日志 Kafka 缓冲）。
 
 ## 实施状态
 
-- **迭代 0（已归档）**：注册、登录、JWT 鉴权、文章 CRUD 全部完成，对应 `add-user-registration`、`add-user-login`、`add-post-crud`；冒烟与测试报告见 [docs/test-report.md](docs/test-report.md)
 - **迭代 1（已归档，2026-12-02）**：评论 CRUD、版本化迁移（`000001_baseline`–`000003_posts_created_at_id`）、Request-ID、slog 结构化日志、统一 404/405/panic、`/healthz`、优雅关闭与 HTTP 超时已完成，冒烟与测试报告已补齐；规格见 `openspec/specs/comments/` 与 `openspec/specs/production-baseline/`
 - **迭代 2（已归档，2026-12-04）**：草稿/发布状态机、软删除、浏览量内存计数与批量落库、异步访问日志、请求超时、GORM 请求级日志、连接池有界、日志排空超时与关闭顺序；规格见 `openspec/specs/posts/` 与 `openspec/specs/production-baseline/`
 - **迭代 3（已完成，已归档 2026-12-05）**：`add-scale-and-query` 已完成文章/作者/评论分页、标题搜索、热门文章、查询索引迁移 000005、Redis 缓存（TTL 抖动 + 负缓存 + singleflight + 布隆过滤）、按 IP 令牌桶限流；第 9 节集成与对抗性验收通过。已知边界：分页基于 `OFFSET`（深分页会变慢，未引入游标）；热门按内存计数的 `view_count` 近似排序（最多滞后一个落库周期）；限流器是进程内 `map`，仅在单实例语义下准确（多实例各自计数，NAT 共享 IP 会互相影响）
 - **迭代 3.5（已完成，已归档 2026-12-08）**：`add-file-upload` 完成预签名直传 R2（`Content-Length` 约束实际字节数）、`files` 状态机与校验/配额、`video_transcodes` + 事务性 `outbox`、Kafka `video.transcode.jobs`/DLQ、独立 `transcode-worker`（ffmpeg 单码率 HLS、进程组 kill、磁盘检查）、outbox relay（SKIP LOCKED、stale 回收、部分索引）、HLS manifest 签名改写与切片数上限、上传组 3s/30s 分组超时与按用户限流；迁移 000006。13.1–13.7 集成与对抗性验收全部通过；规格见 `openspec/specs/file-upload/`、`openspec/specs/video-hls/` 与 `openspec/specs/production-baseline/`
 - **迭代 4（已完成，已归档 2026-12-10）**：`add-user-system` 迁移 000007 完成——资料八字段（注册/登录/查询共用）、昵称与头像绑定（同事务写 `users` + `files.attached_at`，换头像后清理旧文件）、DB 权威 `role` 与 `RequireAdmin`（不进 JWT，改库后下一请求生效）、改密码（`token_version + 1` 使旧 token 全失效）、评论默认 `pending` + 管理员分页审核队列、admin 改删任意文章、详情缓存命中用一条 `posts JOIN users` 实时补 `view_count` 与作者昵称/头像（改资料无需删缓存）、文件服务关闭时头像绑定返回 503；第 9 组权限矩阵、审核并发、头像对抗、迁移生命周期、10 万/20 万数据量 `EXPLAIN`、依赖故障与 `request_id` 可观测性验收全部通过，测试报告见 [docs/test-report.md](docs/test-report.md) 第 9 节；已知边界：`count(*)` 在 20 万 pending 下约 20 ms、迁移恢复为手工演练、异步日志队列本轮未复测
 - **迭代 4.5a（已完成，已归档 2026-12-11）**：`add-notification-pipeline` 完成迁移 000008 `notification_deliveries`、四类事件登记（`event_id` 唯一去重、与业务同事务）、`pkg/mailer`（接口 + SMTP + 四类模板 + fake）、独立 `mail-worker`（Claim → 渲染 → SMTP → MarkSent，1m/5m/15m 重试、4 次耗尽进 DLQ、stale 回收、保留期清理、双 context 停机）、outbox relay 复用与新 topic、`mail_*`/`smtp_*` 配置与校验、根 compose 的 `mailpit`/`mail-worker`、部署 compose 与 Makefile 入口、runbook/mail-flow 文档；集成验收覆盖四类邮件实收、SMTP/Kafka 停机、强杀 stale、100 万行 EXPLAIN、日志脱敏，全量 635 顶层用例 0 失败。规格见 `openspec/specs/notification-delivery/`。唯一未验证项：compose 内 Mailpit 镜像因 Docker Hub 不可达未拉取，收信用宿主机二进制替代
-- **迭代 4.5b（已实现，待归档，2026-12-13）**：`add-email-verification` 完成迁移 000009（`users.email_verified_at` 存量回填 + `email_verification_tokens` 部分唯一索引）、注册事件切换为 `register_verify`、token 只存 SHA-256 哈希且由 mail-worker 发送时生成/轮换、`GET /auth/verify-email` 单次消费、`POST /auth/resend-verification`（邮箱+密码校验、60 秒数据库冷却 + Redis SetNX）、未验证登录 403/`40301`；service 与 handler 均有成功/失败/并发用例，全量测试 0 失败。规格并入 `openspec/specs/email-verification/`、`user-auth`、`notification-delivery`、`production-baseline`
+- **迭代 4.5b（已完成，已归档 2026-12-13）**：`add-email-verification` 完成迁移 000009（`users.email_verified_at` 存量回填 + `email_verification_tokens` 部分唯一索引）、注册事件切换为 `register_verify`、token 只存 SHA-256 哈希且由 mail-worker 发送时生成/轮换、`GET /auth/verify-email` 单次消费、`POST /auth/resend-verification`（邮箱+密码校验、60 秒数据库冷却 + Redis SetNX）、未验证登录 403/`40301`；service 与 handler 均有成功/失败/并发用例，全量测试 0 失败。规格并入 `openspec/specs/email-verification/`、`user-auth`、`notification-delivery`、`production-baseline`
+- **迭代 5（已完成，已归档 2026-12-14）**：`add-tags` 迁移 000010 新增 `tags`（`name` 唯一）与 `post_tags`（复合主键、双外键级联、`tag_id` 索引）；创建/更新文章在同一事务内按名字 upsert 标签、更新语义 `nil`/`[]`/非空三态、每篇最多 5 个；公开列表支持 `?tag=` 精确筛选、`GET /api/v1/tags` 返回已发布文章数、详情/列表/热门与缓存快照均含 `tags`；集成、并发 upsert/replace、故障回滚、10 万数据量 `EXPLAIN` 与可见性验收通过，全量 1615 次 RUN 0 失败。规格并入 `openspec/specs/tags/`、`posts` 与 `production-baseline`
 - **用户数据访问收口（2026-12-01，已归档）**：`UserPublic` 类型隔离、`repository/` 数据访问层、SQL 列投影与 context 透传；`Preload("User")` 只出现在 `repository/`，规格见 `openspec/specs/user-data-access/`
 - **审计修复（2026-12-02，已归档）**：并发丢更新、`(created_at, id)` 列表索引、gin release 模式、`SetTrustedProxies(nil)`、启动配置校验、`make test` 守卫、`.env` 不再入库；规格并入 `openspec/specs/posts/` 并新建 `openspec/specs/runtime-hardening/`
 - 运行说明见 [docs/runbook.md](docs/runbook.md)；测试结果见 [docs/test-report.md](docs/test-report.md)；每轮更新本文件
@@ -123,15 +124,15 @@ homework4/
 ├── internal/app/            # 启动编排、依赖装配、HTTP 生命周期、结构检查
 ├── config/                  # Viper 配置：config.go + dev/prod yaml
 ├── db/                      # PostgreSQL 连接（迭代 1 起不再 AutoMigrate）
-├── migrations/              # 版本化 SQL 迁移（已实现 000001–000008）+ 嵌入入口
+├── migrations/              # 版本化 SQL 迁移（已实现 000001–000010）+ 嵌入入口
 ├── cmd/migrate/             # 迁移命令（up / down / version / force）
 ├── cmd/outbox-relay/        # outbox → Kafka 发布循环（SKIP LOCKED、stale 回收、7 天清理）
 ├── cmd/transcode-worker/    # Kafka 消费 + ffprobe/ffmpeg + HLS 上传 R2
 ├── cmd/mail-worker/         # Kafka 消费 + 模板渲染 + SMTP 发送 + stale/清理 janitor
-├── models/                  # GORM 模型（User、UserPublic、Post、Comment、File、VideoTranscode、Outbox、NotificationDelivery）
-├── repository/              # 数据访问层：用户/文章/评论/文件/转码/outbox/通知，公开列投影 + ErrNotFound 翻译 + context
-├── service/                 # 业务逻辑：auth、user、post、comment、file、janitor、validate、errors
-├── handlers/                # HTTP 层：请求绑定、DTO、错误映射（auth/user/post/comment/upload）
+├── models/                  # GORM 模型（User、UserPublic、Post、Tag、Comment、File、VideoTranscode、Outbox、NotificationDelivery）
+├── repository/              # 数据访问层：用户/文章/标签/评论/文件/转码/outbox/通知，公开列投影 + ErrNotFound 翻译 + context
+├── service/                 # 业务逻辑：auth、user、post、tag、comment、file、janitor、validate、errors
+├── handlers/                # HTTP 层：请求绑定、DTO、错误映射（auth/user/post/tag/comment/upload）
 ├── middleware/              # Gin 中间件：BodyLimit、RequireAuth、RequireAdmin、RequestID、AccessLog、Recovery、Timeout、RateLimit（含按用户 key）
 ├── router/                  # gin.Engine、全局中间件、路由注册（public/protected/admin/upload 分组）
 ├── pkg/
@@ -150,8 +151,8 @@ homework4/
 ├── smoke/                   # 端到端冒烟测试（//go:build smoke，需先起服务）
 ├── docs/                    # 设计、运行手册、错误码、测试报告
 ├── openspec/
-│   ├── specs/               # 已归档的能力规格（user-auth、user-profile、user-data-access、runtime-hardening、posts、comments、comment-moderation、production-baseline、file-upload、video-hls）
-│   └── changes/             # 进行中的变更与 archive/ 归档（最新 2026-12-10-add-user-system）
+│   ├── specs/               # 已归档的能力规格（user-auth、user-profile、user-data-access、runtime-hardening、posts、tags、comments、comment-moderation、production-baseline、file-upload、video-hls、email-verification、notification-delivery）
+│   └── changes/             # 进行中的变更与 archive/ 归档（最新 2026-12-14-add-tags）
 ├── Makefile                 # 常用命令：migrate-up / test / verify / db-drill / seed-large / kafka-up / worker / outbox-relay / mail-worker
 ├── docker-compose.yml       # db / redis / kafka / kafka-init / outbox-relay / transcode-worker / mailpit / mail-worker
 ├── scripts/                 # 迁移演练、10 万条造数、测试矩阵门禁、SIGTERM 生命周期验收
@@ -161,18 +162,3 @@ homework4/
 ```
 
 分层方向：`handlers → service → repository → models/GORM`；`main` 只负责信号与退出码，`internal/app` 负责装配与生命周期；`pkg/` 放不依赖上层的公共代码。`blog`、`tmp/`、`coverage.out` 是本地构建/测试产物，不提交。
-
-## 迭代 0 实现清单（已完成）
-
-1. [x] `models/models.go`：`User`（username/email 唯一、password 存 bcrypt）、`Post`（user_id 外键索引）
-2. [x] `pkg/response`：统一响应结构 + 成功/错误封装
-3. [x] `config/`：Viper 读取 `config.dev.yaml`，环境变量可覆盖
-4. [x] `main.go` 里调用 `db.AutoMigrate(&models.User{}, &models.Post{})`（迭代 1 已替换为版本化迁移）
-5. [x] `service/auth.go`：注册（归一化、校验、bcrypt、唯一冲突映射）+ 测试
-6. [x] `service/auth.go`：登录、JWT 签发（含 `POST /api/v1/login` 与 handler 测试）
-7. [x] `service/post.go`：创建/列表/详情/更新/删除，更新删除校验作者
-8. [x] `handlers/` + `router/`：参数绑定、响应 DTO、错误映射、`POST /api/v1/register` 注册
-9. [x] `main.go` 装配完成，冒烟通过（201/409/400，见 `docs/test-report.md`）
-10. [x] 按 `docs/api.md` 跑通完整冒烟（登录、文章依赖第 6、7 项）
-
-迭代 1 已把 AutoMigrate 换成版本化迁移，并完成评论、可观测基线、`/healthz`、优雅关闭、迁移测试与测试建库约定，冒烟与测试报告已补齐，归档见 `openspec/changes/archive/2026-12-02-add-comments-and-production-baseline/tasks.md`。
