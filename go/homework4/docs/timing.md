@@ -39,7 +39,7 @@
 | | D2 | fire-and-forget / 有界队列满 | 异步副作用静默丢 | 日志队列有界并有丢弃计数；访问日志在队列满时丢弃；浏览量、janitor、relay、worker 都是后台 goroutine，各有退出等待 | `TestQueueDropsWhenFull`、`TestQueueCloseTimeoutDrains`、`TestFlushAllViewsDrainsEverything` |
 | | D3 | 子进程与信号 | ffmpeg 变孤儿、僵尸进程 | `Setpgid` + 负 PID 杀进程组；超时用 `CommandContext`；worker 关闭时先等再 kill | `TestProcessKillsTimedOutFFmpeg`、`TestProcessPersistOutlivesTranscode` |
 | E 规模与多实例 | E1 | 多实例各自为政 | 限流、布隆、计数阈值失真 | 限流器、布隆、浏览量计数、singleflight 都是进程内；outbox / 转码领取用 `SKIP LOCKED` 可多副本；文件配额按用户行锁跨实例串行 | 多处文档已写明单实例边界；`TestFileRepositoryPresignQuotaConcurrent` |
-| | E2 | 背压与 lag | 队列积压不可见，恢复不了 | Kafka lag 只在 `docs/kafka-lab.md` 演练时观察，运行时无指标 | 手工演练；**无运行时指标** |
+| | E2 | 背压与 lag | 队列积压不可见，恢复不了 | 迭代 6d 已补运行时旁证：`kafka_exporter` 暴露两组消费 lag（`kafka_consumergroup_lag`），worker 后台采样 outbox/mail/transcode 积压与最老 due 年龄，标准 outcome 计数覆盖 success/retry/dlq/duplicate/skipped/failed；**顺序语义未改**（无 `seq`/`pending_events`，重复仍靠条件领取幂等），outbox 失败仍每秒重试无退避/上限 | `internal/workerobs` 单测（积压/采样/指标契约）、`scripts/check-observability-config.sh`、`docs/drills/` worker 可观测性演练；告警 `Outbox/Mail/TranscodeBacklogStuck`、`KafkaConsumerLagHigh`、`WorkerDlqAdded` |
 | | E3 | 隔离与公平 | 长任务饿死短任务 | 未做（worker pool 无优先级/分池） | 无 |
 
 ## 2. 五组时序与失败轨迹
@@ -205,11 +205,11 @@ sequenceDiagram
 - outbox「发布成功但 COMMIT 失败」的重复发布没有直接测试；
 - `files.expires_at`、presign TTL、转码混合时钟没有偏移测试；
 - 应用层没有 DB `statement_timeout`；
-- Kafka lag 没有运行时指标；
+- Kafka lag / 队列积压已有运行时指标（6d），但没有跨消息顺序检测（无 `seq`/`pending_events`），也没有对 lag 恢复时间的自动化压测断言；
 - A2 的 stale set 窗口没有受控交错测试。
 
 ## 5. 边界
 
 - 本文针对单实例部署；多实例只覆盖「数据库条件更新领取」这类已外置的部分，其余按 E1 的单实例语义处理。
 - 分布式锁、跨机房复制、服务网格不在本项目范围。
-- 探针不等于生产监控；`/metrics` 与 lag 指标属于架构目标态，尚未实现。
+- 探针不等于生产监控；API 与 worker 的 `/metrics`、积压采样与 Kafka lag 指标已由迭代 6b-1/6d 提供（见 [observability.md](observability.md)），但单机观测栈不能替代集中式 tracing 或多副本压测；本文的顺序/重试语义不因新增指标而改变。

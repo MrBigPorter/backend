@@ -122,6 +122,12 @@ services:
       CONFIG_ENV: dev
       DATABASE_URL: postgres://blog:blog@db:5432/blog?sslmode=disable
       KAFKA_BROKERS: kafka:9092
+      LOG_FORMAT: json
+      LOG_LEVEL: info
+      METRICS_BIND: 0.0.0.0:9091
+    labels:
+      blog_logs: relay
+    networks: [default, observability]
     depends_on:
       db:
         condition: service_healthy
@@ -145,6 +151,12 @@ services:
       R2_PRIVATE_BUCKET: ${R2_PRIVATE_BUCKET:-}
       R2_PUBLIC_BUCKET: ${R2_PUBLIC_BUCKET:-}
       R2_PUBLIC_BASE_URL: ${R2_PUBLIC_BASE_URL:-}
+      LOG_FORMAT: json
+      LOG_LEVEL: info
+      METRICS_BIND: 0.0.0.0:9091
+    labels:
+      blog_logs: transcode-worker
+    networks: [default, observability]
     depends_on:
       db:
         condition: service_healthy
@@ -169,6 +181,12 @@ services:
       SMTP_PORT: "1025"
       SMTP_TLS_MODE: none
       SMTP_FROM: no-reply@blog.local
+      LOG_FORMAT: json
+      LOG_LEVEL: info
+      METRICS_BIND: 0.0.0.0:9091
+    labels:
+      blog_logs: mail-worker
+    networks: [default, observability]
     depends_on:
       db:
         condition: service_healthy
@@ -230,6 +248,10 @@ services:
       ALERT_SMTP_FROM: alertmanager@blog.local
       ALERT_EMAIL_TO: ops@blog.local
       ALERT_SMTP_REQUIRE_TLS: "false"
+
+  # exporter 只加入观测网络；在包含方补默认网络以连接 broker:9092。
+  kafka-exporter:
+    networks: [observability, default]
 
 networks:
   observability:

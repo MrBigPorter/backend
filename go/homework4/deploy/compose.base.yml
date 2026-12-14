@@ -171,12 +171,14 @@ services:
     env_file:
       - path: runtime.env
         required: false
+    labels:
+      blog_logs: relay
     depends_on:
       db:
         condition: service_healthy
       kafka:
         condition: service_healthy
-    networks: [internal, egress]
+    networks: [internal, egress, observability]
     restart: unless-stopped
     stop_grace_period: 40s
     logging: *default-logging
@@ -198,7 +200,9 @@ services:
     # 空间按「并发数 × 最大视频大小」预留。
     volumes:
       - ${WORKER_TMP_DIR:-/opt/blog/tmp/worker}:/tmp
-    networks: [internal, egress]
+    labels:
+      blog_logs: transcode-worker
+    networks: [internal, egress, observability]
     restart: unless-stopped
     stop_grace_period: 40s
     logging: *default-logging
@@ -213,17 +217,23 @@ services:
     env_file:
       - path: runtime.env
         required: false
+    labels:
+      blog_logs: mail-worker
     depends_on:
       db:
         condition: service_healthy
       kafka:
         condition: service_healthy
-    networks: [internal, egress]
+    networks: [internal, egress, observability]
     restart: unless-stopped
     stop_grace_period: 40s
     logging: *default-logging
     cpus: 0.5
     mem_limit: 256m
+
+  # exporter 额外接入 internal 连接 kafka:9092；不把 kafka 加入 observability 网络。
+  kafka-exporter:
+    networks: [observability, internal]
 
 networks:
   # 数据服务只在这里，不接触外网。

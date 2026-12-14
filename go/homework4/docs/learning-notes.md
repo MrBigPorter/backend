@@ -128,3 +128,44 @@ t=61s   再点   → key 已过期自动删除 → SETNX → true → 发信
 ```
 
 代码锚点：`internal/metrics/metrics.go`、`middleware/metrics.go`、`router/router.go` 的 `WithMetrics`、`internal/app/build.go`、`internal/app/metrics.go`、`internal/app/heartbeat.go`；文档见 [observability.md](observability.md)。
+
+## 6d worker/消息链路可观测（`add-worker-observability`）
+
+- **解决什么**：之前只有 API 有指标；outbox → Kafka → 转码/邮件 worker 出问题只能翻日志，看不到积压、消费 lag、重试/DLQ/重复、心跳和 worker 存活。目标是把三个 worker 纳入统一观测标准，新增 worker 也能照抄。
+- **怎么做**：
+  - **共享指标 server**：`internal/metrics/server.go` 抽离 `StartServer` / `StartServerIfEnabled` / `Shutdown`，API 和 worker 共用；只挂 `GET /metrics`（其他路径 404/405），监听失败启动失败，后台 goroutine 跑 `srv.Serve(ln)`，`Shutdown` 等 `done` 退出并处理超时。
+  - **共享 worker 观测库** `internal/workerobs`：
+    - `runtime.go`：`StartRuntime` 总装配——建 `Metrics` → 启 `/metrics` → 调 `NewSampler` 建积压采样器（失败则关 server）→ 起心跳和采样两个 goroutine；`Shutdown` 取消 `ctx` → `wg.Wait()` → 关 server，`sync.Once` 可重复调。
+    - `metrics.go`：独立 registry + Go/process + `db_pool_*`；标准指标 `worker_processed_total{outcome}`（success/retry/dlq/duplicate/skipped/failed）、`worker_processing_duration_seconds`、`worker_inflight`、`worker_loop_errors_total{stage}`、`worker_stale_recovered_total{kind}`、`worker_heartbeat_timestamp_seconds`、`worker_backlog_sample_timestamp_seconds{scope}`、`worker_backlog_sample_errors_total{scope}`；所有枚举预置 0，非法值忽略。
+    - `heartbeat.go`：启动立即写时间戳，之后每 15s 更新；每 5 分钟打 `msg=heartbeat` 日志（给 Loki 兜底探针）。
+    - `sampler.go`：通用 `BacklogSampler`，默认 15s 采样、单次 2s 超时；启动立即查一次，之后同步循环不重叠；失败置全部 gauge 为 NaN、递增错误计数、日志最多每分钟一条、保留上次成功时间戳；父 ctx 取消不算故障。
+    - `backlog.go`：三个 scope 的 SQL（outbox / notification_deliveries / video_transcodes）和 gauge 列表；只读状态/时间/attempts，不读 payload/正文/邮箱；全部用数据库 `now()`。
+  - **三个 worker 接入**：`main.go` 调 `StartRuntime` 后把 `obsRuntime.Metrics` 传给 worker，业务成功/失败点调用 `RecordOutcome` / `ObserveProcessing` / `InflightInc/Dec` / `RecordLoopError` / `AddStaleRecovered`；`defer obsRuntime.Shutdown()` 管退出。
+  - **部署与观测栈**：`kafka-exporter:v1.7.0` 采消费组 lag（无宿主端口，只在观测网络，broker 网络由 include 侧加入）、Alloy 改 `blog_logs=<service>` 通用标签、Prometheus 加 relay/transcode-worker/mail-worker/kafka-exporter 目标、13 条告警（API 3 + worker/Kafka 10）、`WorkerDown` 按 service 抑制心跳/积压告警但不抑制 Kafka 告警、Grafana 增加 `worker-pipeline.json`（18 面板）、runbook 与静态校验脚本扩展。
+- **数据流**：
+
+```text
+worker 业务循环 ──处理成功/失败──► Metrics(内存 registry)
+worker 采样 goroutine ──每15s查库──► Metrics(outbox_*/mail_*/transcode_* gauge)
+worker 心跳 goroutine ──每15s──► Metrics(heartbeat 时间戳)
+                                        │
+Prometheus 每15s GET :9091/metrics ◄────┘ （只读内存 registry，不查库）
+        │
+        ├─ 存时间序列 → Grafana 看板
+        └─ 算告警规则 → Alertmanager（抑制/通知）
+
+kafka-exporter :9308/metrics ──► Prometheus（consumer group lag）
+Alloy 读容器日志（blog_logs=<service>）──► Loki
+```
+
+- **被问到怎么讲（复习背诵清单）**：
+  1. **Prometheus 是 pull**：抓各进程 `/metrics`；worker 进程各自监听容器内 `9091`（独立网络命名空间所以不冲突，无宿主端口映射），API 另有业务 `:8080` 和指标 `:9091`；同一机器裸跑多个进程要改不同 `METRICS_BIND`。
+  2. **指标类型**：`CounterVec` 记累计结果/错误；`Gauge` 记当前在途/积压/心跳时间戳；`Histogram` 记耗时分布；`CounterFunc/GaugeFunc` 抓取时现读回调（连接池、丢弃数）。
+  3. **标签基数与安全**：标签只用白名单低基数值（outcome/stage/kind/scope），绝不放 user_id、delivery_id、file_id、邮箱、token、密码；Prometheus 用 `job`/`service` 区分实例；指标文本与日志都脱敏。
+  4. **为什么后台采样不在 scrape 时查库**：scrape 要快且稳定，慢 SQL 会拖垮抓取甚至告警；15s 周期 + 2s 超时 + 单循环不重叠；失败 NaN + 错误计数 + 保留旧时间戳，告警用 `WorkerBacklogSampleStale` 发现采样失效。
+  5. **outcome 语义**：relay 发布成功/失败；transcode/mail 的 success/retry/dlq/duplicate/skipped/failed 覆盖正常、重试、死信、重复消息、无需处理、永久失败；stale 回收是另一类计数。
+  6. **告警与抑制**：`WorkerDown`（`up==0`）是根因告警，按 service 抑制同类心跳/积压告警，Kafka 告警不抑制；Prometheus target 失联后派生 series 会 stale，所以 worker 挂了积压告警可能自动 resolve，以 `WorkerDown` 为准。
+  7. **Kafka lag 已知限制**：新消费组/新分区还没提交 offset 时 exporter 返回 `lag=-1`，不计入 `_sum` 聚合，告警可能漏报；先消费提交一次或查 `kafka-consumer-groups`。
+  8. **Go 并发与生命周期**：HTTP `Serve` 阻塞所以放 goroutine，`StartServer` 同步 `Listen` 让端口错误能立即返回；退出用 `ctx` + `WaitGroup`，defer 后进先出（先用 shutdown 停循环/关指标 server，再关 DB）；`serveErr` 的 mutex 是给公开 `ServeErr()` 的防御性保护（现有测试都只在 Shutdown 后读）；真正必须锁的是多 goroutine 共享读写（如 `inflightN`）；`go test -race` 可抓 data race。
+  9. **排查与恢复套路**：看 `up`/心跳 → 看积压与最老年龄 → 看 Kafka lag → 看 `worker_loop_errors_total`/日志 → 查 DLQ 与重试 → 重启/退避恢复后验证计数回落、lag=0、告警 resolved。
+- **代码锚点**：`internal/metrics/server.go`、`internal/metrics/register.go`、`internal/workerobs/{runtime,metrics,heartbeat,sampler,backlog}.go`、三个 `cmd/*/main.go` 与 `worker.go`、`deploy/observability/`、`scripts/check-observability-config.sh`；文档见 [observability.md](observability.md)、[observability-flow.md](observability-flow.md)、[runbook.md](runbook.md)、演练记录 [drills/2026-12-15-worker-observability.md](drills/2026-12-15-worker-observability.md)。

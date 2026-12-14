@@ -37,12 +37,15 @@ type fakeRepo struct {
 	claim       *repository.ClaimedJob
 	claimErr    error
 	claimCalls  []uint
+	markErr     error
 	markReady   []repository.TranscodeResult
 	markJobID   uint
+	failErr     error
 	failCode    string
 	failRetry   bool
 	failBackoff time.Duration
 	failCalls   int
+	failRetried *bool // 非空时覆盖 FailJob 的返回值（测试次数耗尽/DLQ）
 }
 
 func (r *fakeRepo) ClaimJob(_ context.Context, fileID uint, _ string) (*repository.ClaimedJob, error) {
@@ -59,6 +62,9 @@ func (r *fakeRepo) MarkReady(ctx context.Context, jobID uint, _ string, result r
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.markErr != nil {
+		return r.markErr
+	}
 	r.markJobID = jobID
 	r.markReady = append(r.markReady, result)
 	return nil
@@ -70,10 +76,16 @@ func (r *fakeRepo) FailJob(ctx context.Context, _ uint, _, code string, retryabl
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.failErr != nil {
+		return false, r.failErr
+	}
 	r.failCalls++
 	r.failCode = code
 	r.failRetry = retryable
 	r.failBackoff = backoff
+	if r.failRetried != nil {
+		return *r.failRetried, nil
+	}
 	return retryable, nil
 }
 

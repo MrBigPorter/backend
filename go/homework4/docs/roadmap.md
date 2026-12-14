@@ -105,7 +105,7 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 | 应用侧 | 1（本变更） | `log/slog` 结构化、`LOG_LEVEL`/`LOG_FORMAT`、访问日志、`request_id` 贯穿响应与日志、GORM 同 logger、统一 404/405/panic | 日志为单行 JSON/text，可按 `request_id` 串起一次请求；无敏感信息 |
 | 异步与上下文 | 2 | service 接收 `context.Context`，SQL 日志带 `request_id`；异步日志队列与满队列策略 | 慢请求可同时看到 HTTP、SQL 日志；队列满可观测 |
 | 采集、存储与告警 | 6（已完成，`add-log-alerting`） | Docker API → Alloy → Loki（单机 filesystem，保留 7 天）→ Grafana LogQL；Prometheus 抓取 9091 `/metrics`，Prometheus/Loki ruler 告警经 Alertmanager 邮件通知 | 应用无需改代码即可集中查询；5xx 比例、panic、日志断流有告警 |
-| 运行时可观测标准 | 6d（规划中，`add-worker-observability`） | 先为 worker/Kafka/邮件链路定标准：共享 `workerobs` 指标与积压采样、结构化日志 `blog_logs=<service>` 通用采集、独立 `kafka_exporter` 消费 lag、worker 告警/看板/runbook 与隔离演练；不改顺序/重试语义 | 规划包已出，待实现：worker `/metrics` 可抓、积压/lag/重试/DLQ 可见、新 worker 按清单接入；先于迭代 7 日志缓冲演练落地 |
+| 运行时可观测标准 | 6d（已实现，`add-worker-observability`） | 为 worker/Kafka/邮件链路落地标准：共享 `internal/metrics` server 生命周期与 `internal/workerobs` 指标/心跳/积压采样、结构化日志 `blog_logs=<service>` 通用采集、独立 `kafka_exporter` 消费 lag、worker/Kafka 告警、worker 看板、runbook 与隔离演练；不改顺序/重试语义 | 已实现：api/relay/transcode-worker/mail-worker `/metrics` 可抓，outbox/mail/transcode 积压与 Kafka lag 可见，13 条告警 + 抑制 + 两看板 + 10 个处置小节，配置静态检查/负例与隔离演练记录完成；新 worker 按 architecture 接入清单接入；先于迭代 7 日志缓冲演练落地 |
 | 高吞吐缓冲 | 7（`add-log-pipeline`） | 应用只写 stdout → Vector → Kafka（`key=request_id` 保序）→ collector/Loki；观察积压与恢复 | 见下方「迭代 7 演练」 |
 
 企业环境里常见的选择：小规模直接 Docker 日志驱动 + Alloy/Vector 推 Loki；规模大或下游易抖动时在中间加 Kafka 做缓冲和削峰，Loki 只负责存储与查询。NATS/JetStream 是更轻的备选，功能近似但生态与运维经验不如 Kafka 普遍。

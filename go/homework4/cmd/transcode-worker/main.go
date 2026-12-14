@@ -21,6 +21,7 @@ import (
 
 	"blog/config"
 	"blog/db"
+	"blog/internal/workerobs"
 	"blog/pkg/kafka"
 	"blog/pkg/logger"
 	"blog/pkg/storage"
@@ -107,6 +108,21 @@ func run() int {
 	}
 	defer sqlDB.Close()
 
+	obsRuntime, err := workerobs.StartRuntime(workerobs.RuntimeOptions{
+		Enabled:   cfg.MetricsEnabled,
+		Bind:      cfg.MetricsBind,
+		Log:       log,
+		PoolStats: sqlDB.Stats,
+		NewSampler: func(m *workerobs.Metrics) (*workerobs.BacklogSampler, error) {
+			return workerobs.NewTranscodeSampler(m, sqlDB, cfg.TranscodeStaleLock)
+		},
+	})
+	if err != nil {
+		log.Error("启动 worker 观测失败", "err", err)
+		return 1
+	}
+	defer obsRuntime.Shutdown()
+
 	// worker 必须能写对象存储；Disabled（未配置 R2）时直接退出。
 	store, err := storage.New(storage.Options{
 		Env:             cfg.Env,
@@ -185,6 +201,7 @@ func run() int {
 			retryBackoff:   retryBackoff,
 			persistTimeout: 10 * time.Second,
 			shutdownCtx:    shutdownCtx,
+			obs:            obsRuntime.Metrics,
 		})
 	}
 

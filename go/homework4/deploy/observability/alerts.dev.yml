@@ -18,7 +18,6 @@ groups:
           summary: "API 5xx 响应比例超过 5%"
           description: "最近 5 分钟 5xx 比例超过 5%，且请求速率大于 0.1 req/s。"
           runbook_url: "docs/runbook.md#告警处置"
-
       - alert: ApiDown
         expr: up{job="blog-api"} == 0
         for: 10s
@@ -29,7 +28,6 @@ groups:
           summary: "API 指标抓取失败或进程不可用"
           description: "Prometheus 无法抓取 api:9091。"
           runbook_url: "docs/runbook.md#告警处置"
-
       - alert: AccessLogDropped
         expr: increase(access_log_dropped_total[5m]) > 0
         for: 10s
@@ -40,3 +38,126 @@ groups:
           summary: "访问日志队列已发生丢弃"
           description: "最近 5 分钟 access_log_dropped_total 有增长，检查日志队列容量与下游阻塞。"
           runbook_url: "docs/runbook.md#告警处置"
+
+  - name: blog-workers
+    rules:
+      - alert: WorkerDown
+        expr: up{service=~"relay|transcode-worker|mail-worker"} == 0
+        for: 10s
+        labels:
+          severity: critical
+          component: worker
+        annotations:
+          summary: "worker 指标抓取失败或进程不可用"
+          description: "Prometheus 无法抓取 worker 的 /metrics，检查进程退出、网络或端口配置。"
+          runbook_url: "docs/runbook.md#workerdown"
+      - alert: WorkerHeartbeatStale
+        expr: time() - worker_heartbeat_timestamp_seconds > 90
+        for: 10s
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "worker 心跳时间戳过期"
+          description: "worker_heartbeat_timestamp_seconds 超过 90 秒未更新。"
+          runbook_url: "docs/runbook.md#workerheartbeatstale"
+      - alert: WorkerBacklogSampleStale
+        expr: time() - worker_backlog_sample_timestamp_seconds > 90
+        for: 20s
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "worker 积压采样时间戳过期"
+          description: "worker_backlog_sample_timestamp_seconds 超过 90 秒未更新；检查采样 SQL/数据库。"
+          runbook_url: "docs/runbook.md#workerbacklogsamplestale"
+      - alert: OutboxBacklogStuck
+        expr: |
+          (
+            outbox_due_count > 100
+            or
+            outbox_oldest_due_age_seconds > 60
+          )
+        for: 20s
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "outbox 积压持续偏高"
+          description: "outbox 到期待发布数超过 100 或最老 due 年龄超过 60 秒。"
+          runbook_url: "docs/runbook.md#outboxbacklogstuck"
+      - alert: MailDeliveryBacklogStuck
+        expr: |
+          (
+            mail_deliveries_due_count > 100
+            or
+            mail_deliveries_oldest_due_age_seconds > 120
+          )
+        for: 20s
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "邮件投递积压持续偏高"
+          description: "邮件到期待投递数超过 100 或最老 due 年龄超过 120 秒。"
+          runbook_url: "docs/runbook.md#maildeliverybacklogstuck"
+      - alert: TranscodeBacklogStuck
+        expr: |
+          (
+            transcode_jobs_due_count > 20
+            or
+            transcode_jobs_oldest_due_age_seconds > 600
+          )
+        for: 20s
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "转码任务积压持续偏高"
+          description: "转码到期 queued 任务超过 20 或最老 due 年龄超过 600 秒。"
+          runbook_url: "docs/runbook.md#transcodebacklogstuck"
+      - alert: KafkaConsumerLagHigh
+        expr: |
+          sum by (service, consumergroup, topic) (
+            kafka_consumergroup_lag{
+              consumergroup=~"transcode-workers|mail-workers",
+              topic=~"video\\.transcode\\.jobs|video\\.transcode\\.dlq|notification\\.email|notification\\.email\\.dlq"
+            }
+          ) > 1000
+        for: 20s
+        labels:
+          severity: warning
+          component: kafka
+        annotations:
+          summary: "Kafka 消费组 lag 持续偏高"
+          description: "transcode-workers 或 mail-workers 在对应 topic 的聚合 lag 超过 1000。"
+          runbook_url: "docs/runbook.md#kafkaconsumerlaghigh"
+      - alert: KafkaExporterDown
+        expr: up{job="kafka-exporter"} == 0
+        for: 10s
+        labels:
+          severity: critical
+          component: kafka
+        annotations:
+          summary: "Kafka exporter 抓取失败"
+          description: "Prometheus 无法抓取 kafka-exporter:9308。"
+          runbook_url: "docs/runbook.md#kafkaexporterdown"
+      - alert: WorkerDlqAdded
+        expr: sum by (service) (increase(worker_processed_total{outcome="dlq"}[10m])) > 0
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "worker 新增 DLQ/终态失败"
+          description: "最近 10 分钟有 worker 处理结果进入 dlq，检查失败原因与消息体。"
+          runbook_url: "docs/runbook.md#workerdlqadded"
+      - alert: WorkerLoopErrors
+        expr: sum by (service, stage) (increase(worker_loop_errors_total[5m])) > 10
+        for: 20s
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "worker 循环错误持续增加"
+          description: "按 service/stage 最近 5 分钟循环错误增量超过 10。"
+          runbook_url: "docs/runbook.md#workerlooperrors"

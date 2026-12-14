@@ -20,6 +20,13 @@ inhibit_rules:
       - service="api"
       - alertname=~"ApiHigh5xxRatio|ApiPanic"
     equal: ["service"]
+  # worker 进程不可用时抑制同一逻辑服务的连带告警；
+  # KafkaConsumerLagHigh / KafkaExporterDown 的 service 为 kafka，不在抑制范围。
+  - source_matchers:
+      - alertname="WorkerDown"
+    target_matchers:
+      - alertname=~"WorkerHeartbeatStale|WorkerBacklogSampleStale|OutboxBacklogStuck|MailDeliveryBacklogStuck|TranscodeBacklogStuck"
+    equal: ["service"]
 
 receivers:
   - name: email

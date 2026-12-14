@@ -980,7 +980,210 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 ## 告警处置
 
-本章覆盖观测栈（`--profile observability`）产生的五类告警。规则文件在 `deploy/observability/alerts.yml`（本地 dev 为 `alerts.dev.yml`，仅缩短 `for` 时长）与 `deploy/observability/loki-rules/rules.yml`，annotation 的 `runbook_url` 指向本小节。告警统一由 Alertmanager 按 `alertname` 分组发邮件，恢复后补发 resolved 邮件。
+本章覆盖观测栈（`--profile observability`）产生的 13 条 Prometheus 告警（API 3 条 + worker/Kafka/邮件链路 10 条）与 2 条 Loki 日志告警。规则文件在 `deploy/observability/alerts.yml`（本地 dev 为 `alerts.dev.yml`，仅缩短 `for` 时长，阈值一致）与 `deploy/observability/loki-rules/rules.yml`，annotation 的 `runbook_url` 指向本小节的具体锚点。告警统一由 Alertmanager 按 `alertname` 分组发邮件，恢复后补发 resolved 邮件。
+
+### worker / Kafka / 邮件链路通用排查
+
+三个后台 worker 使用统一逻辑服务名：`relay`（根 compose 服务 `outbox-relay`，deploy 服务 `relay`）、`transcode-worker`（根服务 `transcode-worker`，deploy 服务 `worker`）、`mail-worker`（根与 deploy 均同名）。Prometheus 抓取任务已为每个目标注入 `service` 标签；Loki 的 `service` 来自容器 `blog_logs=<service>` 标签；指标端口只在容器内 `:9091`，**没有宿主端口**，本地验证看 Prometheus/Grafana 或容器网络。
+
+```bash
+# 1) Prometheus 目标是否 up（只看 worker）
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=up{service=~"relay|transcode-worker|mail-worker"}'
+# 2) 心跳 / 采样新鲜度 / 积压与 lag 当前值
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=time() - worker_heartbeat_timestamp_seconds'
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=time() - worker_backlog_sample_timestamp_seconds'
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query={__name__=~"outbox_.*|mail_deliveries_.*|transcode_jobs_.*"}'
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=sum by (consumergroup, topic) (kafka_consumergroup_lag)'
+# 3) Loki 查某个 worker 最近日志（把 <service> 换成 relay / transcode-worker / mail-worker）
+curl -sG http://127.0.0.1:3100/loki/api/v1/query_range   --data-urlencode 'query={service="<service>"} | json' --data-urlencode 'limit=50'
+curl -sG http://127.0.0.1:3100/loki/api/v1/query_range   --data-urlencode 'query={service="<service>"} | json | level=~"WARN|ERROR"' --data-urlencode 'limit=50'
+# 4) 容器状态 / 日志（本地根 compose 示例；deploy 用对应服务名与 compose 文件）
+docker compose ps outbox-relay transcode-worker mail-worker
+docker compose logs --tail=100 outbox-relay transcode-worker mail-worker
+```
+- 本地根 compose 容器名：`blog-outbox-relay`、`blog-transcode-worker`、`blog-mail-worker`；Loki 可按 `{service="relay"}`、`{service="transcode-worker"}`、`{service="mail-worker"}` 过滤。
+- 只读查库（本地示例）：
+```bash
+# outbox
+docker exec blog-db psql -U blog -d blog -c "SELECT count(*) FILTER (WHERE published_at IS NULL) AS pending,
+        count(*) FILTER (WHERE published_at IS NULL AND available_at <= now()) AS due,
+        COALESCE(max(EXTRACT(EPOCH FROM (now() - available_at))) FILTER (WHERE published_at IS NULL AND available_at <= now()), 0)::bigint AS oldest_due_age_s,
+        COALESCE(max(attempts) FILTER (WHERE published_at IS NULL), 0) AS max_attempts
+   FROM outbox;"
+# mail deliveries
+docker exec blog-db psql -U blog -d blog -c "SELECT status, count(*) FROM notification_deliveries GROUP BY status ORDER BY status;"
+# transcode jobs
+docker exec blog-db psql -U blog -d blog -c "SELECT status, count(*) FROM video_transcodes GROUP BY status ORDER BY status;"
+```
+- 修复后验收：对应 Prometheus 指标恢复、`up=1`、相关告警从 `/api/v2/alerts` 消失并收到 resolved；不要通过关闭告警或放宽阈值掩盖故障。
+
+### WorkerDown
+
+- **含义**：`up{service=~"relay|transcode-worker|mail-worker"} == 0` 持续 1 分钟（本地 dev 10 秒）；级别 critical。`WorkerDown` 会按相同 `service` 抑制该服务的 `WorkerHeartbeatStale`、`WorkerBacklogSampleStale` 与积压告警通知，但被抑制告警仍可在 Alertmanager API 查到；`KafkaConsumerLagHigh`/`KafkaExporterDown` 不被抑制。
+- **排查**：
+
+```bash
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=up{service=~"relay|transcode-worker|mail-worker"}'
+docker ps -a --filter label=blog_logs --format 'table {{.Names}}	{{.Status}}	{{.Label "blog_logs"}}'
+# 本地示例；deploy 替换为 compose 文件与 relay/worker/mail-worker 服务名
+docker compose ps outbox-relay transcode-worker mail-worker
+docker compose logs --tail=100 mail-worker 2>&1 | grep -Ei 'error|fatal|panic|listen'
+# 检查指标配置与容器内监听（分别进入对应 worker 容器，或看 compose 环境）
+docker compose exec -T mail-worker printenv METRICS_BIND LOG_FORMAT LOG_LEVEL
+```
+
+- **常见原因与恢复**：进程崩溃/OOM/配置错误启动失败；`METRICS_BIND` 不是 `0.0.0.0:9091` 或 `METRICS_ENABLED=false`；容器未加入 `observability` 网络；Prometheus 目标写错/服务名映射错（根 `outbox-relay`/`transcode-worker`，deploy `relay`/`worker`）；`blog_logs` 标签缺失导致日志也查不到。查看退出码与日志修复配置/依赖后重启对应 worker：本地 `docker compose up -d outbox-relay transcode-worker mail-worker`，deploy 用 `deploy/scripts/deploy.sh` 或 `docker compose ... up -d relay worker mail-worker`。验收：`up{service="<service>"}=1`、`/metrics` 有 `worker_*` 指标、worker 日志重新出现 heartbeat，告警 resolved；若同时出现 `KafkaConsumerLagHigh`，按该告警继续确认消费恢复。
+
+### WorkerHeartbeatStale
+
+- **含义**：`time() - worker_heartbeat_timestamp_seconds > 90` 持续 1 分钟（本地 dev 10 秒）；级别 warning。表示进程可能卡住或指标抓取不到新值；若 `WorkerDown` 同时触发，通知会被抑制但告警本身仍可见。
+- **排查**：
+
+```bash
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=time() - worker_heartbeat_timestamp_seconds'
+curl -sG http://127.0.0.1:3100/loki/api/v1/query_range   --data-urlencode 'query={service="<service>"} |= "heartbeat"' --data-urlencode 'limit=10'
+docker compose logs --tail=100 <worker-service> 2>&1 | tail -50
+docker stats --no-stream                                    # CPU/内存是否卡死或 OOM 前兆
+```
+
+- **常见原因与恢复**：worker 主循环阻塞、进程挂起、时钟/抓取异常、`METRICS_ENABLED=false` 或网络中断。先确认 `up` 与 `LOG_LEVEL=info`；若容器仍在但心跳不更新，检查卡住阶段（DB/Kafka/SMTP/R2/ffmpeg），恢复依赖或重启 worker；若 `WorkerDown` 触发先按上一节恢复进程。验收：心跳时间戳持续更新（`time() - ... < 90`）、Loki 每 5 分钟有 `heartbeat`，告警 resolved。
+
+### WorkerBacklogSampleStale
+
+- **含义**：`time() - worker_backlog_sample_timestamp_seconds > 90` 持续 2 分钟（本地 dev 20 秒）；级别 warning。采样器每 15 秒用 2 秒超时查一次数据库，失败时业务 gauge 置 NaN、错误计数增加且不更新时间戳。
+- **排查**：
+
+```bash
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=time() - worker_backlog_sample_timestamp_seconds'
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=worker_backlog_sample_errors_total'
+curl -sG http://127.0.0.1:3100/loki/api/v1/query_range   --data-urlencode 'query={service="<service>"} | json' --data-urlencode 'limit=50'
+# 查数据库连通与慢查询/锁（只读）
+docker compose ps db
+docker exec blog-db psql -U blog -d blog -c 'SELECT 1;'
+docker exec blog-db psql -U blog -d blog -c "SELECT pid, state, wait_event_type, wait_event, now()-query_start AS age FROM pg_stat_activity WHERE datname='blog' ORDER BY age DESC NULLS LAST LIMIT 10;"
+```
+
+- **常见原因与恢复**：数据库不可达/超时、连接池耗尽、锁等待、采样 SQL 回归或 worker 容器停止（此时通常伴随 `WorkerDown`）。先解决数据库/连接问题并重启 worker（若采样循环卡住）；不要通过放宽 scrape 超时或删采样器绕过。验收：采样时间戳恢复更新、`worker_backlog_sample_errors_total` 不再增长、积压 gauge 非 NaN，告警 resolved。
+
+### OutboxBacklogStuck
+
+- **含义**：`outbox_due_count > 100` 或 `outbox_oldest_due_age_seconds > 60` 持续 5 分钟（本地 dev 20 秒）；级别 warning，`service="relay"`。表示到期待发布 outbox 行堆积或最老到期行等待过久。
+- **排查**：
+
+```bash
+curl -sG http://127.0.0.1:9090/api/v1/query --data-urlencode 'query={__name__=~"outbox_.*"}'
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=sum by (service, stage) (rate(worker_loop_errors_total{service="relay"}[5m]))'
+# 只读查库：积压与最近失败（不要打印完整 payload）
+docker exec blog-db psql -U blog -d blog -c "SELECT count(*) FILTER (WHERE published_at IS NULL AND available_at <= now()) AS due,
+        COALESCE(max(attempts) FILTER (WHERE published_at IS NULL), 0) AS max_attempts
+   FROM outbox;"
+docker compose logs --tail=100 outbox-relay 2>&1 | grep -Ei 'outbox|publish|error|warn'
+# Kafka 连通性（看到 broker 状态即可）
+docker compose ps kafka
+```
+
+- **常见原因与恢复**：relay 进程停止（先看 `WorkerDown`）、Kafka broker/topic 不可用导致发布失败（`worker_loop_errors_total{stage="publish"}` 增长）、DB 慢或大批量业务突发。确认 Kafka `kafka:9092` 可达与 topic 存在，修复 relay/Kafka 依赖；业务突发则观察处理速率与 `outbox_due_count` 回落，勿直接删 outbox 行。验收：`outbox_due_count`、`outbox_oldest_due_age_seconds` 回落到阈值以下，relay 日志出现 `worker_processed_total{outcome="success"}` 增长，告警 resolved。
+
+### MailDeliveryBacklogStuck
+
+- **含义**：`mail_deliveries_due_count > 100` 或 `mail_deliveries_oldest_due_age_seconds > 120` 持续 5 分钟（本地 dev 20 秒）；级别 warning，`service="mail-worker"`。注意 `pending_count` 含退避未到期，`due_count` 才代表当前可投递却未被领取/发送的积压。
+- **排查**：
+
+```bash
+curl -sG http://127.0.0.1:9090/api/v1/query --data-urlencode 'query={__name__=~"mail_deliveries_.*"}'
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=sum by (service, stage) (rate(worker_loop_errors_total{service="mail-worker"}[5m]))'
+docker exec blog-db psql -U blog -d blog -c "SELECT status, count(*) AS n,
+        count(*) FILTER (WHERE status='pending' AND next_run_at <= now()) AS due,
+        count(*) FILTER (WHERE status='processing' AND locked_at < now() - interval '10 minutes') AS stale
+   FROM notification_deliveries GROUP BY status ORDER BY status;"
+docker compose logs --tail=100 mail-worker 2>&1 | grep -Ei 'mail|send|smtp|error|retry|dlq'
+```
+
+- **常见原因与恢复**：mail-worker 停止（见 `WorkerDown`）、SMTP/Mailpit 不可用（`stage="send"` 错误、重试退避使 pending 增长但非 due）、数据库或 claim 慢、批量通知突发。检查 `mail-worker` 是否在消费 `notification.email` 与 SMTP 连通；SMTP 故障先恢复 SMTP，退避到期后 worker 会继续发送；如存在 stale processing，等待 janitor 回收或按 1.12 排查。验收：`mail_deliveries_due_count`、`oldest_due_age_seconds` 回落，成功计数增加且日志无敏感邮箱/token，告警 resolved。
+
+### TranscodeBacklogStuck
+
+- **含义**：`transcode_jobs_due_count > 20` 或 `transcode_jobs_oldest_due_age_seconds > 600` 持续 10 分钟（本地 dev 20 秒）；级别 warning，`service="transcode-worker"`。转码单任务耗时长，阈值与持续时间比 mail/outbox 更宽。
+- **排查**：
+
+```bash
+curl -sG http://127.0.0.1:9090/api/v1/query --data-urlencode 'query={__name__=~"transcode_jobs_.*"}'
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=sum by (service, stage) (rate(worker_loop_errors_total{service="transcode-worker"}[5m]))'
+docker exec blog-db psql -U blog -d blog -c "SELECT status, count(*) AS n,
+        count(*) FILTER (WHERE status='queued' AND next_run_at <= now()) AS due,
+        count(*) FILTER (WHERE status='processing' AND locked_at < now() - interval '35 minutes') AS stale
+   FROM video_transcodes GROUP BY status ORDER BY status;"
+docker compose logs --tail=100 transcode-worker 2>&1 | grep -Ei 'transcode|ffmpeg|r2|error|retry|dlq'
+docker compose ps outbox-relay transcode-worker kafka
+```
+
+- **常见原因与恢复**：transcode-worker 停止/卡在 ffmpeg、R2 不可用、relay 未运行导致 outbox 未投递、并发任务多或大文件集中。检查 `transcode-worker` `up`、Kafka 消费与 relay 状态，确认 R2 凭据/网络；崩溃后 stale 由 relay 回收（阈值 35 分钟），必要时按 1.11 对卡住任务做只读定位。验收：due/queued/processing 回落、`transcode_jobs_oldest_due_age_seconds` 下降、成功处理日志出现，告警 resolved。
+
+### KafkaConsumerLagHigh
+
+- **含义**：`transcode-workers` 或 `mail-workers` 在对应 topic（业务 topic/DLQ）按 topic 聚合的 `kafka_consumergroup_lag` 超过 1000 持续 5 分钟（本地 dev 20 秒）；级别 warning。该告警不受 `WorkerDown` 抑制，worker 宕机时仍应可见。
+- **排查**：
+
+```bash
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=sum by (consumergroup, topic, partition) (kafka_consumergroup_lag)'
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=sum by (service) (rate(worker_processed_total[5m]))'
+# 看 topic/分区与消费组（容器内 kafka 工具只读查询）
+docker compose exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh   --bootstrap-server kafka:9092 --describe --group mail-workers
+# 对应 worker 是否存活/心跳与日志
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=up{service=~"transcode-worker|mail-worker"}'
+docker compose logs --tail=100 mail-worker 2>&1 | tail -50
+```
+
+- **常见原因与恢复**：consumer 停止/反复重启、处理速度低于生产（SMTP 慢、ffmpeg 慢）、分区倾斜/单分区热点、上游突发消息。先看对应 worker `up`/心跳/成功速率与错误日志；worker 宕机先恢复进程，处理慢则定位外部依赖或扩容 worker（并观察 lag 增长趋势）。验收：按 group/topic/partition 的 lag 回落到阈值以下且持续下降，消息处理成功计数增长，告警 resolved；不要删除消费组 offset 来“清零”lag。
+- **已知限制**：`kafka_exporter` 对消费组尚未提交 offset 的分区返回 `-1`（不参与 `> 1000` 的聚合判断）。全新消费组或新增分区首次上线时，如果 worker 还没消费/提交过该分区，lag 告警可能漏报；此时用 `kafka-consumer-groups.sh --describe` 对比各分区 `LOG-END-OFFSET` 与 `CURRENT-OFFSET`，先让对应 worker 实际消费并提交一次 offset，再依赖 lag 聚合告警。
+
+### KafkaExporterDown
+
+- **含义**：Prometheus 抓取 `kafka-exporter:9308` 失败（`up{job="kafka-exporter"} == 0`）持续 1 分钟（本地 dev 10 秒）；级别 critical。exporter 是独立观测容器，无宿主端口，只加入 `observability` 与包含方补的 broker 网络（根 `default`/deploy `internal`）。
+- **排查**：
+
+```bash
+curl -sG http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=up{job="kafka-exporter"}'
+docker compose ps kafka-exporter kafka
+docker compose logs --tail=100 kafka-exporter 2>&1 | tail -50
+docker compose logs --tail=100 kafka 2>&1 | tail -50
+# 本地容器内可验证 exporter 指标（无需宿主端口）
+docker compose exec -T prometheus wget -q -O - http://kafka-exporter:9308/metrics | head
+```
+
+- **常见原因与恢复**：exporter 容器退出/健康检查失败、Kafka broker 不健康或网络不通（根 compose 忘了 `default`，deploy 忘了 `internal`，或 Kafka 被错误加入/移出网络）、镜像参数/过滤配置错误。检查 compose 解析后的网络成员，确认 Kafka healthy 后重启 exporter：`docker compose up -d kafka-exporter`；deploy 使用相同 compose 文件与 profile。验收：`up{job="kafka-exporter"}=1`、`/metrics` 有 `kafka_consumergroup_lag*` 指标、告警 resolved，且日志不含凭据/消息体。
+
+### WorkerDlqAdded
+
+- **含义**：最近 10 分钟 `increase(worker_processed_total{outcome="dlq"}[10m]) > 0` 立即触发（不配置 `for`）；级别 warning。表示有任务/投递进入 DLQ 或不可重试终态失败（transcode/mail 的 `dlq` 与 `failed` 区分见指标映射）。
+- **排查**：
+
+```bash
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=sum by (service) (increase(worker_processed_total{outcome="dlq"}[10m]))'
+curl -sG http://127.0.0.1:3100/loki/api/v1/query_range   --data-urlencode 'query={service=~"relay|transcode-worker|mail-worker"} | json | outcome=~"dlq|failed"'   --data-urlencode 'limit=50'
+# 只读查终态记录（表与状态字段以现有 schema 为准）
+docker exec blog-db psql -U blog -d blog -c "SELECT status, count(*) FROM notification_deliveries GROUP BY status;"
+docker exec blog-db psql -U blog -d blog -c "SELECT status, count(*) FROM video_transcodes GROUP BY status;"
+```
+
+- **常见原因与恢复**：SMTP 持续失败达到最大尝试、消息格式非法、转码不可重试失败或达到上限、R2/ffmpeg 故障。结合日志 `event`/`outcome`/`attempt`/`stage` 与对象 ID（如 `delivery_id`、`job_id`）定位；日志中的原因已脱敏，不要粘贴原始 payload/邮箱/token。修复根因后按现有手册 1.11/1.12 的只读核查与重新投递方式人工补发/重试（不要批量清空 DLQ 或伪造成功）。验收：10 分钟窗口内无新增 dlq 增长，告警在窗口滑过后 resolved。
+
+### WorkerLoopErrors
+
+- **含义**：按 `service` 与 `stage` 聚合的 `increase(worker_loop_errors_total[5m]) > 10` 持续 5 分钟（本地 dev 20 秒）；级别 warning。stage 仅允许固定白名单：`poll`、`parse`、`claim`、`process`、`send`、`publish`、`db`、`mark`、`commit`、`recover`、`cleanup`。
+- **排查**：
+
+```bash
+curl -sG http://127.0.0.1:9090/api/v1/query   --data-urlencode 'query=sum by (service, stage) (increase(worker_loop_errors_total[5m]))'
+curl -sG http://127.0.0.1:3100/loki/api/v1/query_range   --data-urlencode 'query={service="<service>"} | json | level="ERROR"' --data-urlencode 'limit=50'
+# 按 stage 对照：db/recover/cleanup -> 数据库或恢复循环；send -> SMTP；
+# publish -> Kafka；process -> 渲染/转码；mark/commit -> 持久化
+docker compose logs --tail=200 <worker-service> 2>&1 | grep -Ei 'error|stage|fail'
+docker compose ps db kafka mailpit
+```
+
+- **常见原因与恢复**：数据库抖动/连接池耗尽（db/mark/commit）、Kafka 不可达（poll/publish）、SMTP 故障（send）、渲染/ffmpeg/R2 失败（process）、janitor 恢复/清理异常（recover/cleanup）、坏消息格式（parse）。按 `service` 与 `stage` 定位到依赖后恢复依赖或修复配置/坏消息来源；进程卡死时重启 worker。验收：5 分钟内增量回落且不再持续增长、worker 正常处理成功计数恢复，告警 resolved；不要在消息中记录完整错误文本或敏感数据。
+
 
 ### 通用前提与入口
 

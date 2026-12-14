@@ -1,46 +1,47 @@
-discovery.docker "api" {
-  host = "unix:///var/run/docker.sock"
+discovery.docker "blog" {
+	host = "unix:///var/run/docker.sock"
 
-  filter {
-    name   = "label"
-    values = ["blog_logs=api"]
-  }
+	filter {
+		name   = "label"
+		values = ["blog_logs"]
+	}
 }
 
-discovery.relabel "api" {
-  targets = discovery.docker.api.targets
+discovery.relabel "blog" {
+	targets = discovery.docker.blog.targets
 
-  rule {
-    source_labels = ["__meta_docker_container_label_blog_logs"]
-    regex         = "api"
-    action        = "keep"
-  }
+	// 只采集合法逻辑服务名的容器：^[a-z][a-z0-9-]*$。
+	rule {
+		source_labels = ["__meta_docker_container_label_blog_logs"]
+		regex         = "^[a-z][a-z0-9-]*$"
+		action        = "keep"
+	}
 
-  rule {
-    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
-    target_label  = "project"
-  }
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+		target_label  = "project"
+	}
 
-  rule {
-    source_labels = ["__meta_docker_container_name"]
-    regex         = "/(.*)"
-    target_label  = "container"
-  }
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "/(.*)"
+		target_label  = "container"
+	}
 
-  rule {
-    target_label = "service"
-    replacement  = "api"
-  }
+	rule {
+		source_labels = ["__meta_docker_container_label_blog_logs"]
+		target_label  = "service"
+	}
 }
 
-loki.source.docker "api" {
-  host       = "unix:///var/run/docker.sock"
-  targets    = discovery.relabel.api.output
-  forward_to = [loki.write.default.receiver]
+loki.source.docker "blog" {
+	host       = "unix:///var/run/docker.sock"
+	targets    = discovery.relabel.blog.output
+	forward_to = [loki.write.default.receiver]
 }
 
 loki.write "default" {
-  endpoint {
-    url = "http://loki:3100/loki/api/v1/push"
-  }
+	endpoint {
+		url = "http://loki:3100/loki/api/v1/push"
+	}
 }

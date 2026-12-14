@@ -19,6 +19,7 @@ import (
 
 	"blog/config"
 	"blog/db"
+	"blog/internal/workerobs"
 	"blog/pkg/kafka"
 	"blog/pkg/logger"
 	"blog/pkg/mailer"
@@ -107,6 +108,21 @@ func run() int {
 	}
 	defer sqlDB.Close()
 
+	obsRuntime, err := workerobs.StartRuntime(workerobs.RuntimeOptions{
+		Enabled:   cfg.MetricsEnabled,
+		Bind:      cfg.MetricsBind,
+		Log:       log,
+		PoolStats: sqlDB.Stats,
+		NewSampler: func(m *workerobs.Metrics) (*workerobs.BacklogSampler, error) {
+			return workerobs.NewMailSampler(m, sqlDB, cfg.MailStaleLock)
+		},
+	})
+	if err != nil {
+		log.Error("启动 worker 观测失败", "err", err)
+		return 1
+	}
+	defer obsRuntime.Shutdown()
+
 	smtp, err := mailer.NewSMTP(mailer.SMTPOptions{
 		Host:     cfg.SMTPHost,
 		Port:     cfg.SMTPPort,
@@ -174,6 +190,7 @@ func run() int {
 			persistTimeout: mailPersistTimeout,
 			retryBackoff:   backoff,
 			shutdownCtx:    shutdownCtx,
+			obs:            obsRuntime.Metrics,
 		})
 	}
 
@@ -190,7 +207,7 @@ func run() int {
 	janitorDone := make(chan struct{})
 	go func() {
 		defer close(janitorDone)
-		runJanitor(pollCtx, notifications, log, cfg.MailStaleLock, cfg.MailRetention)
+		runJanitor(pollCtx, notifications, log, cfg.MailStaleLock, cfg.MailRetention, obsRuntime.Metrics)
 	}()
 
 	var wg sync.WaitGroup

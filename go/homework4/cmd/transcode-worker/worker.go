@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"blog/internal/workerobs"
 	"blog/models"
 	"blog/pkg/kafka"
 	"blog/repository"
@@ -124,6 +125,33 @@ type worker struct {
 
 	// shutdownCtx 在停机宽限期结束后取消，用来杀掉正在跑的 ffmpeg。
 	shutdownCtx context.Context
+
+	// obs 可为空（单测直接构造 worker 时）；非空时记录标准 worker 指标。
+	obs *workerobs.Metrics
+}
+
+func (w *worker) recordOutcome(outcome string) {
+	if w.obs != nil {
+		w.obs.RecordOutcome(outcome)
+	}
+}
+
+func (w *worker) recordLoopError(stage string) {
+	if w.obs != nil {
+		w.obs.RecordLoopError(stage)
+	}
+}
+
+func (w *worker) startAttempt() func() {
+	if w.obs == nil {
+		return func() {}
+	}
+	start := time.Now()
+	w.obs.InflightInc()
+	return func() {
+		w.obs.InflightDec()
+		w.obs.ObserveProcessing(time.Since(start).Seconds())
+	}
 }
 
 // run 是消费循环：拉一批 → 逐条处理并提交 → 继续。
@@ -138,7 +166,13 @@ func (w *worker) run(runCtx context.Context) {
 				return
 			}
 			//出错了 → continue → 又 Poll → 又立刻出错 → continue → ...一秒能转几千圈
-			w.log.Error("拉取消息失败", "worker_id", w.workerID, "err", err)
+			w.recordLoopError(workerobs.StagePoll)
+			w.log.Error("拉取消息失败",
+				"event", "poll_failed",
+				"stage", workerobs.StagePoll,
+				"worker_id", w.workerID,
+				"err", err,
+			)
 			//所以睡 1 秒。 出错 → 记一条日志 → 等 1s → 再试
 			sleepCtx(runCtx, time.Second)
 			continue
@@ -155,7 +189,11 @@ func (w *worker) run(runCtx context.Context) {
 					return
 				}
 				// 不提交：这条消息下次还会投递。本批剩余记录留给下一轮。
-				w.log.Error("处理消息失败，稍后重投", "worker_id", w.workerID, "err", err)
+				w.log.Error("处理消息失败，稍后重投",
+					"event", "message_failed",
+					"worker_id", w.workerID,
+					"err", err,
+				)
 				sleepCtx(runCtx, time.Second)
 				break
 			}
@@ -164,7 +202,13 @@ func (w *worker) run(runCtx context.Context) {
 				if runCtx.Err() != nil {
 					return
 				}
-				w.log.Error("提交 offset 失败", "worker_id", w.workerID, "err", err)
+				w.recordLoopError(workerobs.StageCommit)
+				w.log.Error("提交 offset 失败",
+					"event", "commit_failed",
+					"stage", workerobs.StageCommit,
+					"worker_id", w.workerID,
+					"err", err,
+				)
 				sleepCtx(runCtx, time.Second)
 				break
 			}
@@ -176,10 +220,18 @@ func (w *worker) run(runCtx context.Context) {
 // handle 处理一条消息。返回 nil 表示「可以提交 offset」：
 // 包括重复消息、退避未到、毒消息（解析失败）这些「处理了但无需做事」的情况。
 func (w *worker) handle(ctx context.Context, rec kafka.Record) error {
+	done := w.startAttempt()
+	defer done()
+
 	var msg jobMessage
 	if err := json.Unmarshal(rec.Value, &msg); err != nil {
 		// 消息体不是我们写的格式：重试也没用，记日志后跳过。
+		w.recordOutcome(workerobs.OutcomeSkipped)
+		w.recordLoopError(workerobs.StageParse)
 		w.log.Error("任务消息解析失败，跳过",
+			"event", "message_parse_failed",
+			"outcome", workerobs.OutcomeSkipped,
+			"stage", workerobs.StageParse,
 			"worker_id", w.workerID,
 			"topic", rec.Topic,
 			"partition", rec.Partition,
@@ -189,16 +241,48 @@ func (w *worker) handle(ctx context.Context, rec kafka.Record) error {
 		return nil
 	}
 	if msg.FileID == 0 {
-		w.log.Error("任务消息缺少 file_id，跳过", "worker_id", w.workerID, "offset", rec.Offset)
+		w.recordOutcome(workerobs.OutcomeSkipped)
+		w.recordLoopError(workerobs.StageParse)
+		w.log.Error("任务消息缺少 file_id，跳过",
+			"event", "message_invalid",
+			"outcome", workerobs.OutcomeSkipped,
+			"stage", workerobs.StageParse,
+			"worker_id", w.workerID,
+			"topic", rec.Topic,
+			"partition", rec.Partition,
+			"offset", rec.Offset,
+		)
 		return nil
 	}
 
 	claimed, err := w.repo.ClaimJob(ctx, msg.FileID, w.workerID)
 	if err != nil {
+		w.recordLoopError(workerobs.StageClaim)
+		w.log.Error("领取转码任务失败",
+			"event", "claim_failed",
+			"stage", workerobs.StageClaim,
+			"worker_id", w.workerID,
+			"job_id", msg.JobID,
+			"file_id", msg.FileID,
+			"attempt", msg.Attempt,
+			"err", err,
+		)
 		return err
 	}
 	if claimed == nil {
 		// 重复消息、退避未到或次数耗尽：不用处理，直接提交。
+		w.recordOutcome(workerobs.OutcomeDuplicate)
+		w.log.Info("转码任务无需处理，跳过",
+			"event", "transcode_claim_skipped",
+			"outcome", workerobs.OutcomeDuplicate,
+			"worker_id", w.workerID,
+			"job_id", msg.JobID,
+			"file_id", msg.FileID,
+			"attempt", msg.Attempt,
+			"topic", rec.Topic,
+			"partition", rec.Partition,
+			"offset", rec.Offset,
+		)
 		return nil
 	}
 	return w.process(ctx, claimed)
@@ -217,7 +301,7 @@ func (w *worker) persistContext() (context.Context, context.CancelFunc) {
 func (w *worker) process(runCtx context.Context, claimed *repository.ClaimedJob) error {
 	job := claimed.Job
 	log := w.log.With("worker_id", w.workerID, "job_id", job.ID, "file_id", job.FileID, "attempt", job.Attempts)
-	log.Info("开始转码任务")
+	log.Info("开始转码任务", "event", "transcode_started")
 
 	// 单任务超时从「停机宽限上下文」派生：正常时受 jobTimeout 限制，
 	// 停机宽限到期时 shutdownCtx 取消，ffmpeg 一起被杀。
@@ -229,10 +313,11 @@ func (w *worker) process(runCtx context.Context, claimed *repository.ClaimedJob)
 		// 停机（或停机宽限到期）导致的中断不算任务失败：
 		// 不写 failed、不浪费一次 attempts，交给 relay 的 stale 回收。
 		if w.shutdownCtx.Err() != nil || runCtx.Err() != nil {
-			log.Warn("停机中断任务，留给 stale 回收")
+			log.Warn("停机中断任务，留给 stale 回收", "event", "transcode_interrupted")
 			return nil
 		}
 
+		w.recordLoopError(workerobs.StageProcess)
 		code, retryable := classifyTranscodeError(err)
 		backoff := w.backoffFor(job.Attempts)
 		// 状态写回用独立短超时：任务上下文可能已超时/取消，
@@ -242,12 +327,38 @@ func (w *worker) process(runCtx context.Context, claimed *repository.ClaimedJob)
 		retried, failErr := w.repo.FailJob(persistCtx, job.ID, w.workerID, code, retryable, backoff)
 		cancelPersist()
 		if failErr != nil {
+			w.recordLoopError(workerobs.StageMark)
+			log.Error("写回转码失败状态失败",
+				"event", "transcode_fail_persist_failed",
+				"stage", workerobs.StageMark,
+				"error_code", code,
+				"err", failErr,
+			)
 			return failErr
 		}
+
+		outcome := workerobs.OutcomeRetry
+		if !retried {
+			if retryable {
+				outcome = workerobs.OutcomeDLQ
+			} else {
+				outcome = workerobs.OutcomeFailed
+			}
+		}
+		w.recordOutcome(outcome)
 		if retried {
-			log.Warn("转码失败，安排重试", "error_code", code, "backoff", backoff)
+			log.Warn("转码失败，安排重试",
+				"event", "transcode_failed",
+				"outcome", outcome,
+				"error_code", code,
+				"backoff", backoff,
+			)
 		} else {
-			log.Error("转码失败，进入终态", "error_code", code)
+			log.Error("转码失败，进入终态",
+				"event", "transcode_failed",
+				"outcome", outcome,
+				"error_code", code,
+			)
 		}
 		return nil
 	}
@@ -256,9 +367,18 @@ func (w *worker) process(runCtx context.Context, claimed *repository.ClaimedJob)
 	err = w.repo.MarkReady(persistCtx, job.ID, w.workerID, *result)
 	cancelPersist()
 	if err != nil {
+		w.recordLoopError(workerobs.StageMark)
+		log.Error("写回转码结果失败",
+			"event", "transcode_ready_failed",
+			"stage", workerobs.StageMark,
+			"err", err,
+		)
 		return err
 	}
+	w.recordOutcome(workerobs.OutcomeSuccess)
 	log.Info("转码完成",
+		"event", "transcode_ready",
+		"outcome", workerobs.OutcomeSuccess,
 		"duration_ms", result.DurationMS,
 		"width", result.Width,
 		"height", result.Height,

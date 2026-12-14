@@ -11,6 +11,7 @@ import (
 
 	"blog/config"
 	"blog/db"
+	"blog/internal/workerobs"
 	"blog/models"
 	"blog/pkg/kafka"
 	"blog/pkg/logger"
@@ -90,8 +91,23 @@ func run() int {
 		log.Error("获取底层连接失败", "err", err)
 		return 1
 	}
-	// defer 顺序（后进先出）：先关 producer，再关连接池。
+	// defer 顺序（后进先出）：先关 producer，再停观测栈，最后关连接池。
 	defer sqlDB.Close()
+
+	obsRuntime, err := workerobs.StartRuntime(workerobs.RuntimeOptions{
+		Enabled:   cfg.MetricsEnabled,
+		Bind:      cfg.MetricsBind,
+		Log:       log,
+		PoolStats: sqlDB.Stats,
+		NewSampler: func(m *workerobs.Metrics) (*workerobs.BacklogSampler, error) {
+			return workerobs.NewOutboxSampler(m, sqlDB)
+		},
+	})
+	if err != nil {
+		log.Error("启动 worker 观测失败", "err", err)
+		return 1
+	}
+	defer obsRuntime.Shutdown()
 
 	// NewProducer 不会立刻连接；Kafka 暂时不可用时 relay 仍能启动，
 	// 失败会在每次 Produce 时返回，记 last_error 后继续重试。
@@ -110,6 +126,7 @@ func run() int {
 		batch:      cfg.KafkaOutboxBatch,
 		interval:   cfg.KafkaOutboxPollInterval,
 		staleAfter: cfg.TranscodeStaleLock,
+		obs:        obsRuntime.Metrics,
 	}
 	relay.run(ctx)
 	return 0
@@ -124,6 +141,19 @@ type relay struct {
 	batch      int
 	interval   time.Duration
 	staleAfter time.Duration
+	obs        *workerobs.Metrics
+}
+
+func (r *relay) recordLoopError(stage string) {
+	if r.obs != nil {
+		r.obs.RecordLoopError(stage)
+	}
+}
+
+func (r *relay) recordOutcome(outcome string) {
+	if r.obs != nil {
+		r.obs.RecordOutcome(outcome)
+	}
 }
 
 // run 是主循环：定时器驱动，收到退出信号就返回。
@@ -169,7 +199,12 @@ func (r *relay) tick(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		r.log.Error("outbox relay 本轮失败", "err", err)
+		r.recordLoopError(workerobs.StageDB)
+		r.log.Error("outbox relay 本轮失败",
+			"event", "outbox_tick_failed",
+			"stage", workerobs.StageDB,
+			"err", err,
+		)
 		return
 	}
 	if claimed > 0 {
@@ -185,11 +220,22 @@ func (r *relay) recover(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		r.log.Error("stale 回收失败", "err", err)
+		r.recordLoopError(workerobs.StageRecover)
+		r.log.Error("stale 回收失败",
+			"event", "stale_recover_failed",
+			"stage", workerobs.StageRecover,
+			"kind", workerobs.StaleTranscode,
+			"err", err,
+		)
 		return
 	}
 	if result.Requeued > 0 || result.Failed > 0 {
+		if r.obs != nil {
+			r.obs.AddStaleRecovered(workerobs.StaleTranscode, result.Requeued+result.Failed)
+		}
 		r.log.Warn("回收卡死的转码任务",
+			"event", "stale_recovered",
+			"kind", workerobs.StaleTranscode,
 			"requeued", result.Requeued,
 			"failed", result.Failed,
 		)
@@ -209,7 +255,13 @@ func (r *relay) cleanup(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			r.log.Error("清理已发布 outbox 失败", "err", err, "deleted", total)
+			r.recordLoopError(workerobs.StageCleanup)
+			r.log.Error("清理已发布 outbox 失败",
+				"event", "outbox_cleanup_failed",
+				"stage", workerobs.StageCleanup,
+				"err", err,
+				"deleted", total,
+			)
 			return
 		}
 		total += n
@@ -225,12 +277,48 @@ func (r *relay) cleanup(ctx context.Context) {
 // publish 是传给仓库的回调：把一行 outbox 转成 Kafka 消息。
 // 每条约一个独立超时，避免单条卡住整批（也就卡住事务和行锁）。
 func (r *relay) publish(ctx context.Context, row models.Outbox) error {
+	if r.obs != nil {
+		start := time.Now()
+		r.obs.InflightInc()
+		defer func() {
+			r.obs.InflightDec()
+			r.obs.ObserveProcessing(time.Since(start).Seconds())
+		}()
+	}
+
 	pctx, cancel := context.WithTimeout(ctx, publishTimeout)
 	defer cancel()
 
-	return r.producer.Produce(pctx, kafka.Message{
+	err := r.producer.Produce(pctx, kafka.Message{
 		Topic: row.Topic,
 		Key:   row.PartitionKey, // 让同一文件进同一分区
 		Value: row.Payload,
 	})
+	if err != nil {
+		// 停机取消不是 Kafka 故障，行会回滚等下次启动重发。
+		if ctx.Err() != nil {
+			return err
+		}
+		r.recordLoopError(workerobs.StagePublish)
+		r.log.Warn("outbox 发布失败，稍后重试",
+			"event", "outbox_publish",
+			"outcome", "retry",
+			"stage", workerobs.StagePublish,
+			"outbox_id", row.ID,
+			"topic", row.Topic,
+			"attempts", row.Attempts+1,
+			"err", err,
+		)
+		return err
+	}
+
+	r.recordOutcome(workerobs.OutcomeSuccess)
+	r.log.Info("outbox 发布成功",
+		"event", "outbox_publish",
+		"outcome", workerobs.OutcomeSuccess,
+		"outbox_id", row.ID,
+		"topic", row.Topic,
+		"attempts", row.Attempts,
+	)
+	return nil
 }

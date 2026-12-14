@@ -109,8 +109,8 @@ func TestMetricsServerShutdown(t *testing.T) {
 
 	ms.Shutdown(time.Second, log)
 
-	if !errors.Is(ms.serveErr, http.ErrServerClosed) {
-		t.Fatalf("Serve 返回 err = %v，期望 http.ErrServerClosed", ms.serveErr)
+	if !errors.Is(ms.ServeErr(), http.ErrServerClosed) {
+		t.Fatalf("Serve 返回 err = %v，期望 http.ErrServerClosed", ms.ServeErr())
 	}
 
 	// 端口已释放：能重新监听同一地址。

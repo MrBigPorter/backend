@@ -53,6 +53,12 @@ type fakeRepo struct {
 	failErr error
 	fails   []failCall
 	retried bool
+
+	staleResult repository.NotificationStaleResult
+	staleErr    error
+	staleCalls  int
+	deleteErr   error
+	deleteCalls int
 }
 
 func (r *fakeRepo) Claim(_ context.Context, deliveryID uint, _ string) (*models.NotificationDelivery, error) {
@@ -89,11 +95,17 @@ func (r *fakeRepo) Fail(ctx context.Context, deliveryID uint, workerID, reason s
 }
 
 func (r *fakeRepo) RecoverStale(context.Context, time.Duration, int) (repository.NotificationStaleResult, error) {
-	return repository.NotificationStaleResult{}, nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.staleCalls++
+	return r.staleResult, r.staleErr
 }
 
 func (r *fakeRepo) DeleteTerminalBefore(context.Context, time.Time, int) (int, error) {
-	return 0, nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.deleteCalls++
+	return 0, r.deleteErr
 }
 
 func (r *fakeRepo) snapshot() (claimCalls, markSent []uint, fails []failCall) {

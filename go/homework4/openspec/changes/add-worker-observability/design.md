@@ -71,9 +71,10 @@
 
 ### 3. Kafka lag：独立 `kafka_exporter`
 
-- 共享 `compose.observability.yml` 增加 `kafka-exporter` 服务（`profiles: ["observability"]`、无宿主端口、仅 `observability` 网络、固定经验证的镜像版本、限制 CPU/内存、健康检查）。命令连接 `kafka:9092`，通过 group/topic filter 仅关注 `transcode-workers` / `mail-workers` 与 `video.transcode.jobs` / `notification.email`（可按需纳入 DLQ topic），不读取消息体。
+- 共享 `compose.observability.yml` 增加 `kafka-exporter` 服务（`profiles: ["observability"]`、无宿主端口、仅 `observability` 网络、固定镜像 `danielqsj/kafka-exporter:v1.7.0`、限制 CPU/内存、健康检查）。命令连接 `kafka:9092`，通过 group/topic filter 仅关注 `transcode-workers` / `mail-workers` 与 `video.transcode.jobs` / `notification.email`（可按需纳入 DLQ topic），不读取消息体。
+- 已在本地临时容器对现有 Kafka 实测 v1.7.0：`--group.filter='^(transcode-workers|mail-workers)$'`、`--topic.filter='^(video\\.transcode\\.jobs|video\\.transcode\\.dlq|notification\\.email|notification\\.email\\.dlq)$'` 生效；暴露 `kafka_consumergroup_lag{consumergroup,topic,partition}` 与 `kafka_consumergroup_lag_sum{consumergroup,topic}`，无消息体/凭据；临时容器已停止，未触碰共享容器。
 - 根 `docker-compose.yml`（broker 在默认网络）与 `deploy/compose.base.yml`（broker 在 `internal`）在各自包含后的服务覆盖中为 exporter 追加 broker 网络（`default` / `internal`）；不把 `kafka` 加入 `observability` 网络。实现时用 `docker compose config --format json` 验证网络合并为预期集合。
-- Prometheus 增加 `kafka-exporter:9308` job（`service="kafka"` 或按导出标签），规则使用固定版本 `/metrics` 实测的 lag 指标（约定 `kafka_consumergroup_lag{consumergroup,topic,partition}`，若版本标签不同在任务 1 中先改夹具/规则并记录）。
+- Prometheus 增加 `kafka-exporter:9308` job（`service="kafka"` 或按导出标签），规则使用 v1.7.0 实测的 `kafka_consumergroup_lag{consumergroup,topic,partition}`（另有 `kafka_consumergroup_lag_sum{consumergroup,topic}` 可用于按 topic 聚合告警）。
 - 取舍：不在 worker 内嵌 lag 查询，避免增加 Go admin 依赖和“worker 挂了 lag 也消失”的盲区；代价是多一个观测容器，但复用标准 exporter 且未来新消费组自动覆盖。
 
 ### 4. 顺序/重复旁证与日志

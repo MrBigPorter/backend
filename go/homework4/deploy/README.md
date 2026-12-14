@@ -12,7 +12,7 @@ VPS 上每个环境一份独立目录，compose project、卷、数据库、R2 �
 ├── prod/
 │   ├── compose.base.yml
 │   ├── compose.prod.yml
-│   ├── observability/    # 与仓库 deploy/observability 同步：Loki/Alloy/Prometheus/Alertmanager/Grafana 配置
+│   ├── observability/    # 与仓库 deploy/observability 同步：Loki/Alloy/Prometheus/Alertmanager/Grafana/Kafka exporter 配置
 │   ├── .env              # 0600，非敏感插值
 │   ├── runtime.env       # 0600，数据库/JWT/R2/观测密码与告警 SMTP
 │   └── scripts/backup.sh
@@ -22,7 +22,7 @@ VPS 上每个环境一份独立目录，compose project、卷、数据库、R2 �
 └── caddy/Caddyfile
 ```
 
-`app` 只绑 `127.0.0.1:8080/8081`；公网只开 Caddy 的 80/443。db/redis/kafka 不发布宿主端口。观测栈五个服务的宿主端口也都只绑 `127.0.0.1`（Grafana 3000、Prometheus 9090、Loki 3100、Alertmanager 9093），不对外网开放。
+`app` 只绑 `127.0.0.1:8080/8081`；公网只开 Caddy 的 80/443。db/redis/kafka 不发布宿主端口。观测栈中带 Web/API 的四个宿主端口都只绑 `127.0.0.1`（Grafana 3000、Prometheus 9090、Loki 3100、Alertmanager 9093），Alloy 与 `kafka-exporter` 不发布宿主端口，不对外网开放。api/relay/worker/mail-worker 的指标端口 9091 也都不发布到宿主。
 
 ## 2. 首次准备
 
@@ -53,7 +53,7 @@ chmod 600 .env runtime.env
 
 生产启用观测栈（`deploy.sh prod` 会自动带 `--profile observability`）前，还要在 `runtime.env` 填齐：
 
-- `LOG_LEVEL=info`（`warn` 会过滤每 5 分钟心跳，导致 `ApiLogSilence` 误报）、`METRICS_ENABLED=true`、`METRICS_BIND=0.0.0.0:9091`；
+- `LOG_LEVEL=info`（`warn` 会过滤每 5 分钟心跳，导致 `ApiLogSilence` 误报、worker 心跳指标停止更新）、`LOG_FORMAT=json`、`METRICS_ENABLED=true`、`METRICS_BIND=0.0.0.0:9091`（api/relay/worker/mail-worker 共用同一份运行时变量；容器内监听 9091，不发布到宿主）；
 - `GRAFANA_ADMIN_PASSWORD`、`ALERT_EMAIL_TO`、`ALERT_SMTP_HOST`、`ALERT_SMTP_PORT`、`ALERT_SMTP_FROM`；
 - 需要认证时 `ALERT_SMTP_USER` / `ALERT_SMTP_PASSWORD` 成对填写；`ALERT_SMTP_REQUIRE_TLS` 按服务商设置（通常 `true`）。
 
@@ -112,7 +112,10 @@ staging 默认不启用观测栈；如确需手动启用，显式加 `--profile 
 
 ```bash
 cd go/homework4 && make observability-config
+bash scripts/test-observability-config.sh   # 临时副本负例回归，不改工作区
 ```
+
+校验覆盖六个观测服务、worker 日志标签/观测网络/指标环境、Prometheus 目标映射（deploy 服务 `relay`/`worker` 对应逻辑 `service=relay`/`transcode-worker`）、13 条告警与 runbook 锚点、Alertmanager 抑制、两张看板、`kafka-exporter` 网络/无宿主端口与无真实凭据。
 
 ## 4. 回滚
 
@@ -203,23 +206,26 @@ rsync 同步 `deploy/` → 备份 → 检查迁移是否 dirty → `migrate up` 
 
 ## 8. 观测栈运维（prod）
 
-prod 启用 `--profile observability` 后会额外启动 `loki`、`alloy`、`grafana`、`prometheus`、`alertmanager` 五个容器，配置来自 `deploy/observability/`，与本地根 compose 使用同一份共享定义（见 [../docs/observability.md](../docs/observability.md)）。
+prod 启用 `--profile observability` 后会额外启动 `loki`、`alloy`、`grafana`、`prometheus`、`alertmanager`、`kafka-exporter` 六个容器，配置来自 `deploy/observability/`，与本地根 compose 使用同一份共享定义（见 [../docs/observability.md](../docs/observability.md)）。`relay`、`worker`（逻辑服务名 `transcode-worker`）与 `mail-worker` 属于 `full` profile，随 prod 正常启动并接入观测网络与日志采集（`blog_logs` 标签、`internal`/`egress`/`observability` 网络）。
 
-- **资源要求**：compose 已给五个服务设上限（Loki 0.5 CPU/512m、Prometheus 0.5/512m、Grafana 0.5/512m、Alloy 0.25/256m、Alertmanager 0.25/256m），合计约 2 CPU/2 GB 上限；VPS 还需给 db/api/worker 留余量，建议至少 4 GB 内存。Loki 7 天日志、Prometheus 15 天指标会占用宿主磁盘，需关注卷占用并设磁盘告警/清理策略。
+- **资源要求**：compose 已给六个观测服务设上限（Loki 0.5 CPU/512m、Prometheus 0.5/512m、Grafana 0.5/512m、Alloy 0.25/256m、Alertmanager 0.25/256m、`kafka-exporter` 0.25/192m），合计约 2.25 CPU/2.2 GB 上限；VPS 还需给 db/api/worker 留余量，建议至少 4 GB 内存。Loki 7 天日志、Prometheus 15 天指标会占用宿主磁盘，需关注卷占用并设磁盘告警/清理策略。
+- **Kafka 网络**：`kafka-exporter` 在共享文件只加入 `observability`，deploy 覆盖后额外加入 `internal` 以只读访问 `kafka:9092`；Kafka 本身不加入 `observability` 网络。exporter 没有任何宿主端口。
 - **Docker socket 风险**：Alloy 只读挂载 `/var/run/docker.sock` 以读取容器日志。该 socket 权限很高，仅限受信宿主机启用观测栈，不要把 socket 挂进其它容器或暴露 Docker API；非默认 socket 可用 `DOCKER_SOCK` 指定；macOS Colima 本机演练保持默认 `/var/run/docker.sock`，不要把宿主 `$HOME/.colima/default/docker.sock` 填进去（容器 bind 源在 VM 内解析，会变成空目录）。
 - **查看入口（均只绑 `127.0.0.1`，需要本机或 SSH 端口转发）**：
   - Grafana：`http://127.0.0.1:3000`，账号 `admin`，密码为 `runtime.env` 的 `GRAFANA_ADMIN_PASSWORD`；
   - Prometheus：`http://127.0.0.1:9090`（targets/rules/alerts）；
   - Loki：`http://127.0.0.1:3100`；
   - Alertmanager：`http://127.0.0.1:9093`（`/api/v2/alerts`）；
-  - 应用指标只在容器网络 `api:9091`，由 Prometheus 抓取，宿主不发布 9091。
+  - 应用与 worker 指标只在容器网络内：`api:9091`、`relay:9091`、`worker:9091`（逻辑 `service=transcode-worker`）、`mail-worker:9091`，`kafka-exporter:9308`（`service=kafka`），均由 Prometheus 抓取，宿主不发布 9091/9308；可在容器内用 `docker compose ... exec -T prometheus wget -qO- http://relay:9091/metrics` 验证。
+  - 日志逻辑服务名：`api`、`relay`、`transcode-worker`（deploy 服务名 `worker`）、`mail-worker`；Loki 查询用 `{service="relay"}` 等逻辑名，不是 deploy 服务名或容器名。
 - **查看日志/指标/告警**：
 
 ```bash
 cd /opt/blog/prod
-# 观测栈与 api 日志
+# 观测栈与业务容器日志
 docker compose --env-file .env --env-file runtime.env \
-  -f compose.base.yml -f compose.prod.yml --profile observability logs -f api loki alloy prometheus alertmanager grafana
+  -f compose.base.yml -f compose.prod.yml --profile full --profile observability \
+  logs -f api relay worker mail-worker loki alloy prometheus alertmanager grafana kafka-exporter
 # 查看 Prometheus 抓取与告警
 curl -s http://127.0.0.1:9090/api/v1/targets
 curl -s http://127.0.0.1:9090/api/v1/rules
@@ -228,14 +234,15 @@ curl -s http://127.0.0.1:9093/api/v2/alerts
 curl -s http://127.0.0.1:3100/prometheus/api/v1/rules
 ```
 
-告警触发后的排查与恢复步骤见 [../docs/runbook.md](../docs/runbook.md) 的「告警处置」小节；告警邮件来自 Alertmanager 配置的 SMTP，`send_resolved: true` 会在恢复后补发恢复邮件。
+告警触发后的排查与恢复步骤见 [../docs/runbook.md](../docs/runbook.md) 的「告警处置」以及各 worker/Kafka 小节；告警邮件来自 Alertmanager 配置的 SMTP，`send_resolved: true` 会在恢复后补发恢复邮件。`WorkerDown` 会按相同 `service` 抑制心跳/采样/积压告警，Kafka lag 告警仍然可见。
 
 - **临时关闭观测栈（保留数据卷）**：
 
 ```bash
 cd /opt/blog/prod
 docker compose --env-file .env --env-file runtime.env \
-  -f compose.base.yml -f compose.prod.yml --profile observability stop loki alloy grafana prometheus alertmanager
+  -f compose.base.yml -f compose.prod.yml --profile observability stop \
+  loki alloy grafana prometheus alertmanager kafka-exporter
 ```
 
 注意：重新执行 `deploy.sh prod` 或 `up -d` 会按 prod profile 再次拉起观测栈；**不要**对生产执行 `down -v`（会删掉数据库与观测数据卷）。如果只是排障临时停用，停用期间不产生日志/指标/告警，内存与端口释放后应尽快恢复。

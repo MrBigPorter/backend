@@ -1,51 +1,52 @@
 # 博客后端测试报告（2026-12-14 至 2026-12-15 全量运行）
 
-本报告只记录下面这一次全量自动化运行，所有结果都来自本次执行留下的日志；复现命令见第 7 节。迭代 6a 的手工冒烟与新增用例见第 18 节，迭代 6b 指标用例见第 20 节，迭代 6c 发布升级/回滚演练见第 21 节及 `docs/drills/2026-12-14-release-upgrade-rollback.md`。
+本报告只记录下面这一次全量自动化运行，所有结果都来自本次执行留下的日志；复现命令见第 7 节。迭代 6a 的手工冒烟与新增用例见第 18 节，迭代 6b 指标用例见第 20 节，迭代 6c 发布升级/回滚演练见第 21 节，迭代 6d worker/消息链路可观测实现与演练见第 22 节及 `docs/drills/2026-12-15-worker-observability.md`。
 
 ## 1. 运行信息
 
 | 项 | 值 |
 |---|---|
-| 运行时间 | 2026-12-14 23:57 至 2026-12-15 00:00（本机日志时间） |
-| 代码基线 | `e3551be` + 本次文档/规格/演练改动（迭代 6c `add-release-drill`；未改 Go 代码、迁移 SQL、Compose 生产配置或部署脚本，迁移仍为 10） |
+| 运行时间 | 2026-12-15 01:04 至 01:08（本机日志时间） |
+| 代码基线 | `d3fe513` + 本次工作区改动（迭代 6d `add-worker-observability`：共享指标/worker 观测库、worker 接入、可观测配置/告警/看板/runbook/演练；无新增迁移，迁移仍为 10） |
 | 操作系统 | macOS 26.7.2（arm64） |
 | Go | 1.27.4 |
 | 数据库 | PostgreSQL 18.7，宿主端口 5433 |
 | 测试库 | `blog_test`，迁移版本 10；不使用开发库 `blog` |
 | 全量命令 | `TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' go test -race -count=1 -v ./...` |
-| 冒烟命令 | 手工 curl（开发配置，见 §18.2）；发布升级/回滚演练见 `docs/drills/2026-12-14-release-upgrade-rollback.md`；自动化 smoke 见 §4.13 |
-| 全量日志 | `/tmp/h4-6c-full.log`（不提交） |
-| 冒烟日志 | `/tmp/h4-6a-smoke.log` 与 `/tmp/h4-6a-app.log`（历史 6a 手工冒烟，不提交）；6c 演练输出摘要见演练记录 |
+| 冒烟命令 | 手工 curl（开发配置，见 §18.2）；发布升级/回滚演练见 `docs/drills/2026-12-14-release-upgrade-rollback.md`；6d worker 观测演练见 `docs/drills/2026-12-15-worker-observability.md`；自动化 smoke 见 §4.13 |
+| 全量日志 | `/tmp/h4-6d-full.log`（不提交） |
+| 冒烟日志 | `/tmp/h4-6a-smoke.log` 与 `/tmp/h4-6a-app.log`（历史 6a 手工冒烟，不提交）；6c/6d 演练输出摘要见各自演练记录 |
 
 第 2–4 节只使用全量与冒烟日志作为执行证据。没有日志支撑的手工操作不写成 PASS。第 8 节的补充实测另有日志，逐项列在对应小节。
 
 ## 2. 结果总览
 
-下面的统计块由 `./scripts/test-report-stats.sh /tmp/h4-6c-full.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
+下面的统计块由 `./scripts/test-report-stats.sh /tmp/h4-6d-full.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
 
 <!-- stats:begin -->
 | 口径 | 数量 |
 |---|---:|
-| 顶层测试 | 754 |
-| 子测试 | 947 |
-| 合计 RUN | 1701 |
-| PASS | 1684 |
+| 顶层测试 | 790 |
+| 子测试 | 964 |
+| 合计 RUN | 1754 |
+| PASS | 1735 |
 | FAIL | 0 |
 | SKIP | 0 |
 
 | 包 | 顶层用例 | 结果 |
 |---|---:|---|
 | `blog` | 2 | ok |
-| `blog/cmd/mail-worker` | 17 | ok |
+| `blog/cmd/mail-worker` | 21 | ok |
 | `blog/cmd/migrate` | 2 | ok |
-| `blog/cmd/outbox-relay` | 8 | ok |
-| `blog/cmd/transcode-worker` | 15 | ok |
+| `blog/cmd/outbox-relay` | 10 | ok |
+| `blog/cmd/transcode-worker` | 18 | ok |
 | `blog/config` | 30 | ok |
 | `blog/db` | 11 | ok |
 | `blog/docs/swagger` | 0 | no test files |
 | `blog/handlers` | 157 | ok |
 | `blog/internal/app` | 31 | ok |
-| `blog/internal/metrics` | 6 | ok |
+| `blog/internal/metrics` | 9 | ok |
+| `blog/internal/workerobs` | 24 | ok |
 | `blog/middleware` | 46 | ok |
 | `blog/migrations` | 12 | ok |
 | `blog/models` | 9 | ok |
@@ -71,10 +72,10 @@
 
 说明：
 
-- 本次全量 0 失败：754 个顶层用例 + 947 个子测试，共 1701 次 RUN；日志中 `--- FAIL` 为 0，32 个包均无失败（30 个有测试的包 `ok`，`blog/smoke` 与 `blog/docs/swagger` 按约定无测试文件）。
-- 统计块的 PASS 是 1684，比 RUN 少 17：这 17 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
+- 本次全量 0 失败：790 个顶层用例 + 964 个子测试，共 1754 次 RUN；日志中 `--- FAIL` 为 0，33 个包均无失败（31 个有测试的包 `ok`，`blog/smoke` 与 `blog/docs/swagger` 按约定无测试文件）。
+- 统计块的 PASS 是 1735，比 RUN 少 19：这 19 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
 - `blog/smoke` 只在 `smoke` 构建标签下编译，不参与全量。
-- 6a 新增的 20 个顶层用例见 §18；6b-1 新增的 19 个指标用例（配置、指标注册、中间件、`/metrics` 生命周期）见 §20，全部在全量日志中 PASS；6c 不新增 Go 测试，只做一次性隔离环境的发布升级/回滚演练，见 §21 与演练记录。
+- 6a 新增的 20 个顶层用例见 §18；6b-1 新增的 19 个指标用例（配置、指标注册、中间件、`/metrics` 生命周期）见 §20；6c 不新增 Go 测试，只做一次性隔离环境的发布升级/回滚演练，见 §21 与演练记录；6d 新增的 36 个顶层用例（共享指标 server、`internal/workerobs`、三个 worker 观测/日志/脱敏）见 §22，全部在全量日志中 PASS。
 - 本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，`blog/docs/swagger` 是 swag 生成物，二者由 `check-package-tests.sh` 豁免；Swagger 生成物由 `router/swagger_test.go` 间接覆盖。
 
 ## 3. 失败项
@@ -424,9 +425,9 @@
 
 | 项目 | 结果 |
 |---|---|
-| 全量 `go test -race ./...` | 754 顶层 + 947 子测试；1701 RUN / 0 FAIL / 0 SKIP |
+| 全量 `go test -race ./...` | 790 顶层 + 964 子测试；1754 RUN / 0 FAIL / 0 SKIP |
 | 冒烟 `TestSmoke` | 1 顶层 + 12 子测试全 PASS |
-| 覆盖率 `go test -cover ./...` | 29 个包有数字；`handlers` 85.2%、`service` 85.4%、`repository` 67.5%、`middleware` 93.1%、`blog` 85.7%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
+| 覆盖率 `go test -cover ./...` | 31 个有测试包均 >0%；`handlers` 88.4%、`service` 85.8%、`repository` 84.6%、`middleware` 93.3%、`blog` 85.7%、`internal/workerobs` 87.9%、`internal/metrics` 98.5%、`cmd/mail-worker` 52.1%、`cmd/outbox-relay` 47.4%、`cmd/transcode-worker` 55.1%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
 | `/healthz` 降级 | PASS：停库后 503 / `50301` / 无泄漏，起回恢复 200 |
 | SIGTERM 生命周期 | PASS：relay/worker `exit=0`、`0s` 退出 |
 | 容量 10 万 / 20 万 | PASS：4 个接口 200，15–45 ms |
@@ -1504,7 +1505,7 @@ Mailpit 实收、SMTP 停机重试、消费端停机补发、10 万行 `EXPLAIN`
 
 ## 20. 迭代 6b 指标与可观测用例（2026-12-14 至 2026-12-15 全量运行）
 
-全量日志 `/tmp/h4-6c-full.log` 中以下 19 个 6b-1 顶层用例全部 PASS（6b-2 日志/告警栈为配置与本地演练，无新增 Go 测试，演练记录见 `docs/drills/2026-12-14-observability-alerting.md`）。
+全量日志 `/tmp/h4-6d-full.log` 中以下 19 个 6b-1 顶层用例全部 PASS（6b-2 日志/告警栈为配置与本地演练，无新增 Go 测试，演练记录见 `docs/drills/2026-12-14-observability-alerting.md`）。
 
 | 包 | 自动化用例 | 场景 | 本次实际 |
 |---|---|---|---|
@@ -1544,3 +1545,60 @@ Mailpit 实收、SMTP 停机重试、消费端停机补发、10 万行 `EXPLAIN`
 | 异常故障注入 | 临时 override 置 `UPLOAD_ENABLED=true` 且 R2 为空，新镜像启动失败并循环重启，日志无密钥；恢复配置并切回旧镜像后 `/healthz` 200，数据与 schema 10 完整 |
 | 隔离与清理 | 演练前后共享 `homework4` 容器状态一致；临时 project 的容器/卷/网络、worktree、临时目录、临时镜像与 18080 监听均已清除；全程未触碰开发库 `blog` |
 | 门禁 | `format`/`vet` 无产品代码改动；全量 `test` 与 `check-tests`、矩阵与测试报告门禁均通过（见 §1–§2 与 `make check-*`） |
+
+## 22. 迭代 6d worker/消息链路可观测实现与演练验收（2026-12-15）
+
+本 change 实现共享指标 HTTP server、`internal/workerobs`（标准指标/心跳/积压采样）与三个 worker（outbox-relay、transcode-worker、mail-worker）接入，并补齐 Compose/Alloy/Prometheus/Alertmanager/kafka-exporter/Grafana worker 看板/runbook。全量日志 `/tmp/h4-6d-full.log` 中新增 36 个顶层用例全部 PASS；隔离环境演练完整记录见 `docs/drills/2026-12-15-worker-observability.md`，不触碰共享 `homework4` 容器。
+
+### 22.1 新增自动化用例
+
+| 包 | 自动化用例 | 场景 | 本次实际 |
+|---|---|---|---|
+| `internal/metrics` | `TestServerOnlyExposesGetMetrics` | 共享指标 server 仅暴露 `GET /metrics`，其他方法/路径拒绝 | PASS |
+| `internal/metrics` | `TestServerPortInUseAndDisabled` | 指标端口占用启动失败；禁用时不监听 | PASS |
+| `internal/metrics` | `TestServerShutdownIdempotent` | 指标 server Shutdown 幂等/超时边界 | PASS |
+| `internal/workerobs` | `TestSampleOutboxBacklogEmptyAndBoundaries` | outbox 积压空表/未来 next_run_at/边界聚合 | PASS |
+| `internal/workerobs` | `TestSampleMailBacklogBoundaries` | 邮件投递积压状态与 stale 阈值边界 | PASS |
+| `internal/workerobs` | `TestSampleTranscodeBacklogBoundaries` | 转码队列积压状态与 stale 阈值边界 | PASS |
+| `internal/workerobs` | `TestBacklogVolumeValuesThresholdsAndExplain` | 批量积压聚合值、告警阈值与查询计划 | PASS |
+| `internal/workerobs` | `TestBacklogSamplerDBFailureSetsNaNAndScrapeStaysAvailable` | DB 失败置 NaN、错误计数且 scrape 仍可用 | PASS |
+| `internal/workerobs` | `TestBacklogQueriesDoNotReadSensitiveColumns` | 积压 SQL 不读取 payload 等敏感/大字段 | PASS |
+| `internal/workerobs` | `TestHeartbeatUpdatesGaugeAndLogs` | 心跳更新时间戳 gauge 并输出安全日志 | PASS |
+| `internal/workerobs` | `TestHeartbeatImmediateTimestamp` | 启动即写心跳时间戳 | PASS |
+| `internal/workerobs` | `TestMetricsStandardContract` | worker 标准指标名/六种 outcome/桶/label 契约 | PASS |
+| `internal/workerobs` | `TestMetricsEnumsAndAccessors` | stage/kind 枚举与安全取值 | PASS |
+| `internal/workerobs` | `TestMetricsConcurrentInflightAndCounts` | 并发计数精确与 inflight 归零 | PASS |
+| `internal/workerobs` | `TestMetricsLabelAllowlistAndNoSensitiveStrings` | 标签白名单与指标文本无敏感值 | PASS |
+| `internal/workerobs` | `TestRuntimeStartsScrapeAndHeartbeatAndStops` | runtime 启动抓取/心跳并优雅停止 | PASS |
+| `internal/workerobs` | `TestRuntimeScrapeDoesNotTriggerSampler` | scrape 不触发积压采样查询 | PASS |
+| `internal/workerobs` | `TestRuntimeDisabledDoesNotListen` | 关闭指标时不监听端口 | PASS |
+| `internal/workerobs` | `TestRuntimePortInUseFails` | 指标端口占用启动失败 | PASS |
+| `internal/workerobs` | `TestRuntimeInvalidBindFails` | 非法 metrics_bind 启动失败 | PASS |
+| `internal/workerobs` | `TestRuntimeSamplerErrorClosesServer` | 采样失败不影响 runtime 关闭/生命周期 | PASS |
+| `internal/workerobs` | `TestSamplerSuccessAndScrapeDoesNotQueryDB` | 采样成功不随 scrape 重复查库 | PASS |
+| `internal/workerobs` | `TestSamplerFailureSetsNaNCountsAndRateLimitsLog` | 采样失败置 NaN、计数、限频日志 | PASS |
+| `internal/workerobs` | `TestSamplerMissingGaugeIsFailure` | 缺 gauge 配置按失败处理 | PASS |
+| `internal/workerobs` | `TestSamplerTimeoutAndParentCancel` | 采样超时与父上下文取消 | PASS |
+| `internal/workerobs` | `TestSamplerSlowQueryDoesNotOverlapAndStops` | 慢查询不重叠且可停止 | PASS |
+| `internal/workerobs` | `TestSamplerRejectsInvalidInputs` | 采样器非法参数校验 | PASS |
+| `cmd/outbox-relay` | `TestRelayObservabilityPublishOutcomes` | relay 发布成功/失败 outcome 计数 | PASS |
+| `cmd/outbox-relay` | `TestRelayObservabilityStaleRecoveredAndErrors` | relay stale 回收与循环错误 stage 计数 | PASS |
+| `cmd/transcode-worker` | `TestTranscodeWorkerObservabilityOutcomes` | 转码成功/重试/DLQ/重复/跳过 outcome 映射 | PASS |
+| `cmd/transcode-worker` | `TestTranscodeWorkerLoopErrorsAndStructuredLogs` | 转码循环错误与结构化日志安全字段 | PASS |
+| `cmd/transcode-worker` | `TestTranscodeWorkerConcurrentInflightZero` | 转码并发处理计数与 inflight 归零 | PASS |
+| `cmd/mail-worker` | `TestMailWorkerObservabilityOutcomes` | 邮件发送/重试/DLQ/重复/跳过 outcome 映射 | PASS |
+| `cmd/mail-worker` | `TestMailWorkerStructuredLogsAndRedaction` | 邮件结构化日志字段与敏感信息脱敏 | PASS |
+| `cmd/mail-worker` | `TestSanitizeLogReason` | 错误原因脱敏与截断 | PASS |
+| `cmd/mail-worker` | `TestMailJanitorObservability` | janitor stale 回收计数与指标 | PASS |
+
+### 22.2 隔离演练与静态门禁
+
+| 项目 | 结果 |
+|---|---|
+| 配置与静态校验 | `bash scripts/check-observability-config.sh` 通过；负例 `scripts/test-observability-config.sh` 14 项均按预期非零退出；Prometheus/Alertmanager 配置检查通过 |
+| 正常链路 | 注册触发 outbox → Kafka → mail-worker → Mailpit 送达；`worker_processed_total{outcome="success"}` 增加、积压与 lag 回落 0、Loki 按 `service` 可查且无明文邮箱/凭据 |
+| 故障与告警 | 停 mail-worker 触发 `WorkerDown`，注入积压触发 `MailDeliveryBacklogStuck`，多分区 lag 触发 `KafkaConsumerLagHigh`；Alertmanager 抑制 `WorkerDown` 下同类告警且不抑制 Kafka 告警；重启后计数/邮件恢复、告警 resolved |
+| DLQ 与日志脱敏 | 临时缩短退避并阻断 SMTP：retry→DLQ，`WorkerDlqAdded` 触发，DB attempts=4，日志仅脱敏原因，无收件人/正文/凭据 |
+| 并发、超时与生命周期 | 8 并发注册均 201；转码表持锁时采样 `errors_total` 增加、gauge=NaN、时间戳保留、scrape 低延迟且无误报；SIGTERM 优雅退出并重启恢复；API 告警/看板不回归 |
+| 数据量与安全 | 多分区 lag 聚合正确；5500 条未来 outbox 验证 pending/due/oldest 口径与 `EXPLAIN` 走既有索引；指标/日志敏感扫描 0 命中，标签仅白名单；仅用隔离项目/临时假值并清理，共享容器前后一致 |
+| 已知限制 | `kafka_exporter` 对未提交 offset 的分区返回 lag=-1 且不计入 `_sum` 聚合，已记录到 `docs/runbook.md` 的 `KafkaConsumerLagHigh` 处置说明 |

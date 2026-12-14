@@ -113,7 +113,7 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 - 优先级：环境变量 > 配置文件（Viper `AutomaticEnv` + `SetEnvKeyReplacer(".", "_")`）
 - 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT` 覆盖 yaml，不把密钥写进文件；连接池用 `DB_MAX_OPEN_CONNS`、`DB_MAX_IDLE_CONNS`、`DB_CONN_MAX_LIFETIME`、`DB_CONN_MAX_IDLE_TIME`（如 `30m`）覆盖；请求与后台任务用 `REQUEST_TIMEOUT`、`VIEW_FLUSH_INTERVAL`、`VIEW_FLUSH_TIMEOUT`、`VIEW_FLUSH_BATCH_SIZE`、`LOG_QUEUE_SIZE` 覆盖；缓存用 `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB`、`CACHE_TTL_SECONDS` 覆盖；限流用 `RATE_LIMIT_ENABLED`、`RATE_LIMIT_RPS`、`RATE_LIMIT_BURST`、`RATE_LIMIT_IDLE_SECONDS` 覆盖；指标用 `METRICS_ENABLED`、`METRICS_BIND` 覆盖
 - 日志只写 stdout，不落文件、不进数据库；`LOG_LEVEL` 支持 `debug/info/warn/error`，`LOG_FORMAT` 支持 `text/json`，非法值启动失败
-- prod 默认 `warn`：2xx 访问日志不出；**启用观测栈告警的环境必须设 `LOG_LEVEL=info`**，否则每 5 分钟的 `heartbeat` 日志被过滤，Loki `ApiLogSilence` 会误报。排障时临时 `LOG_LEVEL=info`；采集、存储与告警链路见 [observability.md](observability.md)
+- prod 默认 `warn`：2xx 访问日志不出；**启用观测栈告警的环境必须设 `LOG_LEVEL=info`**，否则每 5 分钟的 `heartbeat` 日志被过滤，Loki `ApiLogSilence` 会误报，worker 心跳日志也缺失。排障时临时 `LOG_LEVEL=info`；采集、存储与告警链路见 [observability.md](observability.md)
 - 启动校验：`env` 只能是 `dev/test/prod`；端口 1–65535；`DATABASE_URL` 去空白后非空；`JWT_SECRET` 非空，且 prod 拒绝开发默认值。任一不满足都在连库、监听前退出
 - 运行模式：prod 时 `router.New` 在创建 engine 前设 `gin.ReleaseMode`，日志不再打印路由表；dev/test 为 debug
 - 可信代理：由 `trusted_proxies` 配置，空值等价于 `SetTrustedProxies(nil)`，不信任任何代理；`ClientIP()` 取 TCP 对端地址，`X-Forwarded-For` / `X-Real-IP` 不会被采信。反代与 Swagger / CORS 详见 §3.3
@@ -175,9 +175,10 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 
 - 指标只走独立端口 `GET /metrics`，主端口 8080 不提供 `/metrics`（404）
 - 监听失败（端口占用等）直接让启动失败，不静默降级；关闭超时只记日志，不改变退出码
-- 容器部署（`deploy/runtime.env`）设 `METRICS_ENABLED=true`、`METRICS_BIND=0.0.0.0:9091`，由同 `observability` 网络的 Prometheus 抓 `api:9091`；**不要把 9091 发布到宿主**。本地 `--profile observability` 的 `api` 容器同样监听 `0.0.0.0:9091`，仅发布回环 `127.0.0.1:9091`
+- 同一组 `METRICS_ENABLED` / `METRICS_BIND` 也适用于三个 worker（迭代 6d `add-worker-observability`）：API 与 worker 各自注册独立 registry/指标 server，指标清单、worker 标准指标与积压采样见 [observability.md](observability.md) 第 5 节
+- 容器部署（`deploy/runtime.env`）设 `METRICS_ENABLED=true`、`METRICS_BIND=0.0.0.0:9091`、`LOG_FORMAT=json`、`LOG_LEVEL=info`，由同 `observability` 网络的 Prometheus 分别抓取 `api:9091`、`relay:9091`、`worker:9091`（逻辑 `service=transcode-worker`）、`mail-worker:9091`；**不要把 9091 发布到宿主**。本地根 compose 的 `api`/`outbox-relay`/`transcode-worker`/`mail-worker` 在容器内同样监听 `0.0.0.0:9091`，仅 `api` 发布回环 `127.0.0.1:9091` 方便调试；worker 无宿主端口，用 Prometheus 或观测网络内访问验证
 - 完整指标清单、标签规则与排错见 `docs/observability.md`
-- 验证：`curl -s http://127.0.0.1:9091/metrics | grep -E 'http_requests_total|db_pool_'`
+- 验证：API `curl -s http://127.0.0.1:9091/metrics | grep -E 'http_requests_total|db_pool_'`；worker 用 `docker compose exec -T prometheus wget -qO- http://outbox-relay:9091/metrics | grep -E '^worker_|^outbox_'` 等（本地根 compose 示例）
 
 ### 3.5 可观测栈与告警邮件（`--profile observability`）
 
@@ -193,8 +194,10 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 
 - 与 mail-worker 的 `SMTP_*` 分开：`ALERT_SMTP_*` 专供 Alertmanager 发告警邮件，`SMTP_*` 供业务通知邮件
 - 本地演练用根 compose 的 Mailpit（`mailpit:1025`，无认证/无 TLS），根 compose 已注入本地默认值；生产由 `deploy/compose.base.yml` 通过 `runtime.env` 注入，`deploy.sh prod` 启动前检查必填变量非空且报错不打印值
-- `LOG_LEVEL=info` 是日志告警前提，见 §3.4 与 §3 日志说明
-- 完整组件、端口、保留期与排查见 [observability.md](observability.md)，告警处置见 [runbook.md](runbook.md)
+- `LOG_LEVEL=info` 是日志告警前提，见 §3.4 与 §3 日志说明；worker 日志使用同一 `LOG_FORMAT=json` / `LOG_LEVEL=info` 运行时变量，容器标签 `blog_logs=<service>`（`api`/`relay`/`transcode-worker`/`mail-worker`）
+- 观测栈六个服务（`loki`/`alloy`/`grafana`/`prometheus`/`alertmanager`/`kafka-exporter`）由共享 Compose 统一定义；`kafka-exporter` 只读过滤 `transcode-workers`/`mail-workers` 与四个业务/DLQ topic，无宿主端口，broker 网络由根 `default` / deploy `internal` 覆盖接入，Kafka 不加入观测网络
+- Prometheus 规则共 13 条（API 3 条 + worker/Kafka 10 条），Loki ruler 保留 `ApiPanic`/`ApiLogSilence`；Grafana 文件夹 Blog 含 API 与 worker 两张看板；`WorkerDown` 按 `service` 抑制同服务心跳/采样/积压告警，Kafka 告警不被抑制
+- 完整组件、端口、保留期、静态校验与排查见 [observability.md](observability.md)，告警处置见 [runbook.md](runbook.md)
 
 ## 4. Go 模块与依赖
 

@@ -1,7 +1,7 @@
 apiVersion: 1
 
 providers:
-  - name: blog-api
+  - name: blog-dashboards
     orgId: 1
     folder: Blog
     type: file

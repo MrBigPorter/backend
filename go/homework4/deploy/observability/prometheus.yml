@@ -17,3 +17,37 @@ scrape_configs:
     static_configs:
       - targets:
           - api:9091
+        labels:
+          service: api
+
+  - job_name: relay
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - relay:9091
+        labels:
+          service: relay
+
+  - job_name: transcode-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - worker:9091
+        labels:
+          service: transcode-worker
+
+  - job_name: mail-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - mail-worker:9091
+        labels:
+          service: mail-worker
+
+  - job_name: kafka-exporter
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - kafka-exporter:9308
+        labels:
+          service: kafka

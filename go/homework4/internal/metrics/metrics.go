@@ -5,7 +5,6 @@ import (
 	"net/http"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
@@ -26,9 +25,6 @@ type Metrics struct {
 // poolStats 与 dropped 是回调：Prometheus 每次抓取时调用它们读取当前值。
 func New(poolStats func() sql.DBStats, dropped func() int64) *Metrics {
 	// 测试里可以传 nil，统一兜底成空数据，避免指标端点因缺省回调 panic。
-	if poolStats == nil {
-		poolStats = func() sql.DBStats { return sql.DBStats{} }
-	}
 	if dropped == nil {
 		dropped = func() int64 { return 0 }
 	}
@@ -36,10 +32,7 @@ func New(poolStats func() sql.DBStats, dropped func() int64) *Metrics {
 	// 独立 registry：只包含本进程主动注册的指标，测试之间互不影响。
 	reg := prometheus.NewRegistry()
 	// MustRegister 失败会 panic；内置 collector 名称固定，不会冲突。
-	reg.MustRegister(
-		collectors.NewGoCollector(),                                       // go_goroutines、go_memstats_* 等
-		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}), // process_cpu_seconds_total、process_resident_memory_bytes 等
-	)
+	RegisterRuntimeCollectors(reg)
 
 	// Counter 只增不减；label 由中间件传入，route 必须是路由模板而不是原始路径。
 	requests := prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -70,28 +63,7 @@ func New(poolStats func() sql.DBStats, dropped func() int64) *Metrics {
 	}))
 
 	// 数据库连接池：每次被抓取时调用 sql.DB.Stats() 取当前快照。
-	reg.MustRegister(
-		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-			Name: "db_pool_open_connections",
-			Help: "数据库连接池当前打开的连接数。",
-		}, func() float64 { return float64(poolStats().OpenConnections) }),
-		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-			Name: "db_pool_in_use_connections",
-			Help: "数据库连接池当前正在使用的连接数。",
-		}, func() float64 { return float64(poolStats().InUse) }),
-		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-			Name: "db_pool_idle_connections",
-			Help: "数据库连接池当前空闲的连接数。",
-		}, func() float64 { return float64(poolStats().Idle) }),
-		prometheus.NewCounterFunc(prometheus.CounterOpts{
-			Name: "db_pool_wait_count_total",
-			Help: "等待数据库连接的累计次数。",
-		}, func() float64 { return float64(poolStats().WaitCount) }),
-		prometheus.NewCounterFunc(prometheus.CounterOpts{
-			Name: "db_pool_wait_duration_seconds_total",
-			Help: "等待数据库连接的累计耗时（秒）。",
-		}, func() float64 { return poolStats().WaitDuration.Seconds() }),
-	)
+	RegisterDBPool(reg, poolStats)
 
 	return &Metrics{
 		registry: reg,

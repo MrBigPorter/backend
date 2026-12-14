@@ -20,8 +20,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"regexp"
+	"strings"
 	"time"
 
+	"blog/internal/workerobs"
 	"blog/models"
 	"blog/pkg/kafka"
 	"blog/pkg/mailer"
@@ -52,6 +55,54 @@ type worker struct {
 	persistTimeout time.Duration   // 写状态独立超时
 	retryBackoff   []time.Duration // [1m, 5m, 15m]
 	shutdownCtx    context.Context // 停机宽限期，send 用这个 ctx
+
+	// obs 可为空（单测直接构造 worker 时）；非空时记录标准 worker 指标。
+	obs *workerobs.Metrics
+}
+
+func (w *worker) recordOutcome(outcome string) {
+	if w.obs != nil {
+		w.obs.RecordOutcome(outcome)
+	}
+}
+
+func (w *worker) recordLoopError(stage string) {
+	if w.obs != nil {
+		w.obs.RecordLoopError(stage)
+	}
+}
+
+func (w *worker) startAttempt() func() {
+	if w.obs == nil {
+		return func() {}
+	}
+	start := time.Now()
+	w.obs.InflightInc()
+	return func() {
+		w.obs.InflightDec()
+		w.obs.ObserveProcessing(time.Since(start).Seconds())
+	}
+}
+
+var (
+	mailLogEmailPattern  = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	mailLogTokenPattern  = regexp.MustCompile(`(?i)\b(token|password|passwd|pwd)=([^\s&"']+)`)
+	mailLogBearerPattern = regexp.MustCompile(`(?i)(\bauthorization\s*:\s*bearer\s+|\bbearer\s+)[A-Za-z0-9._~+/\-]+=*`)
+)
+
+// sanitizeLogReason 只处理日志文本：邮箱按首字符+***+域名脱敏，
+// token/password 值与 Bearer 凭据替换为 ***，避免 SMTP 错误文本泄漏敏感数据。
+func sanitizeLogReason(s string) string {
+	s = mailLogEmailPattern.ReplaceAllStringFunc(s, func(email string) string {
+		at := strings.IndexByte(email, '@')
+		if at <= 0 {
+			return "***"
+		}
+		return email[:1] + "***" + email[at:]
+	})
+	s = mailLogTokenPattern.ReplaceAllString(s, `${1}=***`)
+	s = mailLogBearerPattern.ReplaceAllString(s, `${1}***`)
+	return s
 }
 
 // run 是消费循环：拉一批 → 逐条处理并提交 → 继续。
@@ -66,7 +117,13 @@ func (w *worker) run(runCtx context.Context) {
 			}
 			// 出错 → continue → 又立刻 Poll → 又立刻出错，一秒能空转几千圈。
 			// 所以睡 1 秒再试。
-			w.log.Error("拉取消息失败", "worker_id", w.workerID, "err", err)
+			w.recordLoopError(workerobs.StagePoll)
+			w.log.Error("拉取消息失败",
+				"event", "poll_failed",
+				"stage", workerobs.StagePoll,
+				"worker_id", w.workerID,
+				"err", err,
+			)
 			sleepCtx(runCtx, time.Second)
 			continue
 		}
@@ -83,7 +140,11 @@ func (w *worker) run(runCtx context.Context) {
 					return
 				}
 				// 不提交：这条消息下次还会投递。本批剩余记录留给下一轮。
-				w.log.Error("处理消息失败，稍后重投", "worker_id", w.workerID, "err", err)
+				w.log.Error("处理消息失败，稍后重投",
+					"event", "message_failed",
+					"worker_id", w.workerID,
+					"err", err,
+				)
 				sleepCtx(runCtx, time.Second)
 				break
 			}
@@ -92,7 +153,13 @@ func (w *worker) run(runCtx context.Context) {
 				if runCtx.Err() != nil {
 					return
 				}
-				w.log.Error("提交 offset 失败", "worker_id", w.workerID, "err", err)
+				w.recordLoopError(workerobs.StageCommit)
+				w.log.Error("提交 offset 失败",
+					"event", "commit_failed",
+					"stage", workerobs.StageCommit,
+					"worker_id", w.workerID,
+					"err", err,
+				)
 				sleepCtx(runCtx, time.Second)
 				break
 			}
@@ -117,11 +184,19 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 // handle 处理一条消息。返回 nil 表示「可以提交 offset」：
 // 包括重复消息、退避未到、毒消息（解析失败）这些「处理了但无需做事」的情况。
 func (w *worker) handle(ctx context.Context, rec kafka.Record) error {
+	done := w.startAttempt()
+	defer done()
+
 	var msg mailMessage
 	// 把 JSON 字节变成 Go 结构体。
 	if err := json.Unmarshal(rec.Value, &msg); err != nil {
 		// 消息体不是我们写的格式：重试也没用，记日志后跳过。
+		w.recordOutcome(workerobs.OutcomeSkipped)
+		w.recordLoopError(workerobs.StageParse)
 		w.log.Error("通知消息解析失败，跳过",
+			"event", "message_parse_failed",
+			"outcome", workerobs.OutcomeSkipped,
+			"stage", workerobs.StageParse,
 			"worker_id", w.workerID,
 			"topic", rec.Topic,
 			"partition", rec.Partition,
@@ -131,8 +206,15 @@ func (w *worker) handle(ctx context.Context, rec kafka.Record) error {
 		return nil
 	}
 	if msg.DeliveryID == 0 {
+		w.recordOutcome(workerobs.OutcomeSkipped)
+		w.recordLoopError(workerobs.StageParse)
 		w.log.Error("通知消息缺少 delivery_id，跳过",
+			"event", "message_invalid",
+			"outcome", workerobs.OutcomeSkipped,
+			"stage", workerobs.StageParse,
 			"worker_id", w.workerID,
+			"topic", rec.Topic,
+			"partition", rec.Partition,
 			"offset", rec.Offset,
 		)
 		return nil
@@ -140,10 +222,28 @@ func (w *worker) handle(ctx context.Context, rec kafka.Record) error {
 
 	delivery, err := w.repo.Claim(ctx, msg.DeliveryID, w.workerID)
 	if err != nil {
+		w.recordLoopError(workerobs.StageClaim)
+		w.log.Error("领取通知投递失败",
+			"event", "claim_failed",
+			"stage", workerobs.StageClaim,
+			"worker_id", w.workerID,
+			"delivery_id", msg.DeliveryID,
+			"err", err,
+		)
 		return err
 	}
 	if delivery == nil {
 		// 重复消息、退避未到或次数耗尽：不用处理，直接提交。
+		w.recordOutcome(workerobs.OutcomeDuplicate)
+		w.log.Info("通知投递无需处理，跳过",
+			"event", "mail_claim_skipped",
+			"outcome", workerobs.OutcomeDuplicate,
+			"worker_id", w.workerID,
+			"delivery_id", msg.DeliveryID,
+			"topic", rec.Topic,
+			"partition", rec.Partition,
+			"offset", rec.Offset,
+		)
 		return nil
 	}
 	return w.process(ctx, delivery)
@@ -172,6 +272,7 @@ func (w *worker) process(ctx context.Context, delivery *models.NotificationDeliv
 	var data mailer.TemplateData
 	if err := json.Unmarshal(delivery.TemplateData, &data); err != nil {
 		// 这些数据是我们自己写进去的，坏了说明代码有 bug，重试没用。
+		w.recordLoopError(workerobs.StageParse)
 		return w.fail(delivery, fmt.Sprintf("解析模板数据: %v", err), false)
 	}
 
@@ -186,6 +287,7 @@ func (w *worker) process(ctx context.Context, delivery *models.NotificationDeliv
 		}
 		expiresAt := time.Now().Add(24 * time.Hour)
 		if err := w.verifier.CreateToken(delivery.UserID, hash, expiresAt); err != nil {
+			w.recordLoopError(workerobs.StageDB)
 			return w.fail(delivery, fmt.Sprintf("保存邮箱验证 token: %v", err), true)
 		}
 		data["verify_url"] = w.verifyBaseURL + "/api/v1/auth/verify-email?token=" + plain
@@ -202,6 +304,7 @@ func (w *worker) process(ctx context.Context, delivery *models.NotificationDeliv
 	)
 	if err != nil {
 		// 未知事件类型、缺少字段、非法状态值都是永久错误。
+		w.recordLoopError(workerobs.StageProcess)
 		return w.fail(delivery, fmt.Sprintf("渲染邮件: %v", err), false)
 	}
 
@@ -226,19 +329,31 @@ func (w *worker) process(ctx context.Context, delivery *models.NotificationDeliv
 		if err := w.repo.MarkSent(pctx, delivery.ID, w.workerID); err != nil {
 			// 邮件已经发出去了，但状态没写回：不提交 offset。
 			// 行仍是 processing，由 stale 回收；可能重复发一封，但不会丢。
+			w.recordLoopError(workerobs.StageMark)
+			log.Error("写回已发送状态失败",
+				"event", "mail_sent_persist_failed",
+				"stage", workerobs.StageMark,
+				"err", err,
+			)
 			return err
 		}
-		log.Info("通知邮件已发送")
+		w.recordOutcome(workerobs.OutcomeSuccess)
+		log.Info("通知邮件已发送",
+			"event", "mail_sent",
+			"outcome", workerobs.OutcomeSuccess,
+		)
 		return nil
 	}
 
 	// 5. 失败：先看是不是停机导致的取消。
 	// 这种情况不算一次发送尝试，不调 Fail，行留给 stale 回收。
 	if w.shutdownCtx != nil && w.shutdownCtx.Err() != nil {
+		log.Warn("停机中断邮件发送，留给 stale 回收", "event", "mail_interrupted")
 		return w.shutdownCtx.Err()
 	}
 
 	// 6. 正常失败：可重试错误走 1m/5m/15m 退避；永久错误或次数耗尽进 DLQ。
+	w.recordLoopError(workerobs.StageSend)
 	retryable := mailer.IsRetryable(err)
 	return w.fail(delivery, err.Error(), retryable)
 }
@@ -255,23 +370,47 @@ func (w *worker) fail(delivery *models.NotificationDelivery, reason string, retr
 	retried, err := w.repo.Fail(ctx, delivery.ID, w.workerID,
 		truncateReason(reason), canRetry, backoff)
 	if err != nil {
-		return err
-	}
-	if retried {
-		w.log.Warn("通知邮件发送失败，已安排重试",
+		w.recordLoopError(workerobs.StageMark)
+		w.log.Error("记录通知投递失败状态失败",
+			"event", "mail_fail_persist_failed",
+			"stage", workerobs.StageMark,
 			"worker_id", w.workerID,
 			"delivery_id", delivery.ID,
 			"attempt", delivery.Attempts,
+			"err", err,
+		)
+		return err
+	}
+
+	safeReason := sanitizeLogReason(truncateReason(reason))
+	if retried {
+		w.recordOutcome(workerobs.OutcomeRetry)
+		w.log.Warn("通知邮件发送失败，已安排重试",
+			"event", "mail_failed",
+			"outcome", workerobs.OutcomeRetry,
+			"worker_id", w.workerID,
+			"delivery_id", delivery.ID,
+			"event_type", delivery.EventType,
+			"attempt", delivery.Attempts,
 			"backoff", backoff,
-			"reason", truncateReason(reason),
+			"reason", safeReason,
 		)
 		return nil
 	}
+
+	outcome := workerobs.OutcomeFailed
+	if retryable {
+		outcome = workerobs.OutcomeDLQ
+	}
+	w.recordOutcome(outcome)
 	w.log.Error("通知邮件发送失败，已进入死信",
+		"event", "mail_failed",
+		"outcome", outcome,
 		"worker_id", w.workerID,
 		"delivery_id", delivery.ID,
+		"event_type", delivery.EventType,
 		"attempt", delivery.Attempts,
-		"reason", truncateReason(reason),
+		"reason", safeReason,
 	)
 	return nil
 }

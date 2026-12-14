@@ -165,6 +165,27 @@ services:
     cpus: 0.25
     mem_limit: 256m
 
+  # 独立 Kafka exporter：无宿主端口、过滤消费组/topic，只加入观测网络；
+  # 根/dev compose 与 deploy 分别通过覆盖把 broker 网络接上。
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.7.0
+    profiles: ["observability"]
+    command:
+      - --kafka.server=kafka:9092
+      - --group.filter=^(transcode-workers|mail-workers)$
+      - --topic.filter=^(video\.transcode\.jobs|video\.transcode\.dlq|notification\.email|notification\.email\.dlq)$
+      - --web.listen-address=:9308
+    networks: [observability]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9308/metrics || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+    cpus: 0.25
+    mem_limit: 192m
+
 volumes:
   loki_data:
   prom_data:

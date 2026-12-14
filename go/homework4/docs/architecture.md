@@ -92,10 +92,11 @@ homework4/
 | prometheus | prom/prometheus:v2.55.1 | 127.0.0.1:9090 | prom_data → /prometheus；配置/规则只读挂载 | `wget /-/ready` | — |
 | alertmanager | prom/alertmanager:v0.27.0 | 127.0.0.1:9093 | alertmanager_data → /alertmanager；模板/入口脚本只读挂载 | `wget /-/ready` | 根 compose 本地依赖 mailpit；部署走 egress 连 SMTP |
 | grafana | grafana/grafana:11.4.0 | 127.0.0.1:3000 | grafana_data → /var/lib/grafana；provisioning/看板只读挂载 | `curl /api/health` | — |
+| kafka-exporter | danielqsj/kafka-exporter:v1.7.0 | 无（9308 仅容器网络） | 无 | `wget :9308/metrics` | 根 compose 额外接 `default`；deploy 额外接 `internal` 访问 `kafka:9092` |
 
-kafka/kafka-init/outbox-relay/transcode-worker/mailpit/mail-worker 均已接入根 compose；镜像、健康检查与资源限额见本节表格。部署用的 `deploy/compose.base.yml` 只加 `mail-worker`（`profiles: ["full"]`），SMTP 由 `runtime.env` 的 `SMTP_*` 指向外部服务，不随部署启动 Mailpit。
+kafka/kafka-init/outbox-relay/transcode-worker/mailpit/mail-worker 均已接入根 compose；镜像、健康检查与资源限额见本节表格。部署 `deploy/compose.base.yml` 包含 `api`、`relay`、`worker`（逻辑服务名 `transcode-worker`）、`mail-worker`（后三者在 `profiles: ["full"]`），SMTP 由 `runtime.env` 的 `SMTP_*` 指向外部服务，不随部署启动 Mailpit。
 
-观测栈五个服务（`loki`、`alloy`、`prometheus`、`alertmanager`、`grafana`）定义在共享 `deploy/observability/compose.observability.yml`，根 `docker-compose.yml` 与 `deploy/compose.base.yml` 都用 `include` 引入，全部带 `profiles: ["observability"]`。本地 root 的 `api` 也仅在该 profile 启动并发布 `127.0.0.1:8081/9091`；部署 `api` 加 `blog_logs: api` 标签并加入 `observability` 网络，不发布 9091。设计细节见 [observability.md](observability.md)。
+观测栈六个服务（`loki`、`alloy`、`prometheus`、`alertmanager`、`grafana`、`kafka-exporter`）定义在共享 `deploy/observability/compose.observability.yml`，根 `docker-compose.yml` 与 `deploy/compose.base.yml` 都用 `include` 引入，全部带 `profiles: ["observability"]` 且无宿主端口。日志采集用通用标签 `blog_logs=<service>`（`api`/`relay`/`transcode-worker`/`mail-worker`），Alloy 以标签值生成 `service`；根/部署的 `api` 与三个 worker 各自带标签并加入 `observability` 网络，Prometheus 按逻辑服务抓取 9091，不发布 9091/9308 到宿主。`kafka-exporter` 在共享文件里仅接观测网络，根 compose 覆盖后接入 `default`、deploy 覆盖后接入 `internal`；Kafka 本身不加入观测网络。设计细节见 [observability.md](observability.md)。
 
 关键约定：
 
@@ -146,18 +147,30 @@ SMTP ──收信──► Mailpit（开发）或外部邮件服务（生产）
 
 邮件正文与收件人只存在 `notification_deliveries`，Kafka 消息体只有 `{"delivery_id":N}`；worker 领取后回表读取。完整链路见 [mail-flow.md](mail-flow.md)。
 
-迭代 6b 增加观测与告警链路（`--profile observability`，与业务容器同 compose/网络）：
+迭代 6b/6d 增加观测与告警链路（`--profile observability`，与业务容器同 compose/网络）：
 
 ```text
-api stdout JSON 日志 ──► Alloy（discovery.docker 只保留 blog_logs=api）
-                            └─ service=api / project / container ──► loki:3100
-loki ruler（ApiPanic / ApiLogSilence）──► alertmanager:9093
-prometheus:9090 ── scrape api:9091/metrics ──► 规则 ApiHigh5xxRatio / ApiDown / AccessLogDropped
-                           └──► alertmanager:9093 ──► SMTP（本地 mailpit:1025 / 生产 egress）
-grafana:3000 ──► prometheus:9090 + loki:3100（预置数据源与 API 看板）
+api / outbox-relay / transcode-worker / mail-worker stdout JSON
+  ──► Alloy（discovery.docker 按 blog_logs 标签，值匹配 ^[a-z][a-z0-9-]*$）
+        └─ service 取标签值 / project / container ──► loki:3100
+loki ruler（ApiPanic / ApiLogSilence，API 日志）──► alertmanager:9093
+prometheus:9090 ── scrape api:9091 + relay/transcode-worker/mail-worker:9091
+                    + kafka-exporter:9308
+                ──► 13 条规则（API 3 + worker/Kafka 10；含积压/心跳/DLQ/lag）
+                    └──► alertmanager:9093 ──► SMTP（本地 mailpit:1025 / 生产 egress）
+grafana:3000 ──► prometheus:9090 + loki:3100（预置数据源、API 与 worker 两张看板）
 ```
 
-网络：根 `observability` 为普通桥接网络，部署 `observability` 设为 `internal: true`；`alertmanager` 额外加入 `egress` 以访问外部 SMTP，本地 `mailpit` 加入 `observability`（不放入共享配置，避免生产带上无认证 SMTP）。Alloy 通过只读挂载 Docker socket 发现容器，有宿主机权限风险，只在受信环境启用。所有观测宿主端口只绑 `127.0.0.1`；Prometheus 在观测网络内抓 `api:9091`，不把指标端口发布到生产宿主。
+网络：根 `observability` 为普通桥接网络，部署 `observability` 设为 `internal: true`；`alertmanager` 额外加入 `egress` 以访问外部 SMTP，本地 `mailpit` 加入 `observability`（不放入共享配置，避免生产带上无认证 SMTP）。`kafka-exporter` 在共享配置只接观测网络，根 compose 覆盖接入 `default`、deploy 覆盖接入 `internal` 以连接 `kafka:9092`，Kafka 自身不加入观测网络。Alloy 通过只读挂载 Docker socket 发现容器，有宿主机权限风险，只在受信环境启用。所有观测宿主端口只绑 `127.0.0.1`；Prometheus 在观测网络内抓 api/worker 的 9091 与 exporter 的 9308，不把指标端口发布到宿主。API/worker 日志标签与网络、Prometheus 目标映射（根 `outbox-relay`/`transcode-worker`，deploy `relay`/`worker`）、告警抑制（`WorkerDown` 按 `service` 抑制心跳/采样/积压告警，Kafka 告警保持可见）见 [observability.md](observability.md)。
+
+**新 worker 接入可观测基线清单**（迭代 6d 标准）：
+
+1. 指标：复用 `internal/metrics` 指标 server 生命周期与 `internal/workerobs.New`/`StartRuntime`，使用标准指标与白名单枚举（`outcome`/`stage`/`kind`/`scope`）；记录处理结果、耗时、inflight、循环错误、stale 回收与心跳，不把 ID/邮箱/token/消息体放进标签。
+2. 积压（如适用）：实现基于数据库 `now()` 的聚合查询，不用 scrape 时查库；固定周期采样、独立超时、失败置 NaN 并递增 `worker_backlog_sample_errors_total`，不读取敏感/大字段；SQL 与 EXPLAIN 落测试。
+3. 日志与容器：stdout JSON，使用统一字段（`event`/`outcome`/`stage`/`worker_id` 等）并脱敏；根与 deploy compose 加 `blog_logs=<逻辑服务名>` 标签、`observability` 网络、`LOG_FORMAT=json`、`LOG_LEVEL=info`、`METRICS_BIND=0.0.0.0:9091`，不发布宿主端口；deploy 通过 `runtime.env` 取这些变量。
+4. 抓取：在 `prometheus.yml` 与 `prometheus.dev.yml` 增加目标并注入 `service=<逻辑名>`；若新增 Kafka 消费组/topic，同步 `kafka-exporter` 的 group/topic filter 与规则过滤条件。
+5. 告警与看板：复用/新增规则必须带 `severity`、`component`/`service`、`runbook_url` 指向 runbook 真实锚点；配置 `WorkerDown` 等价抑制策略（不抑制 Kafka lag）；`worker-pipeline.json` 增加面板，保持 API 看板不回归。
+6. 测试与校验：补 `*_test.go`（指标契约、标签安全、采样失败/超时、生命周期、并发），更新七行矩阵；扩展 `scripts/check-observability-config.sh` 与 `scripts/test-observability-config.sh` 负例；更新 runbook/observability 文档并在隔离项目演练后写 `docs/drills/` 记录。
 
 容器内用服务名互相访问；宿主只通过映射端口访问，二者互不影响。
 
@@ -166,7 +179,8 @@ grafana:3000 ──► prometheus:9090 + loki:3100（预置数据源与 API 看�
 | 端口 | 服务 | 暴露范围 |
 |---|---|---|
 | 8080 | app HTTP | 生产经反向代理（`127.0.0.1:8080`），本地观测 api 用 `127.0.0.1:8081`；不提供 `/metrics` |
-| 9091 | 指标 HTTP（独立 server） | 默认只绑 `127.0.0.1:9091`，只提供 `GET /metrics`；由 `METRICS_ENABLED` / `METRICS_BIND` 控制，主端口不暴露；容器内向 Prometheus 暴露 `api:9091`，不发布到生产宿主 |
+| 9091 | 指标 HTTP（独立 server） | 默认只绑 `127.0.0.1:9091`，只提供 `GET /metrics`；由 `METRICS_ENABLED` / `METRICS_BIND` 控制，主端口不暴露；容器内 api、relay、transcode-worker、mail-worker 都监听 `0.0.0.0:9091` 供同观测网络 Prometheus 抓取，不发布到宿主（本地仅 api 回环调试映射 `127.0.0.1:9091`）；worker 验证走 Prometheus 或观测网络内访问 |
+| 9308 | kafka-exporter 指标 | 不发布宿主端口，仅 `observability` 网络内被 Prometheus 抓取；broker 网络由根 `default` / deploy `internal` 覆盖接入 |
 | 5433 → 5432 | PostgreSQL | 仅开发期且只绑 `127.0.0.1`；生产不映射 |
 | 6380 → 6379 | Redis | 仅开发期且只绑 `127.0.0.1`；生产只走内网或不映射 |
 | 19092 → 29092 | Kafka | 仅开发期且只绑 `127.0.0.1`；容器内仍走 `kafka:9092`，生产走内网，不映射宿主 |
@@ -624,15 +638,21 @@ homework4/
 - 筛选：`PostListOptions.Tag` 在 `applyFilters` 中 `JOIN post_tags JOIN tags` 精确匹配，count 与列表共用条件；`GET /api/v1/tags` 用 `LEFT JOIN posts` 只统计已发布且未删除文章，按 `post_count DESC, name ASC` 排序
 - 缓存：`postSnapshot` 增加 `Tags []string`，详情缓存命中直接返回；更新/删除/发布沿用 `invalidatePostCache`，标签变更无需额外失效逻辑
 
-## 十三、迭代 6 生产化与观测告警（6a/6b-1 已落地；6b-2 change `add-log-alerting`）
+## 十三、迭代 6 生产化与观测告警（6a/6b-1/6b-2/6d 已实现；6b-2 已归档，6d change `add-worker-observability` 已实现待归档）
 
 - 6a 接口生产化：Swagger、CORS、可信代理、`/readyz`、API 镜像与 CI 构建/扫描（不展开，见测试与部署文档）。
 - 6b-1 应用指标：独立 `METRICS_BIND` 指标 server（`GET /metrics`），`http_requests_total`/`http_request_duration_seconds`/`http_inflight_requests`/`access_log_dropped_total`/`db_pool_*`；每 5 分钟 `msg="heartbeat"` INFO 日志。
 - 6b-2 观测与告警（只改 Compose/观测配置/脚本/文档，不改 Go 代码与迁移）：
-  - 共享 `deploy/observability/compose.observability.yml` 定义五服务（`loki`/`alloy`/`prometheus`/`alertmanager`/`grafana`，profile `observability`），根与 deploy 都通过长语法 `include` 复用；配置目录由 include 的 `env_file`（`dev.env`/`deploy.env`）提供 `OBSERVABILITY_CONFIG_DIR=.`，相对挂载按共享文件所在目录解析。
-  - 日志：Alloy `discovery.docker` 按标签 `blog_logs=api` 采集 stdout，附加 `service="api"`/`project`/`container` 写入 Loki；不采集其它项目容器。Loki 本地 ruler 规则 `ApiPanic`（`panic recovered`）与 `ApiLogSilence`（10 分钟无 heartbeat）。
+  - 共享 `deploy/observability/compose.observability.yml` 在 6b-2 时定义五服务（`loki`/`alloy`/`prometheus`/`alertmanager`/`grafana`，profile `observability`；6d 新增第六个 `kafka-exporter`），根与 deploy 都通过长语法 `include` 复用；配置目录由 include 的 `env_file`（`dev.env`/`deploy.env`）提供 `OBSERVABILITY_CONFIG_DIR=.`，相对挂载按共享文件所在目录解析。
+  - 日志：Alloy `discovery.docker` 在 6b-2 时按标签 `blog_logs=api` 采集 stdout，附加 `service="api"`/`project`/`container` 写入 Loki；不采集其它项目容器（6d 通用化为 `blog_logs=<service>`，覆盖 api 与三个 worker）。Loki 本地 ruler 规则 `ApiPanic`（`panic recovered`）与 `ApiLogSilence`（10 分钟无 heartbeat）。
   - 指标告警：Prometheus 抓取 `blog-api`（`api:9091`，15s）；规则 `ApiHigh5xxRatio`（>5% 且速率 >0.1/s，5m）、`ApiDown`（`up==0`，1m）、`AccessLogDropped`（`increase>0`，1m）；本地挂 `alerts.dev.yml` 缩短 `for` 到 10s，部署用 `alerts.yml`。
   - 告警投递：所有规则带 `severity`、`service="api"` 与 `runbook_url`（指向 [runbook.md](runbook.md)「告警处置」）；Alertmanager 邮件 receiver，`send_resolved: true`，按 `alertname` 分组，`ApiDown` 抑制同服务 `ApiHigh5xxRatio`/`ApiPanic`。`alertmanager.yml` 只含 `${ALERT_*}` 变量，入口脚本启动时在容器内渲染 0600 临时配置（官方镜像不支持配置内环境变量展开）；密码只来自 `runtime.env`/本地默认，不落仓库。
   - Grafana：预置 Prometheus/Loki 数据源与 API 总览看板（QPS、5xx 比例、p95、inflight、DB 连接池、日志量、最近 5xx 日志）。
   - 端口与安全：所有发布端口显式 `127.0.0.1` 且可变量覆盖；`make observability-config`（`scripts/check-observability-config.sh`）在 CI lint job 校验 compose 解析、服务/端口、规则名、保留期、数据源与无密码字面量。
   - 部署：`deploy.sh prod` 追加 `--profile full --profile observability` 与 `--env-file .env --env-file runtime.env`，启动前检查观测必填变量非空且不打印值；staging 默认不启用观测栈；`LOG_LEVEL=info` 是 heartbeat/`ApiLogSilence` 前提。
+- 6d worker / Kafka / 邮件可观测性（`add-worker-observability`，已实现待归档）：
+  - 共享库：`internal/metrics/server.go` 抽出可复用指标 server 生命周期；新增 `internal/workerobs`（`Metrics`、`StartRuntime`、`BacklogSampler`、心跳循环）统一注册 `worker_processed_total{outcome}`（六值预置）、`worker_processing_duration_seconds`（长桶至 1800s）、`worker_inflight`、`worker_loop_errors_total{stage}`、`worker_stale_recovered_total{kind}`、`worker_heartbeat_timestamp_seconds`、`worker_backlog_sample_timestamp_seconds{scope}`、`worker_backlog_sample_errors_total{scope}` 及 `go_*`/`process_*`/`db_pool_*`。
+  - worker 接入：`outbox-relay`、`transcode-worker`、`mail-worker` 按白名单映射记录 outcome/循环错误/inflight/耗时/stale 回收，输出带 `event`/`outcome`/`stage`/`job_id` 或 `delivery_id`/`attempt`/`worker_id` 的结构化日志并脱敏；启动 15s 后台积压采样（2s 超时、失败置 NaN+计数+限频错误日志、scrape 不查库），`outbox_*`/`mail_deliveries_*`/`transcode_jobs_*` gauge 暴露积压与最老 due 年龄。
+  - 采集与拓扑：共享 `compose.observability.yml` 增加第六个服务 `kafka-exporter`（固定 `danielqsj/kafka-exporter:v1.7.0`，只读 group/topic filter，无宿主端口，仅观测网络；根/deploy 覆盖接入 broker 网络）；根与 deploy 的 worker 加 `blog_logs` 标签、观测网络与 JSON/指标环境；Alloy 改为通用标签规则（`service` 取值匹配 `^[a-z][a-z0-9-]*$`）；Prometheus 扩为五任务（`blog-api`/`relay`/`transcode-worker`/`mail-worker`/`kafka-exporter`）并统一 `service` 标签。
+  - 告警/看板/runbook：规则扩为 13 条（新增 `WorkerDown`、`WorkerHeartbeatStale`、`WorkerBacklogSampleStale`、`OutboxBacklogStuck`、`MailDeliveryBacklogStuck`、`TranscodeBacklogStuck`、`KafkaConsumerLagHigh`、`KafkaExporterDown`、`WorkerDlqAdded`、`WorkerLoopErrors`，dev 缩短 `for`）；Alertmanager 增加 `WorkerDown` 按 `service` 抑制心跳/采样/积压告警（不抑制 Kafka 告警）；新增 `worker-pipeline.json` 18 面板看板；`docs/runbook.md` 增加对应 10 个处置小节与通用排查。
+  - 校验与演练：`scripts/check-observability-config.sh` 扩展六服务/worker 拓扑/规则/看板/Alloy/无凭据检查；新增 `scripts/test-observability-config.sh` 14 个临时副本负例；固定镜像执行 Alloy `fmt --test` 与配置图加载校验、promtool/amtool 配置校验；隔离 Compose 项目完成正常/故障/并发/采样失败/生命周期/数据量/安全演练并记录于 `docs/drills/2026-12-15-worker-observability.md`。
