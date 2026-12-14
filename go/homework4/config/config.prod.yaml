@@ -71,3 +71,10 @@ smtp_password: ""
 smtp_from: ""
 smtp_from_name: ""
 smtp_tls_mode: starttls
+
+# Swagger：生产默认关闭，避免暴露管理端接口说明；确需公开时用 SWAGGER_ENABLED=true 覆盖
+swagger_enabled: false
+# 跨域允许列表：逗号分隔的完整 origin，如 https://app.example.com；空表示不发 CORS 头
+cors_allowed_origins: ""
+# 可信代理：同宿主机 Caddy 反代配 127.0.0.1/32；空表示不信任任何代理（限流会全站共用反代 IP 桶）
+trusted_proxies: ""

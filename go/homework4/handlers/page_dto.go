@@ -11,12 +11,12 @@ import (
 // 这里额外暴露由 TotalPages()/HasNext() 算出的两个派生值。
 // T 是列表元素类型：文章摘要、评论等。
 type pageResponse[T any] struct {
-	Items      []T   `json:"items"`       // 当前页数据；空结果输出 []，不是 null
-	Page       int   `json:"page"`        // 当前页码，从 1 开始
-	Size       int   `json:"size"`        // 每页条数
-	Total      int64 `json:"total"`       // 过滤后的总条数，来自数据库 count(*)
-	TotalPages int   `json:"total_pages"` // 总页数，向上取整；total=0 时为 0
-	HasNext    bool  `json:"has_next"`    // 当前页之后是否还有数据
+	Items      []T   `json:"items"`                   // 当前页数据；空结果输出 []，不是 null
+	Page       int   `json:"page" example:"1"`        // 当前页码，从 1 开始
+	Size       int   `json:"size" example:"10"`       // 每页条数
+	Total      int64 `json:"total" example:"42"`      // 过滤后的总条数，来自数据库 count(*)
+	TotalPages int   `json:"total_pages" example:"5"` // 总页数，向上取整；total=0 时为 0
+	HasNext    bool  `json:"has_next" example:"true"` // 当前页之后是否还有数据
 }
 
 // newPageResponse 把内部的分页结果转成对外 DTO。

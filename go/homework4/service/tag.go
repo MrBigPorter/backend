@@ -67,8 +67,8 @@ func normalizeTagFilter(raw string) (string, error) {
 
 // TagSummary 是 GET /tags 的一项：标签名 + 已发布文章数。
 type TagSummary struct {
-	Name      string `json:"name"`
-	PostCount int64  `json:"post_count"`
+	Name      string `json:"name" example:"go"`      // 标签名
+	PostCount int64  `json:"post_count" example:"3"` // 已发布文章数
 }
 
 // TagService 承载标签的只读业务：列表统计。

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/mail"
 	"net/url"
 	"strings"
@@ -220,6 +221,58 @@ func (c *Config) validateMail() error {
 		}
 	}
 
+	return errors.Join(errs...)
+}
+
+// validateCORS 校验每个允许来源都是精确的 http/https origin。
+// 不接受通配符、路径、尾斜杠或查询串：跨域匹配按字符串精确比较，
+// 写法宽松会让运维误以为子域/任意路径也被放行。
+func (c *Config) validateCORS() error {
+	var errs []error
+	for _, raw := range c.CORSAllowedOriginList() {
+		if raw == "*" {
+			errs = append(errs, errors.New("cors_allowed_origins 不允许通配符 *，请逐个列出完整 origin"))
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("cors_allowed_origins 项 %q 不是合法 origin: %w", raw, err))
+			continue
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			errs = append(errs, fmt.Errorf("cors_allowed_origins 项 %q 必须以 http:// 或 https:// 开头", raw))
+			continue
+		}
+		if u.Host == "" {
+			errs = append(errs, fmt.Errorf("cors_allowed_origins 项 %q 缺少主机名", raw))
+			continue
+		}
+		if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+			errs = append(errs, fmt.Errorf("cors_allowed_origins 项 %q 只能是 scheme://host[:port]，不能带路径、查询串或尾斜杠", raw))
+			continue
+		}
+		if raw != u.Scheme+"://"+u.Host {
+			errs = append(errs, fmt.Errorf("cors_allowed_origins 项 %q 不是规范的完整 origin", raw))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// validateTrustedProxies 校验每个可信代理项都是合法 IP 或 CIDR。
+// 启动阶段拦下写错的网段，避免 Gin 静默回退到不信任任何代理。
+func (c *Config) validateTrustedProxies() error {
+	var errs []error
+	for _, raw := range c.TrustedProxyList() {
+		if strings.Contains(raw, "/") {
+			if _, _, err := net.ParseCIDR(raw); err != nil {
+				errs = append(errs, fmt.Errorf("trusted_proxies 项 %q 不是合法 CIDR: %w", raw, err))
+			}
+			continue
+		}
+		if net.ParseIP(raw) == nil {
+			errs = append(errs, fmt.Errorf("trusted_proxies 项 %q 不是合法 IP 或 CIDR", raw))
+		}
+	}
 	return errors.Join(errs...)
 }
 

@@ -40,6 +40,10 @@ if [ "$MODE" = "static" ]; then
 		dir="${line%% *}"
 		pkg="${line#* }"
 		count=$((count + 1))
+		# docs/swagger 是 swag 生成的文档包，由 router/swagger_test.go 间接覆盖。
+		if [ "$pkg" = "blog/docs/swagger" ]; then
+			continue
+		fi
 		set -- "$dir"/*_test.go
 		if [ ! -e "$1" ]; then
 			problems="${problems}  - ${pkg}：没有 *_test.go"$'\n'
@@ -82,8 +86,9 @@ while IFS= read -r line; do
 		pkg="$(printf '%s' "$line" | awk '{print $2}')"
 		[ -n "$pkg" ] || continue
 		pkg_count=$((pkg_count + 1))
-		# blog/smoke 只有 smoke 构建标签，普通 go test 看不到它。
-		if [ "$pkg" != "blog/smoke" ]; then
+		# blog/smoke 只有 smoke 构建标签，普通 go test 看不到它；
+		# blog/docs/swagger 是 swag 生成的文档包，由 router/swagger_test.go 间接覆盖。
+		if [ "$pkg" != "blog/smoke" ] && [ "$pkg" != "blog/docs/swagger" ]; then
 			problems="${problems}  - ${pkg}：no test files"$'\n'
 		fi
 		pending_cov=""
@@ -136,4 +141,4 @@ if [ -n "$problems" ]; then
 	exit 1
 fi
 
-echo "OK: ${pkg_count} 个包已检查，无「没有测试文件 / 0% 覆盖率」（service ${service_cov:-未统计}%；blog/smoke 仅有 smoke 标签）"
+echo "OK: ${pkg_count} 个包已检查，无「没有测试文件 / 0% 覆盖率」（service ${service_cov:-未统计}%；blog/smoke 与 blog/docs/swagger 为约定豁免）"

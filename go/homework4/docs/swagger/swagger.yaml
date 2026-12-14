@@ -1,0 +1,1927 @@
+basePath: /
+definitions:
+  handlers.ChangePasswordRequest:
+    properties:
+      new_password:
+        description: 新密码，6–72 字节且不能与旧密码相同
+        example: example-new-password
+        type: string
+      old_password:
+        description: 旧密码
+        example: example-old-password
+        type: string
+    required:
+    - new_password
+    - old_password
+    type: object
+  handlers.ProfileResponse:
+    properties:
+      avatar_url:
+        description: 头像地址，无头像为空字符串
+        example: https://example.com/avatar.png
+        type: string
+      created_at:
+        description: 创建时间（RFC3339）
+        type: string
+      email:
+        description: 邮箱
+        example: alice@example.com
+        type: string
+      id:
+        description: 用户 ID
+        example: 1
+        type: integer
+      nickname:
+        description: 昵称
+        example: 示例昵称
+        type: string
+      role:
+        description: user / admin
+        example: user
+        type: string
+      updated_at:
+        description: 更新时间（RFC3339）
+        type: string
+      username:
+        description: 用户名
+        example: alice
+        type: string
+    type: object
+  handlers.UpdateProfileRequest:
+    properties:
+      avatar_file_id:
+        description: 可选；已 complete 的头像文件 ID
+        example: 1
+        type: integer
+      nickname:
+        description: 可选；不传不修改
+        example: 新昵称
+        type: string
+    type: object
+  handlers.commentRequest:
+    properties:
+      content:
+        description: 评论内容，1–1000 字符
+        example: 这是一条示例评论
+        type: string
+    required:
+    - content
+    type: object
+  handlers.commentResponse:
+    properties:
+      avatar_url:
+        description: 评论作者头像地址，无头像为空字符串
+        example: https://example.com/avatar.png
+        type: string
+      content:
+        description: 评论内容
+        example: 这是一条示例评论
+        type: string
+      created_at:
+        description: 创建时间（RFC3339）
+        type: string
+      id:
+        description: 评论 ID
+        example: 1
+        type: integer
+      nickname:
+        description: 评论作者昵称
+        example: 示例昵称
+        type: string
+      post_id:
+        description: 所属文章 ID
+        example: 1
+        type: integer
+      status:
+        description: pending / approved / rejected
+        example: approved
+        type: string
+      user_id:
+        description: 评论作者用户 ID
+        example: 1
+        type: integer
+      username:
+        description: 评论作者用户名
+        example: alice
+        type: string
+    type: object
+  handlers.commentReviewRequest:
+    properties:
+      status:
+        description: 审核结果：approved 通过、rejected 拒绝
+        enum:
+        - approved
+        - rejected
+        example: approved
+        type: string
+    type: object
+  handlers.completeResponse:
+    properties:
+      content_type:
+        description: MIME 类型
+        example: application/pdf
+        type: string
+      created_at:
+        description: 创建时间（RFC3339）
+        type: string
+      file_id:
+        description: 文件 ID
+        example: 1
+        type: integer
+      filename:
+        description: 原始文件名
+        example: example.pdf
+        type: string
+      height:
+        description: 图片/视频高度，未知为 null
+        example: 0
+        type: integer
+      hls_status:
+        description: 视频转码状态，非视频为 null
+        example: done
+        type: string
+      purpose:
+        description: avatar / attachment
+        example: attachment
+        type: string
+      size_bytes:
+        description: 文件大小（字节）
+        example: 1024
+        type: integer
+      status:
+        description: ready
+        example: ready
+        type: string
+      width:
+        description: 图片/视频宽度，未知为 null
+        example: 0
+        type: integer
+    type: object
+  handlers.createPostRequest:
+    properties:
+      content:
+        description: 正文，非空
+        example: 示例正文
+        type: string
+      status:
+        description: nil = 缺失或 null，默认草稿；可选 draft/published
+        example: draft
+        type: string
+      tags:
+        description: nil/[] = 不带标签；最多 5 个，归一化与上限在 service
+        example:
+        - go
+        - backend
+        items:
+          type: string
+        type: array
+      title:
+        description: 标题，非空
+        example: 示例标题
+        type: string
+    required:
+    - content
+    - title
+    type: object
+  handlers.healthResponse:
+    properties:
+      status:
+        description: 固定为 ok
+        example: ok
+        type: string
+    type: object
+  handlers.hotResponse:
+    properties:
+      items:
+        description: 热门文章摘要，按浏览量降序
+        items:
+          $ref: '#/definitions/handlers.postSummaryResponse'
+        type: array
+      limit:
+        description: 实际生效的返回条数
+        example: 10
+        type: integer
+    type: object
+  handlers.loginRequest:
+    properties:
+      account:
+        description: 用户名或邮箱
+        example: alice
+        type: string
+      password:
+        description: 密码
+        example: example-password
+        type: string
+    required:
+    - account
+    - password
+    type: object
+  handlers.loginResponse:
+    properties:
+      token:
+        description: 'JWT，后续请求放在 Authorization: Bearer <token>'
+        example: example.jwt.token
+        type: string
+      user:
+        allOf:
+        - $ref: '#/definitions/handlers.userResponse'
+        description: 当前用户资料
+    type: object
+  handlers.metaResponse:
+    properties:
+      content_type:
+        description: MIME 类型
+        example: application/pdf
+        type: string
+      created_at:
+        description: 创建时间（RFC3339）
+        type: string
+      file_id:
+        description: 文件 ID
+        example: 1
+        type: integer
+      filename:
+        description: 原始文件名
+        example: example.pdf
+        type: string
+      height:
+        description: 图片/视频高度，未知为 null
+        example: 0
+        type: integer
+      hls_status:
+        description: 视频转码状态，非视频为 null
+        example: done
+        type: string
+      hls_url:
+        description: HLS 清单地址，不可用时为 null
+        type: string
+      purpose:
+        description: avatar / attachment
+        example: attachment
+        type: string
+      size_bytes:
+        description: 文件大小（字节）
+        example: 1024
+        type: integer
+      status:
+        description: pending / ready / deleted / rejected
+        example: ready
+        type: string
+      url:
+        description: 短时签名访问地址，不可用时为 null
+        type: string
+      url_expires_at:
+        description: 地址过期时间，不可用时为 null
+        type: string
+      width:
+        description: 图片/视频宽度，未知为 null
+        example: 0
+        type: integer
+    type: object
+  handlers.pageResponse-handlers_commentResponse:
+    properties:
+      has_next:
+        description: 当前页之后是否还有数据
+        example: true
+        type: boolean
+      items:
+        description: 当前页数据；空结果输出 []，不是 null
+        items:
+          $ref: '#/definitions/handlers.commentResponse'
+        type: array
+      page:
+        description: 当前页码，从 1 开始
+        example: 1
+        type: integer
+      size:
+        description: 每页条数
+        example: 10
+        type: integer
+      total:
+        description: 过滤后的总条数，来自数据库 count(*)
+        example: 42
+        type: integer
+      total_pages:
+        description: 总页数，向上取整；total=0 时为 0
+        example: 5
+        type: integer
+    type: object
+  handlers.pageResponse-handlers_postSummaryResponse:
+    properties:
+      has_next:
+        description: 当前页之后是否还有数据
+        example: true
+        type: boolean
+      items:
+        description: 当前页数据；空结果输出 []，不是 null
+        items:
+          $ref: '#/definitions/handlers.postSummaryResponse'
+        type: array
+      page:
+        description: 当前页码，从 1 开始
+        example: 1
+        type: integer
+      size:
+        description: 每页条数
+        example: 10
+        type: integer
+      total:
+        description: 过滤后的总条数，来自数据库 count(*)
+        example: 42
+        type: integer
+      total_pages:
+        description: 总页数，向上取整；total=0 时为 0
+        example: 5
+        type: integer
+    type: object
+  handlers.postResponse:
+    properties:
+      avatar_url:
+        description: 作者头像地址，无头像为空字符串
+        example: https://example.com/avatar.png
+        type: string
+      content:
+        description: 正文
+        example: 示例正文
+        type: string
+      created_at:
+        description: 创建时间（RFC3339）
+        type: string
+      id:
+        description: 文章 ID
+        example: 1
+        type: integer
+      nickname:
+        description: 作者昵称
+        example: 示例昵称
+        type: string
+      status:
+        description: draft / published / archived
+        example: published
+        type: string
+      tags:
+        description: 标签名，按字母序；无标签为 []
+        example:
+        - go
+        - backend
+        items:
+          type: string
+        type: array
+      title:
+        description: 标题
+        example: 示例标题
+        type: string
+      updated_at:
+        description: 更新时间（RFC3339）
+        type: string
+      user_id:
+        description: 作者用户 ID
+        example: 1
+        type: integer
+      username:
+        description: 作者用户名
+        example: alice
+        type: string
+      view_count:
+        description: 浏览量
+        example: 0
+        type: integer
+    type: object
+  handlers.postSummaryResponse:
+    properties:
+      avatar_url:
+        description: 作者头像地址，无头像为空字符串
+        example: https://example.com/avatar.png
+        type: string
+      created_at:
+        description: 创建时间（RFC3339）
+        type: string
+      id:
+        description: 文章 ID
+        example: 1
+        type: integer
+      nickname:
+        description: 作者昵称
+        example: 示例昵称
+        type: string
+      status:
+        description: draft / published / archived
+        example: published
+        type: string
+      tags:
+        description: 标签名，按字母序；无标签为 []
+        example:
+        - go
+        - backend
+        items:
+          type: string
+        type: array
+      title:
+        description: 标题
+        example: 示例标题
+        type: string
+      updated_at:
+        description: 更新时间（RFC3339）
+        type: string
+      user_id:
+        description: 作者用户 ID
+        example: 1
+        type: integer
+      username:
+        description: 作者用户名
+        example: alice
+        type: string
+      view_count:
+        description: 浏览量
+        example: 0
+        type: integer
+    type: object
+  handlers.presignRequest:
+    properties:
+      content_type:
+        description: MIME 类型，必须在允许列表内
+        example: application/pdf
+        type: string
+      filename:
+        description: 原始文件名
+        example: example.pdf
+        type: string
+      purpose:
+        description: 用途：avatar 头像 / attachment 附件
+        enum:
+        - avatar
+        - attachment
+        example: attachment
+        type: string
+      size_bytes:
+        description: 文件大小（字节），不能超过该用途上限
+        example: 1024
+        type: integer
+    required:
+    - content_type
+    - filename
+    - purpose
+    - size_bytes
+    type: object
+  handlers.presignResponse:
+    properties:
+      expires_at:
+        description: 上传地址过期时间（RFC3339）
+        type: string
+      file_id:
+        description: 文件 ID，后续 complete/get 使用
+        example: 1
+        type: integer
+      headers:
+        additionalProperties:
+          type: string
+        description: 上传时必须携带的请求头
+        type: object
+      method:
+        description: 上传方法
+        example: POST
+        type: string
+      upload_url:
+        description: R2 预签名上传地址
+        example: https://r2.example.com/incoming/1/1
+        type: string
+    type: object
+  handlers.registerRequest:
+    properties:
+      email:
+        description: 邮箱，需通过格式校验
+        example: alice@example.com
+        type: string
+      password:
+        description: 密码，6–72 字节
+        example: example-password
+        type: string
+      username:
+        description: 用户名，3–50 字符
+        example: alice
+        type: string
+    required:
+    - email
+    - password
+    - username
+    type: object
+  handlers.resendVerificationRequest:
+    properties:
+      email:
+        description: 注册邮箱
+        example: alice@example.com
+        type: string
+      password:
+        description: 账号密码
+        example: example-password
+        type: string
+    required:
+    - email
+    - password
+    type: object
+  handlers.tagListResponse:
+    properties:
+      items:
+        description: 全部标签及已发布文章数
+        items:
+          $ref: '#/definitions/service.TagSummary'
+        type: array
+    type: object
+  handlers.updatePostRequest:
+    properties:
+      content:
+        description: 可选；不传不修改
+        example: 新正文
+        type: string
+      tags:
+        description: 可选；nil = 不动；[] = 清空；非空 = 整体替换
+        example:
+        - go
+        items:
+          type: string
+        type: array
+      title:
+        description: 可选；不传不修改
+        example: 新标题
+        type: string
+    type: object
+  handlers.userResponse:
+    properties:
+      avatar_url:
+        description: 头像地址，无头像为空字符串
+        example: https://example.com/avatar.png
+        type: string
+      created_at:
+        description: 创建时间（RFC3339）
+        type: string
+      email:
+        description: 邮箱
+        example: alice@example.com
+        type: string
+      id:
+        description: 用户 ID
+        example: 1
+        type: integer
+      nickname:
+        description: 昵称
+        example: 示例昵称
+        type: string
+      role:
+        description: user / admin
+        example: user
+        type: string
+      updated_at:
+        description: 更新时间（RFC3339）
+        type: string
+      username:
+        description: 用户名
+        example: alice
+        type: string
+    type: object
+  response.Response:
+    properties:
+      code:
+        example: 0
+        type: integer
+      data: {}
+      message:
+        example: ok
+        type: string
+      request_id:
+        example: trace-123
+        type: string
+    type: object
+  service.TagSummary:
+    properties:
+      name:
+        description: 标签名
+        example: go
+        type: string
+      post_count:
+        description: 已发布文章数
+        example: 3
+        type: integer
+    type: object
+host: localhost:8080
+info:
+  contact: {}
+  description: |-
+    个人博客后端 HTTP 接口文档，覆盖公开接口、用户接口、管理端接口与文件上传接口。
+    统一响应结构：成功 {"code":0,"message":"ok","data":...}；失败 {"code":40000,"message":"...","request_id":"..."}，由 swagger_enabled 开关控制是否托管。
+  title: Go Blog API
+  version: "1.0"
+paths:
+  /api/v1/admin/comments/{id}/status:
+    patch:
+      consumes:
+      - application/json
+      description: 需要 admin 角色；只接受 approved 或 rejected，已审核过的评论返回 409。
+      parameters:
+      - description: 评论 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      - description: 审核请求体
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.commentReviewRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.commentResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "403":
+          description: 无权限（40300）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 评论不存在（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "409":
+          description: 评论已审核（40900）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 审核评论（管理员）
+      tags:
+      - admin
+  /api/v1/admin/comments/pending:
+    get:
+      description: 需要 admin 角色；返回 pending 状态评论的分页列表。
+      parameters:
+      - default: 1
+        description: 页码，从 1 开始
+        in: query
+        name: page
+        type: integer
+      - default: 10
+        description: 每页条数
+        in: query
+        name: size
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.pageResponse-handlers_commentResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "403":
+          description: 无权限（40300）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 待审核评论列表（管理员）
+      tags:
+      - admin
+  /api/v1/auth/resend-verification:
+    post:
+      consumes:
+      - application/json
+      description: 必须同时提供邮箱和密码，防止凭邮箱替他人刷信；同一用户 60 秒内最多成功触发一次。
+      parameters:
+      - description: 重发验证邮件请求体
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.resendVerificationRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/response.Response'
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 用户名或密码错误（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "429":
+          description: '操作过于频繁（42900），带 Retry-After: 60'
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      summary: 重发验证邮件
+      tags:
+      - auth
+  /api/v1/auth/verify-email:
+    get:
+      description: token 来自验证邮件链接；无效或过期统一返回 400。
+      parameters:
+      - description: 邮件中的验证 token
+        in: query
+        name: token
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/response.Response'
+        "400":
+          description: 验证链接无效或已过期（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      summary: 验证邮箱
+      tags:
+      - auth
+  /api/v1/comments/{id}:
+    delete:
+      description: 仅评论作者本人或管理员可删除。
+      parameters:
+      - description: 评论 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/response.Response'
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "403":
+          description: 无权限删除该评论（40300）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 评论不存在（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 删除评论
+      tags:
+      - comments
+  /api/v1/files/{id}:
+    delete:
+      description: 已删除再删仍返回 200（幂等）；正在使用或转码中的文件返回 409。
+      parameters:
+      - description: 文件 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/response.Response'
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 文件不存在或已失效（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "409":
+          description: 文件正在使用或转码中（40900）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 删除文件
+      tags:
+      - uploads
+    get:
+      description: 仅文件所有者可读，他人文件按 404 处理；返回签名访问地址与有效期。
+      parameters:
+      - description: 文件 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.metaResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 文件不存在或已失效（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "503":
+          description: 上传功能暂不可用（50301）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 获取文件元数据
+      tags:
+      - uploads
+  /api/v1/files/{id}/download:
+    get:
+      description: 成功时 302 重定向到强制下载的签名地址；仅文件所有者可访问。
+      parameters:
+      - description: 文件 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      responses:
+        "302":
+          description: 重定向到签名下载地址
+          schema:
+            type: string
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 文件不存在或已失效（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "409":
+          description: 文件尚未就绪（40900）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "503":
+          description: 上传功能暂不可用（50301）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 下载文件
+      tags:
+      - uploads
+  /api/v1/files/{id}/hls/index.m3u8:
+    get:
+      description: 仅文件所有者且转码完成的视频可读；返回 m3u8 文本，切片行指向短时签名 GET。
+      parameters:
+      - description: 文件 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/vnd.apple.mpegurl
+      responses:
+        "200":
+          description: m3u8 清单文本
+          schema:
+            type: string
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 文件不存在或已失效（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "409":
+          description: 视频正在转码或转码失败（40900）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "503":
+          description: 上传功能暂不可用（50301）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 获取 HLS 播放清单
+      tags:
+      - uploads
+  /api/v1/files/{id}/stream:
+    get:
+      description: 成功时 302 重定向到内联播放的签名地址；仅文件所有者可访问，Range 由 R2 处理。
+      parameters:
+      - description: 文件 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      responses:
+        "302":
+          description: 重定向到内联播放地址
+          schema:
+            type: string
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 文件不存在或已失效（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "409":
+          description: 文件尚未就绪（40900）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "503":
+          description: 上传功能暂不可用（50301）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 在线播放/预览文件
+      tags:
+      - uploads
+  /api/v1/login:
+    post:
+      consumes:
+      - application/json
+      description: 'account 可填用户名或邮箱；成功返回 JWT 与当前用户资料，响应带 Cache-Control: no-store。'
+      parameters:
+      - description: 登录请求体
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.loginRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.loginResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 用户名或密码错误（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "403":
+          description: 邮箱未验证（40301）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      summary: 登录
+      tags:
+      - auth
+  /api/v1/posts:
+    get:
+      description: 公开接口，只返回已发布文章；支持关键字 q 与标签 tag 过滤，分页信封共六个字段。
+      parameters:
+      - default: 1
+        description: 页码，从 1 开始
+        in: query
+        name: page
+        type: integer
+      - default: 10
+        description: 每页条数
+        in: query
+        name: size
+        type: integer
+      - description: 标题/内容关键字
+        in: query
+        name: q
+        type: string
+      - description: 标签名
+        in: query
+        name: tag
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.pageResponse-handlers_postSummaryResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      summary: 文章列表
+      tags:
+      - posts
+    post:
+      consumes:
+      - application/json
+      description: 登录用户创建文章；status 缺省为草稿（draft），可选可选标签（最多 5 个）。管理员可为他人文章创建但归属当前登录用户。
+      parameters:
+      - description: 创建文章请求体
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.createPostRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.postResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）或状态不合法/标签超过 5 个（40001）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 创建文章
+      tags:
+      - posts
+  /api/v1/posts/{id}:
+    delete:
+      description: 仅作者本人或管理员可删除；删除后文章不可见。
+      parameters:
+      - description: 文章 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/response.Response'
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "403":
+          description: 无权限（40300）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 资源不存在（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 删除文章
+      tags:
+      - posts
+    get:
+      description: 公开接口；草稿仅作者本人或管理员可见，其他情况按 404 处理。
+      parameters:
+      - description: 文章 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.postResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 资源不存在（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      summary: 获取文章详情
+      tags:
+      - posts
+    put:
+      consumes:
+      - application/json
+      description: 仅作者本人或管理员可更新；title/content/tags 未传则不修改，tags 传空数组表示清空标签。
+      parameters:
+      - description: 文章 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      - description: 更新文章请求体
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.updatePostRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.postResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）或标签超过 5 个（40001）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "403":
+          description: 无权限（40300）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 资源不存在（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 更新文章
+      tags:
+      - posts
+  /api/v1/posts/{id}/comments:
+    get:
+      description: 公开接口，只返回审核通过（approved）的评论，分页信封共六个字段。
+      parameters:
+      - description: 文章 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      - default: 1
+        description: 页码，从 1 开始
+        in: query
+        name: page
+        type: integer
+      - default: 10
+        description: 每页条数
+        in: query
+        name: size
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.pageResponse-handlers_commentResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 文章不存在（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      summary: 评论列表
+      tags:
+      - comments
+    post:
+      consumes:
+      - application/json
+      description: 登录用户对文章发表评论；新评论默认进入 pending 状态，管理员审核通过后公开展示。
+      parameters:
+      - description: 文章 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      - description: 评论请求体
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.commentRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.commentResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 文章不存在（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 创建评论
+      tags:
+      - comments
+  /api/v1/posts/{id}/publish:
+    patch:
+      description: 仅作者本人可将草稿发布为已发布状态。
+      parameters:
+      - description: 文章 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/response.Response'
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "403":
+          description: 无权限（40300）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 资源不存在（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 发布文章
+      tags:
+      - posts
+  /api/v1/posts/hot:
+    get:
+      description: 按浏览量返回已发布文章；limit 缺省 10，小于 1 按 10，大于 50 按 50。
+      parameters:
+      - default: 10
+        description: 返回条数（1–50）
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.hotResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      summary: 热门文章
+      tags:
+      - posts
+  /api/v1/register:
+    post:
+      consumes:
+      - application/json
+      description: 创建账号并发送邮箱验证邮件；完成验证后才能登录。用户名 3–50 字符，密码 6–72 字节。
+      parameters:
+      - description: 注册请求体
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.registerRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.ProfileResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "409":
+          description: 用户名或邮箱已被注册（40900）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      summary: 注册新用户
+      tags:
+      - auth
+  /api/v1/tags:
+    get:
+      description: 公开接口；返回全部标签及已发布文章数，按文章数降序、标签名升序，不分页。
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.tagListResponse'
+              type: object
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      summary: 标签列表
+      tags:
+      - tags
+  /api/v1/uploads/{id}/complete:
+    post:
+      description: 校验对象是否存在、类型与大小是否符合声明，并把文件状态更新为 ready。
+      parameters:
+      - description: 文件 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.completeResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 文件不存在或已失效（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "409":
+          description: 文件状态已变化（40900）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "413":
+          description: 文件超过大小限制（41300）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "415":
+          description: 文件类型与声明不一致（41500）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "503":
+          description: 上传功能暂不可用（50301）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 确认上传完成
+      tags:
+      - uploads
+  /api/v1/uploads/presign:
+    post:
+      consumes:
+      - application/json
+      description: 返回 R2 预签名 POST 上传地址；按用途（avatar/attachment）校验大小与类型，按用户限流。
+      parameters:
+      - description: 预签名请求体
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.presignRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.presignResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "413":
+          description: 文件超过大小限制（41300）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "415":
+          description: 不支持的文件类型（41500）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "429":
+          description: 上传配额已用完或触发限流（42900）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "503":
+          description: 上传功能暂不可用（50301）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 申请上传预签名
+      tags:
+      - uploads
+  /api/v1/users/me:
+    get:
+      description: '返回当前登录用户的八字段资料，响应带 Cache-Control: no-store。'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.ProfileResponse'
+              type: object
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 用户不存在（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 获取当前用户资料
+      tags:
+      - users
+    put:
+      consumes:
+      - application/json
+      description: nickname 与 avatar_file_id 都可选、可同时传；上传功能关闭时绑定头像返回 503。
+      parameters:
+      - description: 更新资料请求体
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.UpdateProfileRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.ProfileResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）或头像文件状态不对（40001）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "403":
+          description: 无权限（40300）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 用户不存在（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "503":
+          description: 上传功能暂不可用（50301）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 更新当前用户资料
+      tags:
+      - users
+  /api/v1/users/me/avatar:
+    delete:
+      description: 没有头像时也返回 200（幂等）；头像文件正在使用或转码中返回 409。
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.ProfileResponse'
+              type: object
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 用户不存在（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "409":
+          description: 文件正在使用或转码中（40900）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 解绑当前用户头像
+      tags:
+      - users
+  /api/v1/users/me/password:
+    put:
+      consumes:
+      - application/json
+      description: 成功后递增 token_version，所有旧 token（包括当前 token）立即失效，需要重新登录。
+      parameters:
+      - description: 修改密码请求体
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.ChangePasswordRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/response.Response'
+        "400":
+          description: 参数不合法（40000）或旧密码不正确（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 修改密码
+      tags:
+      - users
+  /api/v1/users/me/posts:
+    get:
+      description: 返回当前登录用户的全部文章（含草稿），分页信封共六个字段。
+      parameters:
+      - default: 1
+        description: 页码，从 1 开始
+        in: query
+        name: page
+        type: integer
+      - default: 10
+        description: 每页条数
+        in: query
+        name: size
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.pageResponse-handlers_postSummaryResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 我的文章列表
+      tags:
+      - posts
+  /api/v1/users/me/posts/{id}:
+    get:
+      description: 仅返回当前登录用户自己的文章（含草稿）；他人文章按 404 处理。
+      parameters:
+      - description: 文章 ID
+        in: path
+        minimum: 1
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.postResponse'
+              type: object
+        "400":
+          description: 参数不合法（40000）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "401":
+          description: 未登录或 token 失效（40100）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "404":
+          description: 资源不存在（40400）
+          schema:
+            $ref: '#/definitions/response.Response'
+        "500":
+          description: 服务器内部错误（50000）
+          schema:
+            $ref: '#/definitions/response.Response'
+      security:
+      - Bearer: []
+      summary: 获取我的文章详情
+      tags:
+      - posts
+  /healthz:
+    get:
+      description: 检查数据库连通性；免鉴权、不限流，不在 /api/v1 下。
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.healthResponse'
+              type: object
+        "503":
+          description: 数据库不可用（50301）
+          schema:
+            $ref: '#/definitions/response.Response'
+      summary: 健康检查
+      tags:
+      - health
+securityDefinitions:
+  Bearer:
+    description: 填写 "Bearer <token>"，token 来自 POST /api/v1/login。
+    in: header
+    name: Authorization
+    type: apiKey
+swagger: "2.0"

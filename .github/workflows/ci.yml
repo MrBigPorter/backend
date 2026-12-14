@@ -40,6 +40,13 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      # swag 版本由 go.mod 的 tool 项钉死，与本地 make swagger 完全一致。
+      - name: swagger docs up to date
+        run: |
+          make swagger
+          git diff --exit-code -- docs/swagger
+          test -z "$(git status --porcelain -- docs/swagger)"
+
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9.3.0
         with:

@@ -35,7 +35,20 @@ func (h *PostHandler) PostRoutes(public, protected *gin.RouterGroup) {
 	public.GET("/posts", h.List)
 }
 
-// 创建文章，*gin.Context：一次请求的上下文对象
+// Create 处理 POST /api/v1/posts。
+//
+// @Summary 创建文章
+// @Description 登录用户创建文章；status 缺省为草稿（draft），可选可选标签（最多 5 个）。管理员可为他人文章创建但归属当前登录用户。
+// @Tags posts
+// @Security Bearer
+// @Accept json
+// @Produce json
+// @Param request body createPostRequest true "创建文章请求体"
+// @Success 201 {object} response.Response{data=postResponse}
+// @Failure 400 {object} response.Response "参数不合法（40000）或状态不合法/标签超过 5 个（40001）"
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/posts [post]
 func (h *PostHandler) Create(c *gin.Context) {
 	//检验参数 req
 	var req createPostRequest
@@ -76,7 +89,18 @@ func (h *PostHandler) Create(c *gin.Context) {
 	response.Created(c, toPostResponse(post))
 }
 
-// 获取文章详情
+// Get 处理 GET /api/v1/posts/{id}。
+//
+// @Summary 获取文章详情
+// @Description 公开接口；草稿仅作者本人或管理员可见，其他情况按 404 处理。
+// @Tags posts
+// @Produce json
+// @Param id path int true "文章 ID" minimum(1)
+// @Success 200 {object} response.Response{data=postResponse}
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 404 {object} response.Response "资源不存在（40400）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/posts/{id} [get]
 func (h *PostHandler) Get(c *gin.Context) {
 	//检查参数合法性,strconv.Atoi自动转换10进制
 	id, err := strconv.Atoi(c.Param("id"))
@@ -102,7 +126,20 @@ func (h *PostHandler) Get(c *gin.Context) {
 	response.Ok(c, toPostResponse(post))
 }
 
-// 获取列表
+// List 处理 GET /api/v1/posts。
+//
+// @Summary 文章列表
+// @Description 公开接口，只返回已发布文章；支持关键字 q 与标签 tag 过滤，分页信封共六个字段。
+// @Tags posts
+// @Produce json
+// @Param page query int false "页码，从 1 开始" default(1)
+// @Param size query int false "每页条数" default(10)
+// @Param q query string false "标题/内容关键字"
+// @Param tag query string false "标签名"
+// @Success 200 {object} response.Response{data=pageResponse[postSummaryResponse]}
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/posts [get]
 func (h *PostHandler) List(c *gin.Context) {
 	// 1. 先解析 page/size；非法直接 400，不碰数据库
 	params, err := parsePage(c)
@@ -132,7 +169,23 @@ func (h *PostHandler) List(c *gin.Context) {
 	}))
 }
 
-// 更新文章
+// Update 处理 PUT /api/v1/posts/{id}。
+//
+// @Summary 更新文章
+// @Description 仅作者本人或管理员可更新；title/content/tags 未传则不修改，tags 传空数组表示清空标签。
+// @Tags posts
+// @Security Bearer
+// @Accept json
+// @Produce json
+// @Param id path int true "文章 ID" minimum(1)
+// @Param request body updatePostRequest true "更新文章请求体"
+// @Success 200 {object} response.Response{data=postResponse}
+// @Failure 400 {object} response.Response "参数不合法（40000）或标签超过 5 个（40001）"
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 403 {object} response.Response "无权限（40300）"
+// @Failure 404 {object} response.Response "资源不存在（40400）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/posts/{id} [put]
 func (h *PostHandler) Update(c *gin.Context) {
 	//1.从body拿到参数，检验->参数不合法
 	var req updatePostRequest
@@ -183,7 +236,21 @@ func (h *PostHandler) Update(c *gin.Context) {
 	response.Ok(c, toPostResponse(post))
 }
 
-// delete 文章
+// Delete 处理 DELETE /api/v1/posts/{id}。
+//
+// @Summary 删除文章
+// @Description 仅作者本人或管理员可删除；删除后文章不可见。
+// @Tags posts
+// @Security Bearer
+// @Produce json
+// @Param id path int true "文章 ID" minimum(1)
+// @Success 200 {object} response.Response
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 403 {object} response.Response "无权限（40300）"
+// @Failure 404 {object} response.Response "资源不存在（40400）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/posts/{id} [delete]
 func (h *PostHandler) Delete(c *gin.Context) {
 	// c.Param("id") 拿到ID
 	id, err := strconv.Atoi(c.Param("id"))
@@ -216,7 +283,21 @@ func (h *PostHandler) Delete(c *gin.Context) {
 	response.Ok(c, nil)
 }
 
-// Publish 文章
+// Publish 处理 PATCH /api/v1/posts/{id}/publish。
+//
+// @Summary 发布文章
+// @Description 仅作者本人可将草稿发布为已发布状态。
+// @Tags posts
+// @Security Bearer
+// @Produce json
+// @Param id path int true "文章 ID" minimum(1)
+// @Success 200 {object} response.Response
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 403 {object} response.Response "无权限（40300）"
+// @Failure 404 {object} response.Response "资源不存在（40400）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/posts/{id}/publish [patch]
 func (h *PostHandler) Publish(c *gin.Context) {
 	//校验postID
 	id, ok := pathID(c)
@@ -245,7 +326,20 @@ func (h *PostHandler) Publish(c *gin.Context) {
 	response.Ok(c, nil)
 }
 
-// ListMine自己的文章列
+// ListMine 处理 GET /api/v1/users/me/posts。
+//
+// @Summary 我的文章列表
+// @Description 返回当前登录用户的全部文章（含草稿），分页信封共六个字段。
+// @Tags posts
+// @Security Bearer
+// @Produce json
+// @Param page query int false "页码，从 1 开始" default(1)
+// @Param size query int false "每页条数" default(10)
+// @Success 200 {object} response.Response{data=pageResponse[postSummaryResponse]}
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/users/me/posts [get]
 func (h *PostHandler) ListMine(c *gin.Context) {
 	// 1. 登录用户（中间件已拦 401，这里保持原样兜底）
 	userID, ok := currentUserID(c)
@@ -274,7 +368,20 @@ func (h *PostHandler) ListMine(c *gin.Context) {
 	}))
 }
 
-// GetMine自己的某一篇文章
+// GetMine 处理 GET /api/v1/users/me/posts/{id}。
+//
+// @Summary 获取我的文章详情
+// @Description 仅返回当前登录用户自己的文章（含草稿）；他人文章按 404 处理。
+// @Tags posts
+// @Security Bearer
+// @Produce json
+// @Param id path int true "文章 ID" minimum(1)
+// @Success 200 {object} response.Response{data=postResponse}
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 404 {object} response.Response "资源不存在（40400）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/users/me/posts/{id} [get]
 func (h *PostHandler) GetMine(c *gin.Context) {
 	//获取ID
 	id, ok := pathID(c)
@@ -299,7 +406,17 @@ func (h *PostHandler) GetMine(c *gin.Context) {
 	response.Ok(c, toPostResponse(post))
 }
 
-// 热门文章
+// Hot 处理 GET /api/v1/posts/hot。
+//
+// @Summary 热门文章
+// @Description 按浏览量返回已发布文章；limit 缺省 10，小于 1 按 10，大于 50 按 50。
+// @Tags posts
+// @Produce json
+// @Param limit query int false "返回条数（1–50）" default(10)
+// @Success 200 {object} response.Response{data=hotResponse}
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/posts/hot [get]
 func (h *PostHandler) Hot(c *gin.Context) {
 	limit, err := parseLimit(c)
 	if err != nil {

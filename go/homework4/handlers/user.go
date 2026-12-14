@@ -35,6 +35,17 @@ func (h *UserHandler) UserRoutes(protected *gin.RouterGroup) {
 
 // GetProfile 处理 GET /api/v1/users/me。
 // 响应恰好八个字段；这是个人信息，显式禁止中间层缓存。
+//
+// @Summary 获取当前用户资料
+// @Description 返回当前登录用户的八字段资料，响应带 Cache-Control: no-store。
+// @Tags users
+// @Security Bearer
+// @Produce json
+// @Success 200 {object} response.Response{data=ProfileResponse}
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 404 {object} response.Response "用户不存在（40400）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/users/me [get]
 func (h *UserHandler) GetProfile(c *gin.Context) {
 	userID, ok := currentUserID(c)
 	if !ok {
@@ -58,6 +69,22 @@ func (h *UserHandler) GetProfile(c *gin.Context) {
 
 // UpdateProfile 处理 PUT /api/v1/users/me。
 // 昵称和头像都可选、可同时传；格式校验在 service，成功后返回更新后的完整资料。
+//
+// @Summary 更新当前用户资料
+// @Description nickname 与 avatar_file_id 都可选、可同时传；上传功能关闭时绑定头像返回 503。
+// @Tags users
+// @Security Bearer
+// @Accept json
+// @Produce json
+// @Param request body UpdateProfileRequest true "更新资料请求体"
+// @Success 200 {object} response.Response{data=ProfileResponse}
+// @Failure 400 {object} response.Response "参数不合法（40000）或头像文件状态不对（40001）"
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 403 {object} response.Response "无权限（40300）"
+// @Failure 404 {object} response.Response "用户不存在（40400）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Failure 503 {object} response.Response "上传功能暂不可用（50301）"
+// @Router /api/v1/users/me [put]
 func (h *UserHandler) UpdateProfile(c *gin.Context) {
 	var req UpdateProfileRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -103,6 +130,18 @@ func (h *UserHandler) UpdateProfile(c *gin.Context) {
 
 // DeleteAvatar 处理 DELETE /api/v1/users/me/avatar。
 // 没有头像时也返回 200（幂等）；成功返回解绑后的完整资料。
+//
+// @Summary 解绑当前用户头像
+// @Description 没有头像时也返回 200（幂等）；头像文件正在使用或转码中返回 409。
+// @Tags users
+// @Security Bearer
+// @Produce json
+// @Success 200 {object} response.Response{data=ProfileResponse}
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 404 {object} response.Response "用户不存在（40400）"
+// @Failure 409 {object} response.Response "文件正在使用或转码中（40900）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/users/me/avatar [delete]
 func (h *UserHandler) DeleteAvatar(c *gin.Context) {
 	userID, ok := currentUserID(c)
 	if !ok {
@@ -128,6 +167,19 @@ func (h *UserHandler) DeleteAvatar(c *gin.Context) {
 
 // ChangePassword 处理 PUT /api/v1/users/me/password。
 // 成功后 service 已递增 token_version，所有旧 token（包括当前 token）立即失效。
+//
+// @Summary 修改密码
+// @Description 成功后递增 token_version，所有旧 token（包括当前 token）立即失效，需要重新登录。
+// @Tags users
+// @Security Bearer
+// @Accept json
+// @Produce json
+// @Param request body ChangePasswordRequest true "修改密码请求体"
+// @Success 200 {object} response.Response
+// @Failure 400 {object} response.Response "参数不合法（40000）或旧密码不正确（40000）"
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/users/me/password [put]
 func (h *UserHandler) ChangePassword(c *gin.Context) {
 	var req ChangePasswordRequest
 	if err := c.ShouldBindJSON(&req); err != nil {

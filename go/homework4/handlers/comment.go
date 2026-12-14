@@ -31,7 +31,22 @@ func (h *CommentHandler) CommentRoutes(public, protected, admin *gin.RouterGroup
 	admin.PATCH("/comments/:id/status", h.Review)
 }
 
-// Create 创建评论
+// Create 处理 POST /api/v1/posts/{id}/comments。
+//
+// @Summary 创建评论
+// @Description 登录用户对文章发表评论；新评论默认进入 pending 状态，管理员审核通过后公开展示。
+// @Tags comments
+// @Security Bearer
+// @Accept json
+// @Produce json
+// @Param id path int true "文章 ID" minimum(1)
+// @Param request body commentRequest true "评论请求体"
+// @Success 201 {object} response.Response{data=commentResponse}
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 404 {object} response.Response "文章不存在（40400）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/posts/{id}/comments [post]
 func (h *CommentHandler) Create(c *gin.Context) {
 	//取得ID->校验ID
 	id, err := strconv.Atoi(c.Param("id"))
@@ -70,7 +85,20 @@ func (h *CommentHandler) Create(c *gin.Context) {
 	response.Created(c, toCommentResponse(*comment))
 }
 
-// 获取评论列表
+// List 处理 GET /api/v1/posts/{id}/comments。
+//
+// @Summary 评论列表
+// @Description 公开接口，只返回审核通过（approved）的评论，分页信封共六个字段。
+// @Tags comments
+// @Produce json
+// @Param id path int true "文章 ID" minimum(1)
+// @Param page query int false "页码，从 1 开始" default(1)
+// @Param size query int false "每页条数" default(10)
+// @Success 200 {object} response.Response{data=pageResponse[commentResponse]}
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 404 {object} response.Response "文章不存在（40400）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/posts/{id}/comments [get]
 func (h *CommentHandler) List(c *gin.Context) {
 	// 获取文章ID -> c.param("id") -> strconv.Atoi -> uint
 	id, err := strconv.Atoi(c.Param("id"))
@@ -104,7 +132,21 @@ func (h *CommentHandler) List(c *gin.Context) {
 	}))
 }
 
-// 删除评论
+// Delete 处理 DELETE /api/v1/comments/{id}。
+//
+// @Summary 删除评论
+// @Description 仅评论作者本人或管理员可删除。
+// @Tags comments
+// @Security Bearer
+// @Produce json
+// @Param id path int true "评论 ID" minimum(1)
+// @Success 200 {object} response.Response
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 403 {object} response.Response "无权限删除该评论（40300）"
+// @Failure 404 {object} response.Response "评论不存在（40400）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/comments/{id} [delete]
 func (h *CommentHandler) Delete(c *gin.Context) {
 	// 获取评论ID -> c.param("id") -> strconv.Atoi -> uint
 	id, err := strconv.Atoi(c.Param("id"))
@@ -139,6 +181,20 @@ func (h *CommentHandler) Delete(c *gin.Context) {
 
 // ListPending 返回待审核评论队列（仅管理员）。
 // 复用评论列表的六字段信封与九字段 DTO。
+//
+// @Summary 待审核评论列表（管理员）
+// @Description 需要 admin 角色；返回 pending 状态评论的分页列表。
+// @Tags admin
+// @Security Bearer
+// @Produce json
+// @Param page query int false "页码，从 1 开始" default(1)
+// @Param size query int false "每页条数" default(10)
+// @Success 200 {object} response.Response{data=pageResponse[commentResponse]}
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 403 {object} response.Response "无权限（40300）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/admin/comments/pending [get]
 func (h *CommentHandler) ListPending(c *gin.Context) {
 	// 分页参数：非法直接 400，不查库
 	params, err := parsePage(c)
@@ -161,6 +217,23 @@ func (h *CommentHandler) ListPending(c *gin.Context) {
 }
 
 // Review 审核评论（仅管理员）：approved 通过、rejected 拒绝。
+//
+// @Summary 审核评论（管理员）
+// @Description 需要 admin 角色；只接受 approved 或 rejected，已审核过的评论返回 409。
+// @Tags admin
+// @Security Bearer
+// @Accept json
+// @Produce json
+// @Param id path int true "评论 ID" minimum(1)
+// @Param request body commentReviewRequest true "审核请求体"
+// @Success 200 {object} response.Response{data=commentResponse}
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 401 {object} response.Response "未登录或 token 失效（40100）"
+// @Failure 403 {object} response.Response "无权限（40300）"
+// @Failure 404 {object} response.Response "评论不存在（40400）"
+// @Failure 409 {object} response.Response "评论已审核（40900）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/admin/comments/{id}/status [patch]
 func (h *CommentHandler) Review(c *gin.Context) {
 	// 评论 ID 非法时不查库
 	id, err := strconv.Atoi(c.Param("id"))

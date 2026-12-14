@@ -22,6 +22,20 @@ func (h *HealthHandler) HealthRoutes(r *gin.Engine) {
 	r.GET("/healthz", h.Health) // 根路径，不在 /api/v1
 }
 
+// healthResponse 是 GET /healthz 的 data，仅用于文档展示。
+type healthResponse struct {
+	Status string `json:"status" example:"ok"` // 固定为 ok
+}
+
+// Health 处理 GET /healthz。
+//
+// @Summary 健康检查
+// @Description 检查数据库连通性；免鉴权、不限流，不在 /api/v1 下。
+// @Tags health
+// @Produce json
+// @Success 200 {object} response.Response{data=healthResponse}
+// @Failure 503 {object} response.Response "数据库不可用（50301）"
+// @Router /healthz [get]
 func (h *HealthHandler) Health(c *gin.Context) {
 	// 1. 继承请求 ctx：客户端断开也会取消
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)

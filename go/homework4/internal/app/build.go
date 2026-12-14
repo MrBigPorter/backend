@@ -211,6 +211,9 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 		// 队列经 router 传给 AccessLog：2xx/4xx 入队异步写，
 		// 5xx（含 panic 转 500）仍由请求线程同步写，不经过队列。
 		router.WithLogQueue(logQueue),
+		router.WithTrustedProxies(cfg.TrustedProxyList()),
+		router.WithSwagger(cfg.SwaggerEnabled),
+		router.WithCORS(cfg.CORSAllowedOriginList()),
 	}
 	// 限流只挂在公开读接口与登录/注册；受保护写接口不受影响。
 	if d.rateLimiter != nil {

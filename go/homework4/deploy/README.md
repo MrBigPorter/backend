@@ -133,8 +133,10 @@ rsync 同步 `deploy/` → 备份 → 检查迁移是否 dirty → `migrate up` 
 
 ## 7. 上线前别忘了
 
-- `router/router.go` 仍是 `SetTrustedProxies(nil)`；接 Caddy 后所有请求来源都是代理 IP，
-  全站会共享一个限流桶。上线前必须加 `TRUSTED_PROXIES`。
+- 可信代理：`compose.prod.yml` 已给 api 注入 `TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32}`，
+  对应宿主机 Caddy 反代到 `127.0.0.1:8080` 的场景；改反代地址或 Docker 网桥来源时，
+  在 `deploy/.env` 覆盖 `TRUSTED_PROXIES`（逗号分隔 IP/CIDR，只填真实反代网段）。
+  不配置或填错会让 `ClientIP()` 取到代理 IP，全站共用限流桶、访问日志变成代理地址。
 - Docker published port 会绕过 ufw，必须靠 `127.0.0.1:` 绑定，云安全组兜底。
 - 单机备份防不了主机丢失；备份要复制到 VPS 之外，并定期做恢复演练。
 - 单 app 容器 recreate 会有秒级停机；零停机要双副本 + Caddy 负载均衡，首版不做。

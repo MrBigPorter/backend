@@ -35,6 +35,18 @@ func (h *AuthHandler) AuthRoutes(rg *gin.RouterGroup) {
 
 // Register 处理 POST /api/v1/register。
 // 流程：绑定并校验请求体 → 调 service → 把哨兵错误映射成 HTTP 状态码。
+//
+// @Summary 注册新用户
+// @Description 创建账号并发送邮箱验证邮件；完成验证后才能登录。用户名 3–50 字符，密码 6–72 字节。
+// @Tags auth
+// @Accept json
+// @Produce json
+// @Param request body registerRequest true "注册请求体"
+// @Success 201 {object} response.Response{data=ProfileResponse}
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 409 {object} response.Response "用户名或邮箱已被注册（40900）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/register [post]
 func (h *AuthHandler) Register(c *gin.Context) {
 	// 1. 绑定 JSON。缺字段、类型不对、不是合法 JSON 都会在这里失败。
 	var req registerRequest
@@ -71,6 +83,19 @@ func (h *AuthHandler) Register(c *gin.Context) {
 // Login 处理 POST /api/v1/login。
 // 流程：绑定 account/password → 调 service → 把哨兵错误映射成 400/401/500。
 // 失败文案统一为“用户名或密码错误”，不区分账号不存在和密码错误。
+//
+// @Summary 登录
+// @Description account 可填用户名或邮箱；成功返回 JWT 与当前用户资料，响应带 Cache-Control: no-store。
+// @Tags auth
+// @Accept json
+// @Produce json
+// @Param request body loginRequest true "登录请求体"
+// @Success 200 {object} response.Response{data=loginResponse}
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 401 {object} response.Response "用户名或密码错误（40100）"
+// @Failure 403 {object} response.Response "邮箱未验证（40301）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/login [post]
 func (h *AuthHandler) Login(c *gin.Context) {
 	// 1. 绑定 JSON。缺字段、非法 JSON 都返回 400，与 service 的输入校验共用同一文案。
 	var req loginRequest
@@ -108,6 +133,17 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	response.Ok(c, toLoginResponse(result.Token, result.User))
 }
 
+// VerifyEmail 处理 GET /api/v1/auth/verify-email。
+//
+// @Summary 验证邮箱
+// @Description token 来自验证邮件链接；无效或过期统一返回 400。
+// @Tags auth
+// @Produce json
+// @Param token query string true "邮件中的验证 token"
+// @Success 200 {object} response.Response
+// @Failure 400 {object} response.Response "验证链接无效或已过期（40000）"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/auth/verify-email [get]
 func (h *AuthHandler) VerifyEmail(c *gin.Context) {
 	//校验参数query
 	token := strings.TrimSpace(c.Query("token"))
@@ -128,6 +164,20 @@ func (h *AuthHandler) VerifyEmail(c *gin.Context) {
 	response.Ok(c, nil)
 }
 
+// ResendVerification 处理 POST /api/v1/auth/resend-verification。
+//
+// @Summary 重发验证邮件
+// @Description 必须同时提供邮箱和密码，防止凭邮箱替他人刷信；同一用户 60 秒内最多成功触发一次。
+// @Tags auth
+// @Accept json
+// @Produce json
+// @Param request body resendVerificationRequest true "重发验证邮件请求体"
+// @Success 200 {object} response.Response
+// @Failure 400 {object} response.Response "参数不合法（40000）"
+// @Failure 401 {object} response.Response "用户名或密码错误（40100）"
+// @Failure 429 {object} response.Response "操作过于频繁（42900），带 Retry-After: 60"
+// @Failure 500 {object} response.Response "服务器内部错误（50000）"
+// @Router /api/v1/auth/resend-verification [post]
 func (h *AuthHandler) ResendVerification(c *gin.Context) {
 	var req resendVerificationRequest
 	if err := c.ShouldBindJSON(&req); err != nil {

@@ -527,8 +527,16 @@ head -c 1024 /tmp/sample-h264.mp4 > /tmp/truncated.mp4
 ### 迭代 6 — 生产化
 
 - 全量回归：迭代 0–5 所有用例
+- 6a 接口生产化：
+  - Swagger 文档与路由：`TestSwaggerDocCoversRegisteredRoutes` 解析 `blog/docs/swagger` 注册的生成文档，与 Gin 实际注册的 `METHOD path` 集合互查，漏记或多记都会失败；测试用真实 handler 构造函数（service 传 nil，只取路由表）且不注册 `/swagger/*any`。
+  - Swagger 示例安全：`TestSwaggerDocNoSensitiveExamples` 扫描全部 `example`/`default` 值，禁止 JWT 形态（`eyJ`）、仓库密钥片段与非 `example.com` 邮箱，并检查响应模型不含 `password`、`password_hash`、`token_version`。
+  - Swagger 注解完整性：`TestSwaggerDocOperationsComplete` 要求每个操作都有 `@Summary`、`@Tags`、2xx/3xx 成功响应；路径里的每个 `{param}` 都必须在 `parameters` 中声明且 `required`；`/api/v1/admin/` 下的操作必须带 `@Security Bearer`。这样「路由有了但注解漏项」也会失败，而不只是路径缺失。
+  - Swagger 开关：`TestRouterSwaggerEnabledServesUIAndDoc`（开启后 `/swagger/index.html` 为 HTML、`/swagger/doc.json` 含代表性路径）、`TestRouterSwaggerDisabledReturns404`（默认与显式关闭都返回 404/`40400`）。
+  - 文档生成物口径：`docs/swagger/` 是提交进仓库的生成物，只能由 `make swagger`（`go tool swag init -g main.go -o docs/swagger --parseInternal`）产生，不得手改；改了注解必须重新生成并一起提交。swag 版本由 `go.mod` 的 `tool` 项钉死；CI 的 lint job 会执行 `make swagger` 后检查 `git diff --exit-code -- docs/swagger` 与 `git status --porcelain -- docs/swagger` 为空。
+  - 归属包：以上五个测试都在 `router` 包（`router/swagger_test.go`，外部测试包 `router_test`），因为需要同时访问真实路由表与 gin-swagger 路由。
+  - 可信代理：`TestRouterTrustedProxiesDefaultIgnoresForwardedFor`（未配置/空列表/非法列表回退）、`TestRouterTrustedProxiesConfiguredUsesForwardedFor`（回环 CIDR、单 IP、多级 XFF、X-Real-IP）、`TestRouterTrustedProxiesRejectsUntrustedSource` 均在 `router` 包（`router/router_test.go`），通过 `/api/v1/client-ip` 回显 `ClientIP()` 并设置不同 `RemoteAddr` 验证。
+  - CORS：`middleware/cors_test.go` 覆盖允许来源预检 204 与头齐全（`TestCORSAllowListPreflight`）、预检不触发鉴权（`TestCORSPreflightSkipsAuth`）、不允许来源无 CORS 头（`TestCORSDisallowedOriginNoHeaders`）、无凭据头（`TestCORSNoCredentialsHeader`）、空允许列表不启用（`TestCORSDisabledWhenEmpty`）、50 并发预检无竞争（`TestCORSConcurrentPreflightIsStateless`，需 `-race`）；`router/cors_test.go` 的 `TestRouterCORSPreflightBypassesAuthAndRateLimit` 验证真实路由上预检不消耗限流桶、不触发 401。
 - 指标：请求后 `/metrics` 增长
-- Swagger：`swag init` 无错，UI 可访问
 - CI：`go test -race` + golangci-lint 通过
 - 覆盖率：service ≥ 70%
 - 发布演练：迁移后跑旧版本接口用例，验证向后兼容
@@ -637,7 +645,7 @@ engine.ServeHTTP(w, req)
 
 1. **测试文件存在**：新增包必须有 `*_test.go`；只加实现不加测试不算完成。
 2. **包级门禁通过**：`make check-tests`（需要 `TEST_DATABASE_URL`）
-   - 每个 `go list ./...` 包都有测试；`blog/smoke` 例外，它只有 `//go:build smoke`；
+   - 每个 `go list ./...` 包都有测试；`blog/smoke`（只有 `//go:build smoke`）与 `blog/docs/swagger`（swag 生成物，由 `router/swagger_test.go` 间接覆盖）例外；
    - 没有 `[no test files]`，没有 `0.0%` 覆盖率；
    - `blog/service` ≥ 70%（当前 85.9%）；
    - 测试本身是否通过由 `make test` 负责，本门禁只回答「有没有测试」。

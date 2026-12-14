@@ -28,6 +28,20 @@
 
 **健康检查**：`GET /healthz`，不在 `/api/v1` 下，免鉴权。数据库可连接返回 200；不可用返回 503/`50301`。
 
+**API 文档（Swagger）**：非生产环境默认开启，访问 `/swagger/index.html` 查看交互式文档，`/swagger/doc.json` 返回 OpenAPI JSON。开关为配置项 `swagger_enabled`（环境变量 `SWAGGER_ENABLED`）：dev/test 默认 `true`，prod 默认 `false`（生产默认不暴露管理端接口说明，需要时显式打开）；关闭时这两个路径按未知路由返回 404/`40400`。文档内容由 `handlers/*` 与 DTO 上的 swag 注解生成，执行 `make swagger` 更新到 `docs/swagger/`；生成物提交进仓库，请勿手改。
+
+**跨域（CORS）**：默认关闭。配置 `cors_allowed_origins`（环境变量 `CORS_ALLOWED_ORIGINS`，逗号分隔的完整 origin）后，只对列表内 origin 精确匹配返回 `Access-Control-Allow-Origin: <origin>`、`Vary: Origin`、`Access-Control-Expose-Headers: X-Request-ID`；允许 `Authorization`、`Content-Type`、`X-Request-ID`、`Range`，不启用 `Access-Control-Allow-Credentials`。预检 `OPTIONS` 在鉴权与限流之前直接 204；不在列表的 origin 不发 CORS 头，普通请求照常处理。
+
+```bash
+curl -i -X OPTIONS http://127.0.0.1:8080/api/v1/posts \
+  -H 'Origin: https://app.example.com' \
+  -H 'Access-Control-Request-Method: POST'
+# HTTP/1.1 204 No Content
+# Access-Control-Allow-Origin: https://app.example.com
+# Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS
+# Access-Control-Allow-Headers: Authorization, Content-Type, X-Request-ID, Range
+```
+
 ## 二、接口清单
 
 | 迭代 | 方法 | 路径 | 认证 | 说明 |

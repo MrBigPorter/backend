@@ -1,4 +1,4 @@
-.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix check-tests check-report verify mutation kafka-up kafka-topics worker outbox-relay mail-worker mailpit
+.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix check-tests check-report verify mutation kafka-up kafka-topics worker outbox-relay mail-worker mailpit swagger
 
 N ?= 1
 V ?= 0
@@ -89,3 +89,7 @@ mail-worker:
 
 mailpit:
 	docker compose up -d mailpit
+
+# 重新生成 Swagger 文档到 docs/swagger/；swag 版本由 go.mod 的 tool 项钉死。
+swagger:
+	go tool swag init -g main.go -o docs/swagger --parseInternal

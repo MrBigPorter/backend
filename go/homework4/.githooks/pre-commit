@@ -1,6 +1,16 @@
 #!/bin/sh
-# pre-commit：检查本次提交涉及的 OpenSpec 变更测试矩阵，并做包级测试静态检查。
+# pre-commit：
+# 1. 改了 swag 注解来源文件时自动重新生成 docs/swagger 并加入暂存区；
+# 2. 检查本次提交涉及的 OpenSpec 变更测试矩阵，并做包级测试静态检查。
 set -e
 PROJECT_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$PROJECT_ROOT"
+
+if git diff --cached --relative --name-only | grep -qE '^(main\.go|handlers/[^/]+\.go|service/tag\.go|pkg/response/response\.go)$'; then
+    echo "pre-commit: 检测到注解来源文件改动，重新生成 Swagger 文档..."
+    make swagger
+    git add -A docs/swagger
+fi
+
 "$PROJECT_ROOT/scripts/check-test-matrix.sh" --staged
 exec "$PROJECT_ROOT/scripts/check-package-tests.sh" --static

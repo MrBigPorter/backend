@@ -213,6 +213,130 @@ func TestRouterClientIPIgnoresForwardedHeaders(t *testing.T) {
 	}
 }
 
+// newTestEngineWithOpts 允许额外传入 router.Option，用于验证可信代理等可配置行为。
+func newTestEngineWithOpts(t *testing.T, opts ...router.Option) *gin.Engine {
+	t.Helper()
+
+	old := slog.Default()
+	slog.SetDefault(logger.Discard())
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	gin.SetMode(gin.TestMode)
+	return router.New(router.Handlers{
+		Auth:    stubAuth{},
+		Post:    stubPost{},
+		Comment: stubComment{},
+		User:    stubUser{},
+		Health:  stubHealth{},
+	}, nil, "test-secret", opts...)
+}
+
+// doClientIPRequest 发请求到 /api/v1/client-ip，返回响应的 ClientIP。
+func doClientIPRequest(t *testing.T, engine *gin.Engine, remoteAddr string, headers map[string]string) string {
+	t.Helper()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/client-ip", nil)
+	req.RemoteAddr = remoteAddr
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d，想要 200，body=%s", rec.Code, rec.Body.String())
+	}
+	return rec.Body.String()
+}
+
+// TestRouterTrustedProxiesDefaultIgnoresForwardedFor 验证未配置或空配置时
+// 不信任任何代理，伪造的转发头不改变 ClientIP；非法代理列表也会回退不信任。
+func TestRouterTrustedProxiesDefaultIgnoresForwardedFor(t *testing.T) {
+	cases := []struct {
+		name string
+		opts []router.Option
+	}{
+		{name: "未传选项"},
+		{name: "显式传空列表", opts: []router.Option{router.WithTrustedProxies(nil)}},
+		{name: "非法代理列表回退不信任", opts: []router.Option{router.WithTrustedProxies([]string{"not-an-ip"})}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := newTestEngineWithOpts(t, tc.opts...)
+			got := doClientIPRequest(t, engine, "192.0.2.1:1234", map[string]string{
+				"X-Forwarded-For": "1.2.3.4",
+				"X-Real-IP":       "1.2.3.4",
+			})
+			if got != "192.0.2.1" {
+				t.Fatalf("ClientIP = %q，期望 %q", got, "192.0.2.1")
+			}
+		})
+	}
+}
+
+// TestRouterTrustedProxiesConfiguredUsesForwardedFor 验证来源在可信名单内时
+// 采信 X-Forwarded-For；多级代理时取最右侧的非可信 IP。
+func TestRouterTrustedProxiesConfiguredUsesForwardedFor(t *testing.T) {
+	cases := []struct {
+		name       string
+		proxies    []string
+		remoteAddr string
+		headers    map[string]string
+		want       string
+	}{
+		{
+			name:       "回环 CIDR 采信单跳 XFF",
+			proxies:    []string{"127.0.0.1/32"},
+			remoteAddr: "127.0.0.1:1234",
+			headers:    map[string]string{"X-Forwarded-For": "203.0.113.7"},
+			want:       "203.0.113.7",
+		},
+		{
+			name:       "单个 IP 也视为可信",
+			proxies:    []string{"127.0.0.1"},
+			remoteAddr: "127.0.0.1:1234",
+			headers:    map[string]string{"X-Forwarded-For": "203.0.113.7"},
+			want:       "203.0.113.7",
+		},
+		{
+			name:       "多级 XFF 取最右侧非可信 IP",
+			proxies:    []string{"127.0.0.1/32"},
+			remoteAddr: "127.0.0.1:1234",
+			headers:    map[string]string{"X-Forwarded-For": "6.6.6.6, 203.0.113.7"},
+			want:       "203.0.113.7",
+		},
+		{
+			name:       "X-Real-IP 也可作为来源",
+			proxies:    []string{"127.0.0.1/32"},
+			remoteAddr: "127.0.0.1:1234",
+			headers:    map[string]string{"X-Real-IP": "203.0.113.7"},
+			want:       "203.0.113.7",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := newTestEngineWithOpts(t, router.WithTrustedProxies(tc.proxies))
+			if got := doClientIPRequest(t, engine, tc.remoteAddr, tc.headers); got != tc.want {
+				t.Fatalf("ClientIP = %q，期望 %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRouterTrustedProxiesRejectsUntrustedSource 验证来源不在可信名单内时
+// 即使带了 X-Forwarded-For 也忽略，仍返回 TCP 对端地址。
+func TestRouterTrustedProxiesRejectsUntrustedSource(t *testing.T) {
+	engine := newTestEngineWithOpts(t, router.WithTrustedProxies([]string{"127.0.0.1/32"}))
+	got := doClientIPRequest(t, engine, "192.0.2.1:1234", map[string]string{
+		"X-Forwarded-For": "1.2.3.4",
+		"X-Real-IP":       "1.2.3.4",
+	})
+	if got != "192.0.2.1" {
+		t.Fatalf("ClientIP = %q，期望 %q", got, "192.0.2.1")
+	}
+}
+
 // doRequestFromIP 指定 RemoteAddr，确保不同用例使用不同的限流桶。
 func doRequestFromIP(engine *gin.Engine, method, path, ip string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, nil)

@@ -223,7 +223,7 @@ worker / relay 是独立进程，不随 app 退出：
 | `CONFIG_ENV` | dev / test / prod；决定加载哪个 yaml 与 gin 模式 | 环境变量 |
 | `CONFIG_DIR` | 配置目录，默认 `config` | 环境变量 / ConfigMap |
 
-运行模式与代理边界：`Env=prod` 时 `router.New` 在 `gin.New()` 之前调用 `gin.SetMode(gin.ReleaseMode)`，启动日志不再打印 `[GIN-debug]` 路由表；dev/test 保持 debug。`gin.New()` 之后调用 `SetTrustedProxies(nil)`，默认不信任任何代理，`ClientIP()` 使用 TCP 对端地址，客户端伪造 `X-Forwarded-For` / `X-Real-IP` 不会影响访问日志；接入反向代理后再配置可信 CIDR。
+运行模式与代理边界：`Env=prod` 时 `router.New` 在 `gin.New()` 之前调用 `gin.SetMode(gin.ReleaseMode)`，启动日志不再打印 `[GIN-debug]` 路由表；dev/test 保持 debug。`router.New` 按 `WithTrustedProxies` 传入的 `cfg.TrustedProxyList()` 调用 `SetTrustedProxies`：默认 `trusted_proxies` 为空，等价于 `SetTrustedProxies(nil)`，不信任任何代理，`ClientIP()` 使用 TCP 对端地址，客户端伪造 `X-Forwarded-For` / `X-Real-IP` 不会影响访问日志与限流桶；配置了可信 CIDR 后仅来自这些地址的转发头被采信（设置失败回退为不信任任何代理）。生产 Compose 默认 `TRUSTED_PROXIES=127.0.0.1/32`，对应宿主机 Caddy 反代到 `127.0.0.1:8080`。
 
 原则：配置与镜像分离（12-factor）；密钥不进仓库、不进镜像；不同环境只改配置不改代码。
 
@@ -273,7 +273,7 @@ worker / relay 是独立进程，不随 app 退出：
 ## 四、请求处理链路
 
 ```
-全局（所有请求）：RequestID → AccessLog → Recovery → BodyLimit
+全局（所有请求）：RequestID → AccessLog → Recovery → BodyLimit → CORS
   ├─ public    ：Timeout(3s) → RateLimit(ClientIP) → Handler
   ├─ protected ：Timeout(3s) → Auth → Handler
   ├─ upload    ：Auth → Timeout(30s) → RateLimit(user:<id>) → Handler
@@ -290,7 +290,7 @@ worker / relay 是独立进程，不随 app 退出：
 | BodyLimit | 0 | 全局请求体上限 1MB，超限按 400 处理；上传控制请求是 JSON 或空体，不豁免 |
 | Timeout | 2（3.5 调整） | 不再全局挂载：`public`/`protected` 各 3s（`REQUEST_TIMEOUT`），`upload` 组 30s（`UPLOAD_REQUEST_TIMEOUT`）。超时且未写出时返回 504/`50400`。`context.WithTimeout` 不能把父组 3s 延长，所以上传组必须自己挂、不能继承公开组 |
 | Auth | 0 | 解析 Bearer JWT，校验 `ver`，注入 user_id/username；失效 401，数据库故障 503。挂在 `protected`（文章/评论写接口）与 `upload` 组；上传组先鉴权、再进超时中间件 |
-| CORS | 6（未挂载） | 跨域，规划中 |
+| CORS | 6 | 按配置的完整 origin 精确匹配：命中才回 `Access-Control-Allow-Origin` / `Expose-Headers`，不启用凭据；预检 `OPTIONS` 在鉴权与限流之前直接 204，空列表不发任何 CORS 头 |
 | RateLimit | 3（3.5 扩展） | 公开组按 `ClientIP()` 令牌桶，只覆盖公开读与登录/注册；上传组用独立 `RateLimiter` 实例、按 `user:<id>` 限流（`UPLOAD_RATE_*`）。超限 429/`42900` + `Retry-After`；`OPTIONS` 与 healthz 不消耗令牌，受保护写与上传组互不占用对方的桶 |
 
 HTTP 服务器硬超时（`internal/app/server.go`）：`ReadHeaderTimeout=5s`、`ReadTimeout=10s`、`WriteTimeout=45s`、`IdleTimeout=60s`，优雅关闭等待 35s；后两者从 `config.HTTPWriteTimeout` / `HTTPShutdownTimeout` 读取。配置校验保证 `upload_request_timeout + 5s` 不超过这两个上限（当前实际上限 30s），避免 handler 已超时但响应写不出去或被 Shutdown 截断。

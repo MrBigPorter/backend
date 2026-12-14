@@ -1,21 +1,21 @@
 # 博客后端测试报告（2026-12-14 全量运行）
 
-本报告只记录下面这一次全量自动化运行，所有结果都来自本次执行留下的日志；复现命令见第 7 节。
+本报告只记录下面这一次全量自动化运行，所有结果都来自本次执行留下的日志；复现命令见第 7 节。迭代 6a 的手工冒烟与新增用例见第 18 节。
 
 ## 1. 运行信息
 
 | 项 | 值 |
 |---|---|
-| 运行时间 | 2026-12-14 16:07（UTC+8） |
-| 代码基线 | `4e685f0` + 本次改动（迭代 5 标签系统：迁移 000010、tags/post_tags、事务内 upsert、`?tag=` 筛选、`GET /tags`、DTO 与缓存带标签） |
+| 运行时间 | 2026-12-14 18:06（UTC+8） |
+| 代码基线 | `ce6d7b0` + 本次改动（迭代 6a 接口生产化：Swagger 文档、CORS、可信代理配置化、配置校验与路由测试） |
 | 操作系统 | macOS 26.7.2（arm64） |
 | Go | 1.27.4 |
 | 数据库 | PostgreSQL 18.7，宿主端口 5433 |
 | 测试库 | `blog_test`，迁移版本 10；不使用开发库 `blog` |
 | 全量命令 | `TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' go test -race -count=1 -v ./...` |
-| 冒烟命令 | `SMOKE_BASE_URL=http://127.0.0.1:18081 go test -tags smoke -count=1 -v -run '^TestSmoke$' ./smoke` |
-| 全量日志 | `/tmp/h4-tags-full.log`（不提交） |
-| 冒烟日志 | `/tmp/h4-tags-smoke.log`（不提交） |
+| 冒烟命令 | 手工 curl（开发配置，见 §18.2）；自动化 smoke 见 §4.13 |
+| 全量日志 | `/tmp/h4-6a-full.log`（不提交） |
+| 冒烟日志 | `/tmp/h4-6a-smoke.log` 与 `/tmp/h4-6a-app.log`（不提交） |
 
 第 2–4 节只使用全量与冒烟日志作为执行证据。没有日志支撑的手工操作不写成 PASS。第 8 节的补充实测另有日志，逐项列在对应小节。
 
@@ -26,10 +26,10 @@
 <!-- stats:begin -->
 | 口径 | 数量 |
 |---|---:|
-| 顶层测试 | 715 |
-| 子测试 | 900 |
-| 合计 RUN | 1615 |
-| PASS | 1598 |
+| 顶层测试 | 735 |
+| 子测试 | 940 |
+| 合计 RUN | 1675 |
+| PASS | 1658 |
 | FAIL | 0 |
 | SKIP | 0 |
 
@@ -40,11 +40,12 @@
 | `blog/cmd/migrate` | 2 | ok |
 | `blog/cmd/outbox-relay` | 8 | ok |
 | `blog/cmd/transcode-worker` | 15 | ok |
-| `blog/config` | 22 | ok |
+| `blog/config` | 27 | ok |
 | `blog/db` | 11 | ok |
+| `blog/docs/swagger` | 0 | no test files |
 | `blog/handlers` | 157 | ok |
 | `blog/internal/app` | 26 | ok |
-| `blog/middleware` | 36 | ok |
+| `blog/middleware` | 42 | ok |
 | `blog/migrations` | 12 | ok |
 | `blog/models` | 9 | ok |
 | `blog/pkg/bloom` | 4 | ok |
@@ -62,18 +63,18 @@
 | `blog/pkg/storage` | 7 | ok |
 | `blog/pkg/token` | 5 | ok |
 | `blog/repository` | 113 | ok |
-| `blog/router` | 8 | ok |
+| `blog/router` | 17 | ok |
 | `blog/service` | 190 | ok |
 | `blog/smoke` | 0 | no test files |
 <!-- stats:end -->
 
 说明：
 
-- 本次全量 0 失败：715 个顶层用例 + 900 个子测试，共 1615 次 RUN；日志中 `--- FAIL` 为 0，29 个有测试的包全部 `ok`。
+- 本次全量 0 失败：735 个顶层用例 + 940 个子测试，共 1675 次 RUN；日志中 `--- FAIL` 为 0，30 个包均无失败（28 个有测试的包 `ok`，`blog/smoke` 与 `blog/docs/swagger` 按约定无测试文件）。
 - 统计块的 PASS 是 1598，比 RUN 少 17：这 17 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
 - `blog/smoke` 只在 `smoke` 构建标签下编译，不参与全量。
-- 冒烟是单独一次运行（服务连 `blog_test`，端口 18082）：1 个顶层用例 `TestSmoke` + 12 个子测试，全部 PASS。
-- 本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，普通 `go test` 显示 `[no test files]`，单独运行。`blog` 与 `blog/cmd/migrate` 是入口包，用子进程验证退出码（见 4.7、4.8）。
+- 本轮新增 20 个顶层用例（配置、Swagger、可信代理、CORS），全部在全量日志中 PASS；手工冒烟见 §18.2。
+- 本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，`blog/docs/swagger` 是 swag 生成物，二者由 `check-package-tests.sh` 豁免；Swagger 生成物由 `router/swagger_test.go` 间接覆盖。
 
 ## 3. 失败项
 
@@ -1454,3 +1455,48 @@ Mailpit 实收、SMTP 停机重试、消费端停机补发、10 万行 `EXPLAIN`
 | `TestTagsEndToEnd` | 创建带标签 → 列表/详情/热门返回 → `?tag=` 筛选 → 替换/清空 → 删除后计数变化 | PASS |
 | `TestTagFilterExcludesDraftsAndDeleted` | 草稿与软删文章不进入筛选结果和计数 | PASS |
 | `TestTagResponseNoInternalFields` | 响应不含 `tag_id`/`post_id` 等内部字段 | PASS |
+
+
+## 18. 迭代 6a 接口生产化（2026-12-14 18:06）
+
+### 18.1 新增自动化用例
+
+全量日志 `/tmp/h4-6a-full.log` 中以下 20 个顶层用例全部 PASS。
+
+| 用例 ID | 场景 | 自动化用例 | 本次实际 |
+|---|---|---|---|
+| TC-6A-001 | CORS origin 列表拆分与去重 | `TestCORSAllowedOriginList` | PASS |
+| TC-6A-002 | CORS origin 格式校验拒绝 `*`/路径/尾斜杠 | `TestValidateCORSRejectsInvalidOrigins` | PASS |
+| TC-6A-003 | 可信代理列表拆分 | `TestTrustedProxyList` | PASS |
+| TC-6A-004 | 可信代理 IP/CIDR 校验 | `TestValidateTrustedProxies` | PASS |
+| TC-6A-005 | Swagger 开关默认值与环境覆盖 | `TestLoadSwaggerEnabledDefaults` | PASS |
+| TC-6A-006 | 生成文档与 Gin 注册路由一致 | `TestSwaggerDocCoversRegisteredRoutes` | PASS |
+| TC-6A-007 | 每个操作注解完整（摘要/分组/成功响应/路径参数/admin 安全） | `TestSwaggerDocOperationsComplete` | PASS |
+| TC-6A-008 | 文档示例无密钥、JWT、真实邮箱与密码字段 | `TestSwaggerDocNoSensitiveExamples` | PASS |
+| TC-6A-009 | Swagger 开启时 UI 与 doc.json 可访问 | `TestRouterSwaggerEnabledServesUIAndDoc` | PASS |
+| TC-6A-010 | Swagger 默认/显式关闭返回 404 | `TestRouterSwaggerDisabledReturns404` | PASS |
+| TC-6A-011 | 未配置可信代理时忽略伪造转发头 | `TestRouterTrustedProxiesDefaultIgnoresForwardedFor` | PASS |
+| TC-6A-012 | 可信来源采信 XFF / X-Real-IP，多级取最右非可信 | `TestRouterTrustedProxiesConfiguredUsesForwardedFor` | PASS |
+| TC-6A-013 | 非可信来源忽略转发头 | `TestRouterTrustedProxiesRejectsUntrustedSource` | PASS |
+| TC-6A-014 | 允许来源预检 204 且头齐全 | `TestCORSAllowListPreflight` | PASS |
+| TC-6A-015 | 预检不进入鉴权中间件 | `TestCORSPreflightSkipsAuth` | PASS |
+| TC-6A-016 | 不允许来源不发 CORS 头但业务照常 | `TestCORSDisallowedOriginNoHeaders` | PASS |
+| TC-6A-017 | 永不返回 Allow-Credentials | `TestCORSNoCredentialsHeader` | PASS |
+| TC-6A-018 | 空允许列表不启用 CORS | `TestCORSDisabledWhenEmpty` | PASS |
+| TC-6A-019 | 50 并发预检无竞争且结果不串扰 | `TestCORSConcurrentPreflightIsStateless` | PASS |
+| TC-6A-020 | 真实路由上预检绕过鉴权与限流 | `TestRouterCORSPreflightBypassesAuthAndRateLimit` | PASS |
+
+### 18.2 手工冒烟（开发配置）
+
+命令输出保存在 `/tmp/h4-6a-smoke.log`，服务访问日志在 `/tmp/h4-6a-app.log`。
+
+| 检查 | 命令/操作 | 本次实际 |
+|---|---|---|
+| 健康检查 | `curl /healthz` | 200 |
+| Swagger UI | `curl /swagger/index.html` | 200 |
+| Swagger JSON | `curl /swagger/doc.json` | 200，解析出 25 个 path |
+| Swagger 关闭 | `SWAGGER_ENABLED=false PORT=18080` 后请求 `/swagger/index.html` | 404，`{"code":40400,...}` |
+| 允许来源预检 | `OPTIONS /api/v1/posts`，`Origin: https://app.example.com` | 204，带 `Allow-Origin`/`Allow-Methods`/`Allow-Headers`/`Max-Age`，无 `Allow-Credentials` |
+| 不允许来源预检 | 同上，`Origin: https://evil.example.net` | 204，无任何 `Access-Control-Allow-*` |
+| 普通跨域响应 | `GET /api/v1/posts` 带允许 Origin | 200，带 `Allow-Origin`、`Expose-Headers`、`Vary: Origin` |
+| 伪造转发头 | `GET /api/v1/posts` 带 `X-Forwarded-For: 1.2.3.4` | 访问日志 `client_ip=127.0.0.1`（未信任代理） |

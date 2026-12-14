@@ -18,6 +18,15 @@ type response struct {
 	RequestID string `json:"request_id,omitempty"`
 }
 
+// Response 是统一响应信封的文档视图，仅用于生成 Swagger 文档；
+// 实际响应由包内的 write 函数构造，业务代码不直接引用该类型。
+type Response struct {
+	Code      int    `json:"code" example:"0"`
+	Message   string `json:"message" example:"ok"`
+	Data      any    `json:"data,omitempty"`
+	RequestID string `json:"request_id,omitempty" example:"trace-123"`
+}
+
 // write 是包内唯一的 JSON 输出入口，负责状态码、业务码和响应体的拼装。
 func write(c *gin.Context, httpStatus int, code int, msg string, data any) {
 	//c.Writer.Written() 返回 true = 状态码已经发给客户端了

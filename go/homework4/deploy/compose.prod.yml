@@ -5,3 +5,7 @@ services:
   api:
     ports:
       - "127.0.0.1:8080:8080"
+    environment:
+      # 宿主机 Caddy 反代到 127.0.0.1:8080；不配时全站共用 127.0.0.1 一个限流桶。
+      # 可在 deploy/.env 覆盖为实际反代地址/网段。
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32}

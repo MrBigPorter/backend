@@ -137,6 +137,10 @@ type Config struct {
 	SMTPFrom     string `mapstructure:"smtp_from"`
 	SMTPFromName string `mapstructure:"smtp_from_name"`
 	SMTPTLSMode  string `mapstructure:"smtp_tls_mode"`
+
+	SwaggerEnabled     bool   `mapstructure:"swagger_enabled"`
+	CORSAllowedOrigins string `mapstructure:"cors_allowed_origins"`
+	TrustedProxies     string `mapstructure:"trusted_proxies"`
 }
 
 func Load() (*Config, error) {
@@ -279,6 +283,10 @@ func Load() (*Config, error) {
 	v.SetDefault("smtp_from_name", "博客")
 	v.SetDefault("smtp_tls_mode", "none")
 
+	v.SetDefault("swagger_enabled", env != "prod")
+	v.SetDefault("cors_allowed_origins", "")
+	v.SetDefault("trusted_proxies", "")
+
 	// 3. 环境变量覆盖：DATABASE_URL 对应 database_url
 	v.AutomaticEnv()
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
@@ -394,6 +402,14 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	// 跨域来源与可信代理都是启动期安全边界，写错必须 fail fast。
+	if err := cfg.validateCORS(); err != nil {
+		return nil, err
+	}
+	if err := cfg.validateTrustedProxies(); err != nil {
+		return nil, err
+	}
+
 	// prod 的 yaml 里 database_url 是空字符串，会覆盖上面的默认值；
 	// 不注入 DATABASE_URL 时以前要到 db.New 才失败。TrimSpace 兼顾纯空白。
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
@@ -424,6 +440,46 @@ func (c *Config) KafkaBrokerList() []string {
 		if s := strings.TrimSpace(p); s != "" {
 			out = append(out, s)
 		}
+	}
+	return out
+}
+
+// CORSAllowedOriginList 把逗号分隔的允许来源拆成精确匹配列表。
+// 空值与重复项直接忽略；格式合法性由 validateCORS 在启动阶段校验。
+func (c *Config) CORSAllowedOriginList() []string {
+	parts := strings.Split(c.CORSAllowedOrigins, ",")
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		s := strings.TrimSpace(p)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+// TrustedProxyList 把逗号分隔的 IP/CIDR 拆成列表。
+// 空值与重复项直接忽略；格式合法性由 validateTrustedProxies 在启动阶段校验。
+func (c *Config) TrustedProxyList() []string {
+	parts := strings.Split(c.TrustedProxies, ",")
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		s := strings.TrimSpace(p)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
 	}
 	return out
 }

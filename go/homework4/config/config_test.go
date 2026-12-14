@@ -1191,6 +1191,234 @@ smtp_from: ""
 	}
 }
 
+func TestCORSAllowedOriginList(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{"空串", "", nil},
+		{"只有空白和逗号", " , ,  ", nil},
+		{"单个来源", "https://app.example.com", []string{"https://app.example.com"}},
+		{"多个来源去空白去重", " https://app.example.com , http://localhost:3000 ,, https://app.example.com ", []string{"https://app.example.com", "http://localhost:3000"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := (&Config{CORSAllowedOrigins: tc.raw}).CORSAllowedOriginList()
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("CORSAllowedOriginList() = %q，期望 %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTrustedProxyList(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{"空串", "", nil},
+		{"只有空白和逗号", " , ,  ", nil},
+		{"IP 与 CIDR 混合去空白去重", " 127.0.0.1/32 , 10.0.0.1 ,, ::1 , 127.0.0.1/32 ", []string{"127.0.0.1/32", "10.0.0.1", "::1"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := (&Config{TrustedProxies: tc.raw}).TrustedProxyList()
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("TrustedProxyList() = %q，期望 %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateCORSRejectsInvalidOrigins(t *testing.T) {
+	// 合法写法先确认不被误杀。
+	for _, raw := range []string{"", "https://app.example.com", "http://localhost:3000", "https://app.example.com,http://localhost:3000"} {
+		if err := (&Config{CORSAllowedOrigins: raw}).validateCORS(); err != nil {
+			t.Fatalf("合法配置 %q 不应报错: %v", raw, err)
+		}
+	}
+
+	cases := []struct {
+		name    string
+		raw     string
+		wantErr string
+	}{
+		{"通配符", "*", "通配符"},
+		{"缺少 scheme", "app.example.com", "http:// 或 https://"},
+		{"scheme 非法", "ftp://app.example.com", "http:// 或 https://"},
+		{"缺少主机名", "https://", "缺少主机名"},
+		{"带路径", "https://app.example.com/path", "不能带路径"},
+		{"尾斜杠", "https://app.example.com/", "不能带路径"},
+		{"带查询串", "https://app.example.com?x=1", "不能带路径"},
+		{"带片段", "https://app.example.com#frag", "不能带路径"},
+		{"带用户信息", "https://user:pass@app.example.com", "不能带路径"},
+		{"大写 scheme 不规范", "HTTPS://app.example.com", "不是规范"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := (&Config{CORSAllowedOrigins: tc.raw}).validateCORS()
+			if err == nil {
+				t.Fatalf("配置 %q 应报错", tc.raw)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("错误信息 = %q，期望包含 %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+
+	// 确认 Load 真的调用了校验：非法值让加载直接失败。
+	t.Run("Load 接入", func(t *testing.T) {
+		dir := t.TempDir()
+		writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+cors_allowed_origins: "*"
+`)
+		_, err := loadWith(t, "dev", dir)
+		if err == nil || !strings.Contains(err.Error(), "cors_allowed_origins") {
+			t.Fatalf("期望 cors_allowed_origins 校验错误，实际 %v", err)
+		}
+	})
+}
+
+func TestValidateTrustedProxies(t *testing.T) {
+	for _, raw := range []string{"", "127.0.0.1/32", "10.0.0.0/8,::1,192.168.1.10", "127.0.0.1, 10.0.0.1/32"} {
+		if err := (&Config{TrustedProxies: raw}).validateTrustedProxies(); err != nil {
+			t.Fatalf("合法配置 %q 不应报错: %v", raw, err)
+		}
+	}
+
+	cases := []struct {
+		name    string
+		raw     string
+		wantErr string
+	}{
+		{"CIDR 前缀越界", "127.0.0.1/99", "trusted_proxies"},
+		{"CIDR 前缀越界二", "10.0.0.0/33", "trusted_proxies"},
+		{"非法文本", "not-an-ip", "trusted_proxies"},
+		{"混合中有一项非法", "127.0.0.1/32,bogus", "trusted_proxies"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := (&Config{TrustedProxies: tc.raw}).validateTrustedProxies()
+			if err == nil {
+				t.Fatalf("配置 %q 应报错", tc.raw)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("错误信息 = %q，期望包含 %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("Load 接入", func(t *testing.T) {
+		dir := t.TempDir()
+		writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+trusted_proxies: "127.0.0.1/99"
+`)
+		_, err := loadWith(t, "dev", dir)
+		if err == nil || !strings.Contains(err.Error(), "trusted_proxies") {
+			t.Fatalf("期望 trusted_proxies 校验错误，实际 %v", err)
+		}
+	})
+}
+
+// swagger_enabled 默认随环境变化：dev/test 开启、prod 关闭，且可被环境变量覆盖。
+func TestLoadSwaggerEnabledDefaults(t *testing.T) {
+	t.Run("dev 默认开启", func(t *testing.T) {
+		dir := t.TempDir()
+		writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+		cfg, err := loadWith(t, "dev", dir)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+		if !cfg.SwaggerEnabled {
+			t.Fatal("dev 默认 SwaggerEnabled = false，期望 true")
+		}
+	})
+
+	t.Run("test 默认开启", func(t *testing.T) {
+		dir := t.TempDir()
+		writeConfig(t, dir, "test", `
+port: 18080
+database_url: "host=localhost port=5433 user=blog dbname=blog_test sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+`)
+		cfg, err := loadWith(t, "test", dir)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+		if !cfg.SwaggerEnabled {
+			t.Fatal("test 默认 SwaggerEnabled = false，期望 true")
+		}
+	})
+
+	t.Run("prod 默认关闭", func(t *testing.T) {
+		dir := t.TempDir()
+		writeConfig(t, dir, "prod", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+prodJWTSecret+`"
+`)
+		cfg, err := loadWith(t, "prod", dir)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+		if cfg.SwaggerEnabled {
+			t.Fatal("prod 默认 SwaggerEnabled = true，期望 false")
+		}
+	})
+
+	t.Run("环境变量覆盖 yaml", func(t *testing.T) {
+		t.Setenv("SWAGGER_ENABLED", "true")
+		dir := t.TempDir()
+		writeConfig(t, dir, "prod", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+prodJWTSecret+`"
+swagger_enabled: false
+`)
+		cfg, err := loadWith(t, "prod", dir)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+		if !cfg.SwaggerEnabled {
+			t.Fatal("环境变量 SWAGGER_ENABLED=true 未覆盖 yaml")
+		}
+	})
+
+	t.Run("环境变量关闭 dev", func(t *testing.T) {
+		t.Setenv("SWAGGER_ENABLED", "false")
+		dir := t.TempDir()
+		writeConfig(t, dir, "dev", `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "`+devJWTSecret+`"
+swagger_enabled: true
+`)
+		cfg, err := loadWith(t, "dev", dir)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+		if cfg.SwaggerEnabled {
+			t.Fatal("环境变量 SWAGGER_ENABLED=false 未覆盖 yaml")
+		}
+	})
+}
+
 func TestMailRetrySchedule(t *testing.T) {
 	cfg := &Config{MailRetryBackoff: "1m, 5m ,15m"}
 	got, err := cfg.MailRetrySchedule()

@@ -162,16 +162,11 @@ docker compose logs -f db
 
 公开读与登录/注册按 `ClientIP()` 限流，默认令牌桶是 `rps=5`、`burst=10`（[environment.md](environment.md) 有四个配置项）。排障时先确认「服务看到的客户端 IP」是不是你以为的那个。
 
-- **本机直连**：`SetTrustedProxies(nil)` 下 `ClientIP()` 取 TCP 对端地址，`curl` 到 `localhost` 通常得到 `127.0.0.1` 或 `::1`，正常。
-- **经过 Nginx / 负载均衡**：TCP 对端是反代地址。当前 `router.New` 固定不信任任何代理，所有请求会共用反代那一个令牌桶，真实用户互相挤占。接入反代后必须把反代出口网段加入可信列表，例如在 `router/router.go` 创建 engine 后：
-
-  ```go
-  if err := r.SetTrustedProxies([]string{"10.0.0.0/8"}); err != nil {
-      return nil // 或按项目约定 fail fast
-  }
-  ```
-
-  只填真实反代网段，不要写 `0.0.0.0/0`；否则客户端可以伪造 `X-Forwarded-For` 绕过限流。
+- **本机直连**：`trusted_proxies` 为空时等价于 `SetTrustedProxies(nil)`，`ClientIP()` 取 TCP 对端地址，`curl` 到 `localhost` 通常得到 `127.0.0.1` 或 `::1`，正常。
+- **经过 Caddy / Nginx / 负载均衡**：TCP 对端是反代地址。未配置 `trusted_proxies` 时所有请求会共用反代那一个令牌桶，真实用户互相挤占。把反代地址加入可信列表即可，无需改代码：
+  - 配置文件或环境变量：`trusted_proxies: "127.0.0.1/32"` / `TRUSTED_PROXIES=127.0.0.1/32`（宿主机 Caddy 反代到 `127.0.0.1:8080` 的默认场景，`compose.prod.yml` 已注入）
+  - 容器里看到的来源若是 Docker 网桥网关（如 `172.18.0.1`），改成实际网段（如 `172.18.0.0/16`）
+  - 只填真实反代网段，不要写 `0.0.0.0/0`；否则客户端可以伪造 `X-Forwarded-For` 绕过限流。非法 IP/CIDR 会在启动校验阶段直接失败
 - **NAT 误伤**：公司/校园/运营商 NAT 后的用户共享同一个公网 IP，会共用一个桶。若确认大量正常用户被 429，优先提高 `rate_limit_burst` / `rate_limit_rps`，或把限流前移到入口（WAF/网关）按更细维度计数；不要为了绕过误伤直接关掉全部限流。
 - **429 判定**：响应带 `Retry-After` 秒数；客户端应按该值等待后重试。日志里同一 `client_ip` 短时间大量 429，先查是否反代未配置可信网段或 NAT 集中。
 - **内存回收**：`rate_limit_idle_seconds` 内未出现的 IP 会被后台 ticker 删除，默认 300s；IP 数量不会无限增长。

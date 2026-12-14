@@ -73,3 +73,10 @@ smtp_password: ""
 smtp_from: no-reply@blog.local
 smtp_from_name: 博客
 smtp_tls_mode: none
+
+# Swagger：dev/test 默认开启，prod 默认关闭（部署时用 SWAGGER_ENABLED 覆盖）
+swagger_enabled: true
+# 跨域允许列表：逗号分隔的完整 origin，如 https://app.example.com；空表示不发 CORS 头
+cors_allowed_origins: ""
+# 可信代理：逗号分隔的 IP/CIDR，如 127.0.0.1/32；空表示不信任任何代理
+trusted_proxies: ""

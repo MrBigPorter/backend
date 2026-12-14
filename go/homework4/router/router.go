@@ -7,11 +7,14 @@ import (
 	"log/slog"
 	"time"
 
+	_ "blog/docs/swagger" // 注册 swag 生成的文档到全局注册表
 	"blog/middleware"
 	"blog/pkg/logqueue"
 	"blog/pkg/response"
 
 	"github.com/gin-gonic/gin"
+	swaggerFiles "github.com/swaggo/files"
+	ginSwagger "github.com/swaggo/gin-swagger"
 	"gorm.io/gorm"
 )
 
@@ -74,6 +77,9 @@ type options struct {
 	logQueue          *logqueue.Queue
 	rateLimiter       *middleware.RateLimiter
 	uploadRateLimiter *middleware.RateLimiter
+	trustedProxies    []string
+	swaggerEnabled    bool
+	corsOrigins       []string
 }
 
 // WithLogger 指定访问日志和 panic 日志使用的 logger。
@@ -126,6 +132,25 @@ func WithUploadRateLimiter(rl *middleware.RateLimiter) Option {
 	}
 }
 
+func WithTrustedProxies(proxies []string) Option {
+	return func(o *options) {
+		o.trustedProxies = proxies
+	}
+}
+
+func WithSwagger(enabled bool) Option {
+	return func(o *options) {
+		o.swaggerEnabled = enabled
+	}
+}
+
+// WithCORS 指定允许跨域的完整 origin 列表；空列表等于不启用跨域。
+func WithCORS(origins []string) Option {
+	return func(o *options) {
+		o.corsOrigins = origins
+	}
+}
+
 // New 创建并配置 gin.Engine，供 internal/app 启动，测试时也可以直接拿来起 httptest。
 func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine {
 	o := options{logger: slog.Default(), timeout: 3 * time.Second, uploadTimeout: 30 * time.Second}
@@ -144,13 +169,21 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 
 	// gin.New 创建空引擎，中间件显式注册，顺序一目了然。
 	r := gin.New()
-	_ = r.SetTrustedProxies(nil) // 不信任任何代理
+	// 未传 WithTrustedProxies 时为 nil，保持不信任任何代理。
+	if err := r.SetTrustedProxies(o.trustedProxies); err != nil {
+		// 配置层已校验；这里兜底回退不信任任何代理。
+		_ = r.SetTrustedProxies(nil)
+	}
 
 	// 打开后 Gin 才会对「路径存在、方法不对」返回 405；默认是 404。
 	r.HandleMethodNotAllowed = true
 	// 未知路由和错误方法也走统一 JSON，而不是 Gin 默认的纯文本。
 	r.NoRoute(func(c *gin.Context) { response.NotFound(c, "资源不存在") })
 	r.NoMethod(func(c *gin.Context) { response.MethodNotAllowed(c, "方法不允许") })
+	// 文档默认关闭；未开启时不注册路由，请求由 NoRoute 返回 404 JSON。
+	if o.swaggerEnabled {
+		r.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+	}
 	// 全局请求 ID：每个请求生成一个唯一 ID，写入响应头，日志里也带上。
 	//RequestID 必须是第一个,BodyLimit 遇到超大请求体会直接中断
 	r.Use(middleware.RequestID())
@@ -160,6 +193,9 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 	r.Use(middleware.Recovery())
 	// 全局限制请求体为 1MB（1 << 20 字节），登录/注册共用。
 	r.Use(middleware.BodyLimit(1 << 20))
+	// CORS 必须在鉴权与限流之前：预检 OPTIONS 要在这里直接 204，
+	// 不能落到后面的 401/429。空列表时中间件不做任何事。
+	r.Use(middleware.CORS(o.corsOrigins))
 
 	// 所有业务接口统一挂在 /api/v1 下，handler 内只写相对路径。
 	v1 := r.Group("/api/v1")

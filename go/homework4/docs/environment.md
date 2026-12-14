@@ -116,7 +116,7 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 - prod 默认 `warn`：2xx 访问日志不出，排障时临时 `LOG_LEVEL=info`；采集、存储与告警链路见 [roadmap.md](roadmap.md)「日志与可观测链路」
 - 启动校验：`env` 只能是 `dev/test/prod`；端口 1–65535；`DATABASE_URL` 去空白后非空；`JWT_SECRET` 非空，且 prod 拒绝开发默认值。任一不满足都在连库、监听前退出
 - 运行模式：prod 时 `router.New` 在创建 engine 前设 `gin.ReleaseMode`，日志不再打印路由表；dev/test 为 debug
-- 可信代理：默认 `SetTrustedProxies(nil)`，不信任任何代理；`ClientIP()` 取 TCP 对端地址，`X-Forwarded-For` / `X-Real-IP` 不会被采信。接入 Nginx 等反代后再配置可信 CIDR
+- 可信代理：由 `trusted_proxies` 配置，空值等价于 `SetTrustedProxies(nil)`，不信任任何代理；`ClientIP()` 取 TCP 对端地址，`X-Forwarded-For` / `X-Real-IP` 不会被采信。反代与 Swagger / CORS 详见 §3.3
 - `.env` 可选：本地临时覆盖时 `set -a; source .env; set +a`；不加载也能跑，yaml 已有默认值
 
 ### 3.2 通知邮件（SMTP / Mailpit）
@@ -149,6 +149,22 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 - 本地 Mailpit：`docker compose up -d mailpit mail-worker`；1025 是 SMTP 端口，8025 是 Web UI。Mailpit 无认证、明文，只用于本地
 - 优先级与其它配置一致：环境变量 > yaml。生产只通过环境变量注入 `SMTP_*`，yaml 里保持空值
 - 日志脱敏：只记 `delivery_id/event_type/attempt`；收件邮箱、`template_data`、SMTP 密码绝不进日志
+
+### 3.3 接口生产化（Swagger / CORS / 可信代理）
+
+三项配置在 `config/config.dev.yaml` / `config.prod.yaml` 与 `.env` 中，键名与默认值：
+
+| key | 默认 | 说明 |
+|---|---|---|
+| `SWAGGER_ENABLED` | dev/test `true`，prod `false` | 开启时托管 `GET /swagger/index.html` 与 `/swagger/doc.json`；关闭时不注册该路由，返回 404 |
+| `CORS_ALLOWED_ORIGINS` | 空 | 逗号分隔的完整 origin（如 `https://app.example.com`）；空 = 不发任何 CORS 头（仅同源）。不能写 `*`、带路径或尾斜杠 |
+| `TRUSTED_PROXIES` | 空 | 逗号分隔的 IP/CIDR（如 `127.0.0.1/32,10.0.0.0/8`）；空 = 不信任任何代理，`ClientIP()` 用 TCP 对端地址 |
+
+- 启动校验：`cors_allowed_origins` 每项必须是 `http://` 或 `https://` 完整 origin，拒绝 `*`、路径、尾斜杠、查询串、fragment、userinfo；`trusted_proxies` 每项必须是合法 IP 或 CIDR；非法值在连库、监听前退出，用 `errors.Join` 一次报全
+- 可信代理语义：仅当 TCP 来源地址命中名单时才采信 `X-Forwarded-For` / `X-Real-IP`（多级代理取最右侧非可信 IP）；不在名单的来源照样能访问，但转发头被忽略，`ClientIP()` 仍取真实连接地址。它决定限流桶与访问日志的 `client_ip`，不负责拒绝请求
+- Caddy 反代示例（与本机同宿主机，Caddy 反代到 `127.0.0.1:8080`）：`trusted_proxies: "127.0.0.1/32"`；生产 Compose 已在 `deploy/compose.prod.yml` 默认注入 `TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32}`。容器视角下若来源是 Docker 网桥网关（如 `172.18.0.1`），改为实际网段（如 `172.18.0.0/16`），只填真实反代网段，切勿写 `0.0.0.0/0`
+- CORS 行为：只对名单内 origin 回 `Access-Control-Allow-Origin`、`Vary: Origin`、`Access-Control-Expose-Headers: X-Request-ID`；不启用 `Access-Control-Allow-Credentials`（认证走 Bearer）。预检 `OPTIONS` 在鉴权与限流之前直接返回 204；不在名单的 origin 不发 CORS 头，业务请求照常处理
+- 生产示例：前端与 API 不同 origin 时设 `CORS_ALLOWED_ORIGINS=https://app.example.com`（多个用逗号分隔）；同域经 Caddy 反代则留空。验证：`curl -i -X OPTIONS http://127.0.0.1:8080/api/v1/posts -H 'Origin: https://app.example.com' -H 'Access-Control-Request-Method: POST'`，期望 204 且带 `Access-Control-Allow-Origin`
 
 ## 4. Go 模块与依赖
 

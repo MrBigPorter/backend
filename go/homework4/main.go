@@ -10,6 +10,17 @@ import (
 	"blog/internal/app"
 )
 
+// @title Go Blog API
+// @version 1.0
+// @description 个人博客后端 HTTP 接口文档，覆盖公开接口、用户接口、管理端接口与文件上传接口。
+// @description 统一响应结构：成功 {"code":0,"message":"ok","data":...}；失败 {"code":40000,"message":"...","request_id":"..."}，由 swagger_enabled 开关控制是否托管。
+// @host localhost:8080
+// @BasePath /
+// @securityDefinitions.apikey Bearer
+// @in header
+// @name Authorization
+// @description 填写 "Bearer <token>"，token 来自 POST /api/v1/login。
+
 // main 只负责两件事：接退出信号、决定退出码。
 // 启动、装配、监听、优雅关闭都在 internal/app。
 func main() {
