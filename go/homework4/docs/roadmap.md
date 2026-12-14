@@ -15,7 +15,7 @@
 | 4.5a | 异步邮件/通知 | 注册欢迎、登录提醒、改密通知、评论审核结果 | 复用事务性 outbox 与 Kafka，`mail-worker` + SMTP，失败重试与死信 | 000008 通知投递表、唯一事件键 | 已完成并归档（2026-12-11，`add-notification-pipeline`）；唯一未验证：compose 内 Mailpit 受 Docker Hub 阻断，收信以宿主机二进制补验 |
 | 4.5b | 邮箱验证 | 一次性验证链接、重发、未验证登录门禁 | token 只存哈希、发送时生成与轮换、存量用户回填、双层冷却 | 000009 `users.email_verified_at` + `email_verification_tokens` | 已实现并验收（2026-12-13，`add-email-verification`） |
 | 5 | 标签系统 | 标签、按标签筛选 | GORM many2many | 关联表、复合主键、唯一约束 | 已完成并归档（`2026-12-14-add-tags`；迁移 000010_tags） |
-| 6 | 生产化收尾 | 无新业务 | Prometheus、Swagger、CORS、CI、lint、全量测试、日志采集（Vector/Alloy → Loki → Grafana）、发布演练 | 版本升级演练、兼容旧代码发布 | 可交付 |
+| 6 | 生产化收尾 | 无新业务 | Prometheus、Swagger、CORS、CI、lint、全量测试、日志采集（Alloy → Loki → Grafana）、发布演练 | 版本升级演练、兼容旧代码发布 | 进行中：6a/6b 已归档（2026-12-14），6c 发布演练待做 |
 | 7 | 并发与高负载专项 | 详情聚合、缓存击穿防护、审核/通知队列、计数分片 | errgroup、singleflight、worker pool、atomic 分片、pprof/goleak、连接池调优、Kafka 日志缓冲演练 | 无新增结构（点赞分片依赖点赞功能） | 压测报告 + 并发测试 |
 
 ## 迭代 3 交付状态（2026-12-05）
@@ -66,6 +66,15 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 
 邮箱+密码登录本身是同步鉴权，不走 Kafka；邮箱验证码登录另开 `add-email-otp`，Kafka 只负责发信。
 
+## 迭代 6 — 生产化收尾（6a/6b 已归档，6c 待做）
+
+迭代 6 拆成串行 change，均不新增业务功能：
+
+- 6a `add-api-production`：Swagger、CORS、`TRUSTED_PROXIES`，主 spec `api-documentation`、`cross-origin-access`（2026-12-14 归档）。
+- 6b-1 `add-metrics`：独立 `9091/metrics` 端点、核心 HTTP/DB/日志队列指标与 5 分钟 `heartbeat`，主 spec `runtime-observability`（2026-12-14 归档）。
+- 6b-2 `add-log-alerting`：共享 `deploy/observability/` Compose 起 Alloy → Loki → Grafana 日志链路，Prometheus 抓取指标，Alertmanager 邮件告警；五条告警 `ApiHigh5xxRatio`、`ApiDown`、`AccessLogDropped`、`ApiPanic`、`ApiLogSilence` 均本地演练触发与恢复；观测端口只绑回环，SMTP/Grafana 密码只从环境变量注入；主 spec `log-pipeline`、`alerting`（2026-12-14 归档）。配置与告警说明见 `docs/observability.md`、`docs/runbook.md`，演练记录见 `docs/drills/2026-12-14-observability-alerting.md`。
+- 6c `add-release-drill`（待做）：用真实迁移做版本升级、兼容旧代码发布与回滚演练，补齐发布 runbook。
+
 ## 热门文章（迭代 3）
 
 热门按 `view_count` 取 Top N（`GET /api/v1/posts/hot?limit=`），只含 `status=published` 且未软删除的文章，同浏览量按 `id` 倒序。`view_count` 由迭代 2 的内存计数 + 5 秒 Ticker 批量落库维护，因此排序是**近似**的：最多滞后约一个刷新周期，刚产生的浏览可能还没计入；正常停机前会 `FlushAllViews` 排空，只有进程被强杀时未落库的增量才会丢。规模再大时再引入 Redis 排行榜或定时物化 `hot_posts` 表，不在迭代 3 做。
@@ -95,7 +104,7 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 |---|---|---|---|
 | 应用侧 | 1（本变更） | `log/slog` 结构化、`LOG_LEVEL`/`LOG_FORMAT`、访问日志、`request_id` 贯穿响应与日志、GORM 同 logger、统一 404/405/panic | 日志为单行 JSON/text，可按 `request_id` 串起一次请求；无敏感信息 |
 | 异步与上下文 | 2 | service 接收 `context.Context`，SQL 日志带 `request_id`；异步日志队列与满队列策略 | 慢请求可同时看到 HTTP、SQL 日志；队列满可观测 |
-| 采集、存储与告警 | 6 | Docker 日志驱动 → Vector/Alloy/Fluent Bit → Loki（标签索引，chunk 落 S3/MinIO）→ Grafana LogQL；Prometheus 指标与日志告警联动 | 应用无需改代码即可集中查询；5xx 比例、panic、日志断流有告警 |
+| 采集、存储与告警 | 6（已完成，`add-log-alerting`） | Docker API → Alloy → Loki（单机 filesystem，保留 7 天）→ Grafana LogQL；Prometheus 抓取 9091 `/metrics`，Prometheus/Loki ruler 告警经 Alertmanager 邮件通知 | 应用无需改代码即可集中查询；5xx 比例、panic、日志断流有告警 |
 | 高吞吐缓冲 | 7（`add-log-pipeline`） | 应用只写 stdout → Vector → Kafka（`key=request_id` 保序）→ collector/Loki；观察积压与恢复 | 见下方「迭代 7 演练」 |
 
 企业环境里常见的选择：小规模直接 Docker 日志驱动 + Alloy/Vector 推 Loki；规模大或下游易抖动时在中间加 Kafka 做缓冲和削峰，Loki 只负责存储与查询。NATS/JetStream 是更轻的备选，功能近似但生态与运维经验不如 Kafka 普遍。
