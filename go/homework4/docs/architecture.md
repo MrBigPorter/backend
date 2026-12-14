@@ -78,17 +78,24 @@ homework4/
 
 | 服务 | 镜像 | 端口映射 | 数据卷 | 健康检查 | 依赖 |
 |---|---|---|---|---|---|
-| app | 本地多阶段构建 | 8080:8080 | 无（无状态） | `GET /healthz` | db、redis healthy |
-| db | postgres:18-alpine | 开发期 5433:5432 | pg_data → /var/lib/postgresql（18+ 布局） | `pg_isready -U blog -d blog` | — |
-| redis | redis:7-alpine | 开发期 6379:6379 | redis_data → /data | `redis-cli ping` | — |
-| kafka | 单节点 KRaft | 开发期宿主 19092 → 容器 29092（避开本机 kafka-lab 的 9092） | kafka_data → /var/lib/kafka/data | broker API 探测 | — |
+| app | 本地多阶段构建 | 127.0.0.1:8081/8080（本地观测 api） | 无（无状态） | `GET /healthz` | db、redis（观测 api 还依赖 kafka healthy） |
+| db | postgres:18-alpine | 开发期 127.0.0.1:5433 → 5432 | pg_data → /var/lib/postgresql（18+ 布局） | `pg_isready -U blog -d blog` | — |
+| redis | redis:7-alpine | 开发期 127.0.0.1:6380 → 6379 | redis_data → /data | `redis-cli ping` | — |
+| kafka | 单节点 KRaft | 开发期 127.0.0.1:19092 → 29092（避开本机 kafka-lab 的 9092） | kafka_data → /var/lib/kafka/data | broker API 探测 | — |
 | kafka-init | 同 kafka 镜像 | 无 | 无 | 一次性建 topic 后退出 | kafka healthy |
 | outbox-relay | 本地多阶段构建 | 无 | 无 | 进程存活 | db、kafka healthy |
 | transcode-worker | 本地多阶段构建 | 无 | 无（临时目录在容器内） | 进程存活 | db、kafka healthy |
-| mailpit | axllent/mailpit | 开发期 1025（SMTP）、8025（Web UI） | 无 | `GET /livez` | — |
+| mailpit | axllent/mailpit | 开发期 127.0.0.1:1025（SMTP）、127.0.0.1:8025（Web UI） | 无 | `GET /livez` | — |
 | mail-worker | 本地多阶段构建 | 无 | 无 | 进程存活 | db、kafka、mailpit healthy（只本地 compose） |
+| loki | grafana/loki:3.3.2 | 127.0.0.1:3100 | loki_data → /loki；配置/规则只读挂载 | `wget /ready` | — |
+| alloy | grafana/alloy:v1.7.5 | 无 | 只读 Docker socket + 配置 | 本地 HTTP 12345 端口探测 | loki healthy |
+| prometheus | prom/prometheus:v2.55.1 | 127.0.0.1:9090 | prom_data → /prometheus；配置/规则只读挂载 | `wget /-/ready` | — |
+| alertmanager | prom/alertmanager:v0.27.0 | 127.0.0.1:9093 | alertmanager_data → /alertmanager；模板/入口脚本只读挂载 | `wget /-/ready` | 根 compose 本地依赖 mailpit；部署走 egress 连 SMTP |
+| grafana | grafana/grafana:11.4.0 | 127.0.0.1:3000 | grafana_data → /var/lib/grafana；provisioning/看板只读挂载 | `curl /api/health` | — |
 
 kafka/kafka-init/outbox-relay/transcode-worker/mailpit/mail-worker 均已接入根 compose；镜像、健康检查与资源限额见本节表格。部署用的 `deploy/compose.base.yml` 只加 `mail-worker`（`profiles: ["full"]`），SMTP 由 `runtime.env` 的 `SMTP_*` 指向外部服务，不随部署启动 Mailpit。
+
+观测栈五个服务（`loki`、`alloy`、`prometheus`、`alertmanager`、`grafana`）定义在共享 `deploy/observability/compose.observability.yml`，根 `docker-compose.yml` 与 `deploy/compose.base.yml` 都用 `include` 引入，全部带 `profiles: ["observability"]`。本地 root 的 `api` 也仅在该 profile 启动并发布 `127.0.0.1:8081/9091`；部署 `api` 加 `blog_logs: api` 标签并加入 `observability` 网络，不发布 9091。设计细节见 [observability.md](observability.md)。
 
 关键约定：
 
@@ -139,19 +146,38 @@ SMTP ──收信──► Mailpit（开发）或外部邮件服务（生产）
 
 邮件正文与收件人只存在 `notification_deliveries`，Kafka 消息体只有 `{"delivery_id":N}`；worker 领取后回表读取。完整链路见 [mail-flow.md](mail-flow.md)。
 
+迭代 6b 增加观测与告警链路（`--profile observability`，与业务容器同 compose/网络）：
+
+```text
+api stdout JSON 日志 ──► Alloy（discovery.docker 只保留 blog_logs=api）
+                            └─ service=api / project / container ──► loki:3100
+loki ruler（ApiPanic / ApiLogSilence）──► alertmanager:9093
+prometheus:9090 ── scrape api:9091/metrics ──► 规则 ApiHigh5xxRatio / ApiDown / AccessLogDropped
+                           └──► alertmanager:9093 ──► SMTP（本地 mailpit:1025 / 生产 egress）
+grafana:3000 ──► prometheus:9090 + loki:3100（预置数据源与 API 看板）
+```
+
+网络：根 `observability` 为普通桥接网络，部署 `observability` 设为 `internal: true`；`alertmanager` 额外加入 `egress` 以访问外部 SMTP，本地 `mailpit` 加入 `observability`（不放入共享配置，避免生产带上无认证 SMTP）。Alloy 通过只读挂载 Docker socket 发现容器，有宿主机权限风险，只在受信环境启用。所有观测宿主端口只绑 `127.0.0.1`；Prometheus 在观测网络内抓 `api:9091`，不把指标端口发布到生产宿主。
+
 容器内用服务名互相访问；宿主只通过映射端口访问，二者互不影响。
 
 ### 3.4 端口规划
 
 | 端口 | 服务 | 暴露范围 |
 |---|---|---|
-| 8080 | app HTTP | 开发、生产都暴露（生产经反向代理）；不提供 `/metrics` |
-| 9091 | 指标 HTTP（独立 server） | 默认只绑 `127.0.0.1:9091`，只提供 `GET /metrics`；由 `METRICS_ENABLED` / `METRICS_BIND` 控制，主端口不暴露 |
-| 5433 → 5432 | PostgreSQL | 仅开发期；生产不映射 |
-| 6379 | Redis | 仅开发期；生产只走内网或不映射 |
-| 19092 | Kafka | 仅开发期；容器内仍走 `kafka:9092`，生产走内网，不映射宿主 |
-| 1025 | Mailpit SMTP | 仅开发期；worker 容器内走 `mailpit:1025` |
-| 8025 | Mailpit Web UI | 仅开发期；生产不启动 Mailpit |
+| 8080 | app HTTP | 生产经反向代理（`127.0.0.1:8080`），本地观测 api 用 `127.0.0.1:8081`；不提供 `/metrics` |
+| 9091 | 指标 HTTP（独立 server） | 默认只绑 `127.0.0.1:9091`，只提供 `GET /metrics`；由 `METRICS_ENABLED` / `METRICS_BIND` 控制，主端口不暴露；容器内向 Prometheus 暴露 `api:9091`，不发布到生产宿主 |
+| 5433 → 5432 | PostgreSQL | 仅开发期且只绑 `127.0.0.1`；生产不映射 |
+| 6380 → 6379 | Redis | 仅开发期且只绑 `127.0.0.1`；生产只走内网或不映射 |
+| 19092 → 29092 | Kafka | 仅开发期且只绑 `127.0.0.1`；容器内仍走 `kafka:9092`，生产走内网，不映射宿主 |
+| 1025 | Mailpit SMTP | 仅开发期且只绑 `127.0.0.1`；worker/Alertmanager 容器内走 `mailpit:1025` |
+| 8025 | Mailpit Web UI | 仅开发期且只绑 `127.0.0.1`；生产不启动 Mailpit |
+| 3000 | Grafana（`GRAFANA_PORT`） | 观测 profile，本地与部署都只绑 `127.0.0.1`；生产无默认密码，需 `GRAFANA_ADMIN_PASSWORD` |
+| 9090 | Prometheus（`PROMETHEUS_PORT`） | 观测 profile，只绑 `127.0.0.1` |
+| 3100 | Loki（`LOKI_PORT`） | 观测 profile，只绑 `127.0.0.1` |
+| 9093 | Alertmanager（`ALERTMANAGER_PORT`） | 观测 profile，只绑 `127.0.0.1` |
+
+同机多环境可覆盖 `GRAFANA_PORT`/`PROMETHEUS_PORT`/`LOKI_PORT`/`ALERTMANAGER_PORT`；所有发布端口都必须显式 `127.0.0.1:`（由 `make observability-config` 校验）。
 
 ### 3.5 持久化与备份
 
@@ -159,6 +185,7 @@ SMTP ──收信──► Mailpit（开发）或外部邮件服务（生产）
 - PostgreSQL 每日 `pg_dump` + 异地保存，并定期做恢复演练
 - Redis 只放缓存和计数，允许丢失，不作为唯一数据源
 - 生产环境执行迁移前先备份
+- 观测卷：`loki_data`、`prom_data`、`grafana_data`、`alertmanager_data`；`docker compose down`（不带 `-v`）后保留。Loki 保留 7 天（`retention_period: 168h` + compactor 清理），Prometheus 保留 15 天（`--storage.tsdb.retention.time=15d`）；卷占用由宿主磁盘上限兜底，需监控磁盘容量
 
 ### 3.6 启动与关闭顺序
 
@@ -596,3 +623,16 @@ homework4/
 - 读取：`FindByID`/`FindPublishedByID`/列表/作者列表/热门统一 `Preload("Tags")`，一页只多一条 `IN` 查询；DTO 按标签名升序输出，空集合为 `[]`
 - 筛选：`PostListOptions.Tag` 在 `applyFilters` 中 `JOIN post_tags JOIN tags` 精确匹配，count 与列表共用条件；`GET /api/v1/tags` 用 `LEFT JOIN posts` 只统计已发布且未删除文章，按 `post_count DESC, name ASC` 排序
 - 缓存：`postSnapshot` 增加 `Tags []string`，详情缓存命中直接返回；更新/删除/发布沿用 `invalidatePostCache`，标签变更无需额外失效逻辑
+
+## 十三、迭代 6 生产化与观测告警（6a/6b-1 已落地；6b-2 change `add-log-alerting`）
+
+- 6a 接口生产化：Swagger、CORS、可信代理、`/readyz`、API 镜像与 CI 构建/扫描（不展开，见测试与部署文档）。
+- 6b-1 应用指标：独立 `METRICS_BIND` 指标 server（`GET /metrics`），`http_requests_total`/`http_request_duration_seconds`/`http_inflight_requests`/`access_log_dropped_total`/`db_pool_*`；每 5 分钟 `msg="heartbeat"` INFO 日志。
+- 6b-2 观测与告警（只改 Compose/观测配置/脚本/文档，不改 Go 代码与迁移）：
+  - 共享 `deploy/observability/compose.observability.yml` 定义五服务（`loki`/`alloy`/`prometheus`/`alertmanager`/`grafana`，profile `observability`），根与 deploy 都通过长语法 `include` 复用；配置目录由 include 的 `env_file`（`dev.env`/`deploy.env`）提供 `OBSERVABILITY_CONFIG_DIR=.`，相对挂载按共享文件所在目录解析。
+  - 日志：Alloy `discovery.docker` 按标签 `blog_logs=api` 采集 stdout，附加 `service="api"`/`project`/`container` 写入 Loki；不采集其它项目容器。Loki 本地 ruler 规则 `ApiPanic`（`panic recovered`）与 `ApiLogSilence`（10 分钟无 heartbeat）。
+  - 指标告警：Prometheus 抓取 `blog-api`（`api:9091`，15s）；规则 `ApiHigh5xxRatio`（>5% 且速率 >0.1/s，5m）、`ApiDown`（`up==0`，1m）、`AccessLogDropped`（`increase>0`，1m）；本地挂 `alerts.dev.yml` 缩短 `for` 到 10s，部署用 `alerts.yml`。
+  - 告警投递：所有规则带 `severity`、`service="api"` 与 `runbook_url`（指向 [runbook.md](runbook.md)「告警处置」）；Alertmanager 邮件 receiver，`send_resolved: true`，按 `alertname` 分组，`ApiDown` 抑制同服务 `ApiHigh5xxRatio`/`ApiPanic`。`alertmanager.yml` 只含 `${ALERT_*}` 变量，入口脚本启动时在容器内渲染 0600 临时配置（官方镜像不支持配置内环境变量展开）；密码只来自 `runtime.env`/本地默认，不落仓库。
+  - Grafana：预置 Prometheus/Loki 数据源与 API 总览看板（QPS、5xx 比例、p95、inflight、DB 连接池、日志量、最近 5xx 日志）。
+  - 端口与安全：所有发布端口显式 `127.0.0.1` 且可变量覆盖；`make observability-config`（`scripts/check-observability-config.sh`）在 CI lint job 校验 compose 解析、服务/端口、规则名、保留期、数据源与无密码字面量。
+  - 部署：`deploy.sh prod` 追加 `--profile full --profile observability` 与 `--env-file .env --env-file runtime.env`，启动前检查观测必填变量非空且不打印值；staging 默认不启用观测栈；`LOG_LEVEL=info` 是 heartbeat/`ApiLogSilence` 前提。

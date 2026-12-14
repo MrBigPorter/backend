@@ -12,8 +12,9 @@ VPS 上每个环境一份独立目录，compose project、卷、数据库、R2 �
 ├── prod/
 │   ├── compose.base.yml
 │   ├── compose.prod.yml
+│   ├── observability/    # 与仓库 deploy/observability 同步：Loki/Alloy/Prometheus/Alertmanager/Grafana 配置
 │   ├── .env              # 0600，非敏感插值
-│   ├── runtime.env       # 0600，数据库/JWT/R2
+│   ├── runtime.env       # 0600，数据库/JWT/R2/观测密码与告警 SMTP
 │   └── scripts/backup.sh
 ├── staging/              # 同上，换成 compose.staging.yml
 ├── backups/{prod,staging}/
@@ -21,7 +22,7 @@ VPS 上每个环境一份独立目录，compose project、卷、数据库、R2 �
 └── caddy/Caddyfile
 ```
 
-`app` 只绑 `127.0.0.1:8080/8081`；公网只开 Caddy 的 80/443。db/redis/kafka 不发布宿主端口。
+`app` 只绑 `127.0.0.1:8080/8081`；公网只开 Caddy 的 80/443。db/redis/kafka 不发布宿主端口。观测栈五个服务的宿主端口也都只绑 `127.0.0.1`（Grafana 3000、Prometheus 9090、Loki 3100、Alertmanager 9093），不对外网开放。
 
 ## 2. 首次准备
 
@@ -50,28 +51,54 @@ chmod 600 .env runtime.env
 `runtime.env` 里 `POSTGRES_*` 与 `DATABASE_URL` 必须一致；`JWT_SECRET` 至少 32 字节。
 生产 `UPLOAD_ENABLED=true` 时必须填完整 R2，缺字段会启动失败。
 
+生产启用观测栈（`deploy.sh prod` 会自动带 `--profile observability`）前，还要在 `runtime.env` 填齐：
+
+- `LOG_LEVEL=info`（`warn` 会过滤每 5 分钟心跳，导致 `ApiLogSilence` 误报）、`METRICS_ENABLED=true`、`METRICS_BIND=0.0.0.0:9091`；
+- `GRAFANA_ADMIN_PASSWORD`、`ALERT_EMAIL_TO`、`ALERT_SMTP_HOST`、`ALERT_SMTP_PORT`、`ALERT_SMTP_FROM`；
+- 需要认证时 `ALERT_SMTP_USER` / `ALERT_SMTP_PASSWORD` 成对填写；`ALERT_SMTP_REQUIRE_TLS` 按服务商设置（通常 `true`）。
+
+`deploy.sh prod` 会在备份/迁移前检查这些变量非空，报错只列变量名不打印值。各变量含义见
+[../docs/environment.md](../docs/environment.md) §3.4–§3.5 与 [../docs/observability.md](../docs/observability.md)。
+
 ## 3. 部署
 
 ```bash
 cd /opt/blog/prod
 
-# 1) 拉镜像
-docker compose -f compose.base.yml -f compose.prod.yml --profile full pull
+# 1) 拉镜像（prod 启用观测栈；--env-file 让 Grafana 密码等从 runtime.env 插值）
+docker compose --env-file .env --env-file runtime.env \
+  -f compose.base.yml -f compose.prod.yml --profile full --profile observability pull
 
 # 2) 备份（迁移前必须做）
 ./scripts/backup.sh /opt/blog/prod
 
 # 3) 迁移；migrate 也需要 JWT_SECRET、KAFKA_BROKERS 和 config/
-docker compose -f compose.base.yml -f compose.prod.yml --profile tools run --rm migrate up
+docker compose --env-file .env --env-file runtime.env \
+  -f compose.base.yml -f compose.prod.yml --profile tools run --rm migrate up
 
 # 4) 启动
-docker compose -f compose.base.yml -f compose.prod.yml --profile full up -d
+docker compose --env-file .env --env-file runtime.env \
+  -f compose.base.yml -f compose.prod.yml --profile full --profile observability up -d
 
 # 5) 健康检查
 curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:9090/-/ready
+curl -fsS http://127.0.0.1:3000/api/health
 ```
 
+正常发布直接执行 `deploy/scripts/deploy.sh prod`：脚本会自动追加 `--profile full --profile observability` 和
+`--env-file .env --env-file runtime.env`，并在改动 `.env` 前完成观测变量预检；`migrate` 命令保持 `--profile tools` 不变。
+
 staging 用 `compose.staging.yml`，且**不要**加 `--profile full`：R2 未配置时 worker 会退出并反复重启。
+staging 默认不启用观测栈；如确需手动启用，显式加 `--profile observability`，并在 `deploy/.env` 或环境变量中
+覆盖 `LOKI_PORT`、`PROMETHEUS_PORT`、`GRAFANA_PORT`、`ALERTMANAGER_PORT`，避免与同机 prod 的默认回环端口冲突；
+同时填齐 `runtime.env` 的观测变量并以 `--env-file .env --env-file runtime.env` 启动。
+
+配置静态校验（不启动容器，CI 的 lint job 也会跑）：
+
+```bash
+cd go/homework4 && make observability-config
+```
 
 ## 4. 回滚
 
@@ -140,3 +167,42 @@ rsync 同步 `deploy/` → 备份 → 检查迁移是否 dirty → `migrate up` 
 - Docker published port 会绕过 ufw，必须靠 `127.0.0.1:` 绑定，云安全组兜底。
 - 单机备份防不了主机丢失；备份要复制到 VPS 之外，并定期做恢复演练。
 - 单 app 容器 recreate 会有秒级停机；零停机要双副本 + Caddy 负载均衡，首版不做。
+
+## 8. 观测栈运维（prod）
+
+prod 启用 `--profile observability` 后会额外启动 `loki`、`alloy`、`grafana`、`prometheus`、`alertmanager` 五个容器，配置来自 `deploy/observability/`，与本地根 compose 使用同一份共享定义（见 [../docs/observability.md](../docs/observability.md)）。
+
+- **资源要求**：compose 已给五个服务设上限（Loki 0.5 CPU/512m、Prometheus 0.5/512m、Grafana 0.5/512m、Alloy 0.25/256m、Alertmanager 0.25/256m），合计约 2 CPU/2 GB 上限；VPS 还需给 db/api/worker 留余量，建议至少 4 GB 内存。Loki 7 天日志、Prometheus 15 天指标会占用宿主磁盘，需关注卷占用并设磁盘告警/清理策略。
+- **Docker socket 风险**：Alloy 只读挂载 `/var/run/docker.sock` 以读取容器日志。该 socket 权限很高，仅限受信宿主机启用观测栈，不要把 socket 挂进其它容器或暴露 Docker API；非默认 socket 可用 `DOCKER_SOCK` 指定；macOS Colima 本机演练保持默认 `/var/run/docker.sock`，不要把宿主 `$HOME/.colima/default/docker.sock` 填进去（容器 bind 源在 VM 内解析，会变成空目录）。
+- **查看入口（均只绑 `127.0.0.1`，需要本机或 SSH 端口转发）**：
+  - Grafana：`http://127.0.0.1:3000`，账号 `admin`，密码为 `runtime.env` 的 `GRAFANA_ADMIN_PASSWORD`；
+  - Prometheus：`http://127.0.0.1:9090`（targets/rules/alerts）；
+  - Loki：`http://127.0.0.1:3100`；
+  - Alertmanager：`http://127.0.0.1:9093`（`/api/v2/alerts`）；
+  - 应用指标只在容器网络 `api:9091`，由 Prometheus 抓取，宿主不发布 9091。
+- **查看日志/指标/告警**：
+
+```bash
+cd /opt/blog/prod
+# 观测栈与 api 日志
+docker compose --env-file .env --env-file runtime.env \
+  -f compose.base.yml -f compose.prod.yml --profile observability logs -f api loki alloy prometheus alertmanager grafana
+# 查看 Prometheus 抓取与告警
+curl -s http://127.0.0.1:9090/api/v1/targets
+curl -s http://127.0.0.1:9090/api/v1/rules
+curl -s http://127.0.0.1:9093/api/v2/alerts
+# 查看 Loki 规则（Loki 3.3.2）
+curl -s http://127.0.0.1:3100/prometheus/api/v1/rules
+```
+
+告警触发后的排查与恢复步骤见 [../docs/runbook.md](../docs/runbook.md) 的「告警处置」小节；告警邮件来自 Alertmanager 配置的 SMTP，`send_resolved: true` 会在恢复后补发恢复邮件。
+
+- **临时关闭观测栈（保留数据卷）**：
+
+```bash
+cd /opt/blog/prod
+docker compose --env-file .env --env-file runtime.env \
+  -f compose.base.yml -f compose.prod.yml --profile observability stop loki alloy grafana prometheus alertmanager
+```
+
+注意：重新执行 `deploy.sh prod` 或 `up -d` 会按 prod profile 再次拉起观测栈；**不要**对生产执行 `down -v`（会删掉数据库与观测数据卷）。如果只是排障临时停用，停用期间不产生日志/指标/告警，内存与端口释放后应尽快恢复。

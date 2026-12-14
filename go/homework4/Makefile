@@ -1,4 +1,4 @@
-.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix check-tests check-report verify mutation kafka-up kafka-topics worker outbox-relay mail-worker mailpit swagger
+.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix check-tests check-report verify mutation kafka-up kafka-topics worker outbox-relay mail-worker mailpit swagger observability-config
 
 N ?= 1
 V ?= 0
@@ -93,3 +93,7 @@ mailpit:
 # 重新生成 Swagger 文档到 docs/swagger/；swag 版本由 go.mod 的 tool 项钉死。
 swagger:
 	go tool swag init -g main.go -o docs/swagger --parseInternal
+
+# 观测配置静态校验：根/deploy compose、端口、告警规则、保留期与数据源。不启动容器。
+observability-config:
+	bash scripts/check-observability-config.sh

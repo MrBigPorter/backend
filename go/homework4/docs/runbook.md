@@ -900,3 +900,102 @@ UPDATE users SET email_verified_at = now() WHERE email_verified_at IS NULL;
 | outbox 积压持续增长 | relay 没起，或 Kafka 不可达 | 看 relay 日志与 `outbox.last_error`；`docker ps` 确认 `kafka-lab`，检查 topic |
 | 转码任务一直 `processing` | worker 崩溃，没回写状态 | 等 relay 的分钟级 stale 回收（阈值 35m）；查 `locked_at`、`error_code` |
 | relay 启动报 `kafka_brokers 不能为空` | 配置未加载 / 环境变量覆盖 | 在项目根目录运行；`printenv KAFKA_BROKERS` 看是否被清空 |
+
+## 告警处置
+
+本章覆盖观测栈（`--profile observability`）产生的五类告警。规则文件在 `deploy/observability/alerts.yml`（本地 dev 为 `alerts.dev.yml`，仅缩短 `for` 时长）与 `deploy/observability/loki-rules/rules.yml`，annotation 的 `runbook_url` 指向本小节。告警统一由 Alertmanager 按 `alertname` 分组发邮件，恢复后补发 resolved 邮件。
+
+### 通用前提与入口
+
+- **`LOG_LEVEL=info` 是日志告警前提**：应用每 5 分钟输出一条 INFO 级 `msg="heartbeat"`。启用观测栈的环境必须设 `LOG_LEVEL=info`；若设成 `warn`，心跳被过滤，`ApiLogSilence` 会误报。
+- **日志只写 stdout**：api 不落日志文件；Loki 日志标签为 `service="api"`，Alloy 通过 `blog_logs=api` 标签采集容器 stdout/stderr。
+- **常用排查地址**（全部只绑 `127.0.0.1`）：Alertmanager `http://127.0.0.1:9093/api/v2/alerts`；Prometheus `http://127.0.0.1:9090`；Loki `http://127.0.0.1:3100`（规则接口 `http://127.0.0.1:3100/prometheus/api/v1/rules`）；Grafana `http://127.0.0.1:3000`；本地 Mailpit 收件 `http://127.0.0.1:8025/api/v1/messages`。
+- **本地/生产命令**：本地用根 compose（Linux 与 macOS Colima 均默认挂载 `/var/run/docker.sock`）；生产在 `/opt/blog/prod` 用 `docker compose --env-file .env --env-file runtime.env -f compose.base.yml -f compose.prod.yml --profile observability ...`。启动顺序、端口和配置校验见 [observability.md](observability.md) 与 [deploy/README.md](../deploy/README.md)。
+- **恢复确认**：处理后等待规则恢复（Prometheus `for` 到期 / Loki 下一轮评估），确认 `/api/v2/alerts` 中对应告警消失或进入 resolved，并收到 resolved 邮件；若 `ApiDown` 正在触发，它会抑制同服务的 `ApiHigh5xxRatio` 与 `ApiPanic`，待 `ApiDown` 恢复后其余告警才会重新通知。
+
+### ApiHigh5xxRatio
+
+- **含义**：5 分钟窗口内 5xx 响应比例 > 5%，且总请求速率 > 0.1 req/s，持续 5 分钟（本地 dev 10 秒）；级别 critical，`service="api"`。最小请求速率用于避免低流量误报。
+- **排查**：
+
+```bash
+# 指标按状态码/路由拆解（Prometheus）
+curl -sG http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=sum by (status,route) (rate(http_requests_total{status=~"5.."}[5m]))'
+curl -sG http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=sum by (route) (rate(http_requests_total[5m]))'
+# 查最近 5xx 日志（Loki）
+curl -sG http://127.0.0.1:3100/loki/api/v1/query_range \
+  --data-urlencode 'query={service="api"} | json | status >= 500' --data-urlencode 'limit=50'
+# 本地或生产看 api 日志/健康
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/healthz
+```
+
+- **常见原因与恢复**：最近发布引入回归时按 `deploy/README.md` 回滚 `IMAGE_TAG`（schema 向前兼容，优先切回旧镜像）；依赖（数据库/Redis/R2）故障时先恢复依赖；确认 5xx 来自业务异常或 panic 时保留日志与 request id（访问日志只记 path，不记 query）。处理后在 Prometheus 看 5xx 比例回落并收到 resolved。
+
+### ApiDown
+
+- **含义**：Prometheus 抓取任务 `blog-api`（`api:9091/metrics`）失败，`up{job="blog-api"} == 0` 持续 1 分钟（本地 dev 10 秒）；级别 critical。它触发时会抑制同服务的 `ApiHigh5xxRatio` 与 `ApiPanic`。
+- **排查**：
+
+```bash
+curl -s http://127.0.0.1:9090/api/v1/targets
+curl -s -o /dev/null -w 'healthz=%{http_code}\n' http://127.0.0.1:8081/healthz   # 生产为 8080
+curl -s http://127.0.0.1:9091/metrics | head
+# 容器/进程是否在运行、日志是否崩溃退出
+docker ps -a --filter label=blog_logs=api
+docker logs --tail=100 <api-container> 2>&1 | grep -Ei 'error|panic|fatal'
+```
+
+- **常见原因与恢复**：api 进程崩溃/被 OOM kill/配置错误启动失败、端口未监听、观测网络或 Prometheus 抓取地址错误。查看容器退出码与最近日志；确认 `METRICS_ENABLED=true`、`METRICS_BIND=0.0.0.0:9091` 且 api 在 `observability` 网络；修复配置或回滚镜像后确认 `/healthz` 200、Prometheus target 变 `up`，等待 resolved。若仅 `api:9091` 不可达而主端口正常，检查指标开关与端口绑定（不要把 9091 误发布给宿主）。
+
+### AccessLogDropped
+
+- **含义**：`increase(access_log_dropped_total[5m]) > 0` 持续 1 分钟（本地 dev 10 秒）；级别 warning。访问日志异步队列满，丢弃了日志条目；指标计数器在抓取时反映累计丢弃数。
+- **排查**：
+
+```bash
+curl -s http://127.0.0.1:9091/metrics | grep -E 'access_log_dropped_total|http_inflight_requests'
+# 看队列丢弃上报日志（应用每 5 秒上报一次）
+docker logs --tail=200 <api-container> 2>&1 | grep -i 'dropped\|log queue'
+# 宿主磁盘/CPU/IO 是否饱和（Loki 或本地磁盘慢会反压日志消费）
+df -h; docker stats --no-stream
+```
+
+- **常见原因与恢复**：瞬时高并发或磁盘/CPU 饱和导致 stdout 消费慢；`LOG_QUEUE_SIZE` 配置过小。确认丢弃量是否继续增长：短期可通过降低流量/释放磁盘/CPU 或重启 api 恢复队列；不要为了不丢日志盲目把队列设得无限大，需结合内存评估。观察 `access_log_dropped_total` 不再增长，等待 resolved。日志丢失量可从指标差值估算，重要错误仍看 Loki 现有日志。
+
+### ApiPanic
+
+- **含义**：Loki 最近 1 分钟在 `{service="api"}` 日志中匹配到 `"panic recovered"`（只匹配 Recovery 中间件输出的短语，避免用户内容里的普通 panic 词误报）；级别 critical。
+- **排查**：
+
+```bash
+curl -sG http://127.0.0.1:3100/loki/api/v1/query_range \
+  --data-urlencode 'query={service="api"} |= "panic recovered"' --data-urlencode 'limit=20'
+# 同 request_id 的上下文日志（从 panic 行取 request id）
+curl -sG http://127.0.0.1:3100/loki/api/v1/query_range \
+  --data-urlencode 'query={service="api"} |= "<request_id>"' --data-urlencode 'limit=50'
+curl -s http://127.0.0.1:9090/api/v1/targets
+```
+
+- **常见原因与恢复**：Recovery 已把 panic 转成 500 响应，进程通常仍存活；按堆栈定位触发路由/请求输入，必要时先回滚最近发布。排查期间不要重启清掉日志上下文；确认无新增 panic 日志、`http_requests_total{status="500"}` 回落，等待 resolved。若与 `ApiDown` 同时出现，先按 `ApiDown` 恢复进程。
+
+### ApiLogSilence
+
+- **含义**：Loki 最近 10 分钟内没有收到 `{service="api"} |= "heartbeat"` 日志（`absent_over_time(...[10m])`）；级别 critical，表示进程或日志采集链路断流。心跳每 5 分钟一条，10 分钟无心跳容错一次漏采。
+- **排查**：
+
+```bash
+# 1) 确认应用配置是 LOG_LEVEL=info（warn 会过滤 heartbeat）
+docker exec <api-container> printenv LOG_LEVEL 2>/dev/null || true
+# 本地直接看容器日志是否有 heartbeat
+docker logs --since=15m <api-container> 2>&1 | grep 'heartbeat'
+# 2) 确认 api 存活与 Prometheus 抓取是否正常
+curl -s http://127.0.0.1:9090/api/v1/targets
+docker ps --filter label=blog_logs=api
+# 3) 确认 Alloy/Loki 链路
+docker logs --tail=100 <alloy-container> 2>&1
+curl -s http://127.0.0.1:3100/ready
+curl -sG http://127.0.0.1:3100/loki/api/v1/query_range \
+  --data-urlencode 'query=count_over_time({service="api"} |= "heartbeat" [15m])'
+```
+
+- **常见原因与恢复**：① `LOG_LEVEL` 被设成 `warn`/`error`（最常见误报）——改为 `info` 并重启 api；② api 已挂（通常同时有 `ApiDown`）——先恢复进程；③ Alloy 未运行/连不上 Docker socket（确认 `/var/run/docker.sock` 在 Alloy 容器内是 socket；Colima 不要设宿主 colima 路径）/容器缺少 `blog_logs=api` 标签——修复采集链路；④ Loki 不可用或 10 分钟保留期配置异常——查看 Loki 日志/磁盘。修复后等到下一条 heartbeat 进入 Loki（必要时等规则窗口），确认 Loki 查到心跳并收到 resolved。不要靠调大 `for` 掩盖 `LOG_LEVEL=warn` 配置错误。

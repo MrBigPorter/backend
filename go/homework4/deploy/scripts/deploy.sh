@@ -13,6 +13,63 @@ esac
 env_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$env_dir"
 
+# 只读取变量值用于非空检查；错误信息只列变量名，不输出任何值。
+runtime_env_file="${RUNTIME_ENV_FILE:-$env_dir/runtime.env}"
+
+read_env_value() {
+  local key="$1" line val="" trimmed
+  if [ -n "${!key:-}" ]; then
+    printf '%s' "${!key}"
+    return 0
+  fi
+  [ -f "$runtime_env_file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    case "$trimmed" in
+      ''|'#'*) continue ;;
+      export\ *) trimmed="${trimmed#export }" ;;
+    esac
+    if [[ "$trimmed" == *=* ]] && [ "${trimmed%%=*}" = "$key" ]; then
+      val="${trimmed#*=}"
+      val="${val%"${val##*[![:space:]]}"}"
+      case "$val" in
+        \"*\") val="${val:1:${#val}-2}" ;;
+        \'*\') val="${val:1:${#val}-2}" ;;
+      esac
+    fi
+  done <"$runtime_env_file"
+  printf '%s' "$val"
+}
+
+preflight_observability() {
+  local key val missing=() smtp_user smtp_password
+  if [ ! -f "$runtime_env_file" ]; then
+    echo "prod 启用观测栈需要 runtime.env：$runtime_env_file 不存在" >&2
+    exit 1
+  fi
+  for key in GRAFANA_ADMIN_PASSWORD ALERT_EMAIL_TO ALERT_SMTP_HOST ALERT_SMTP_PORT ALERT_SMTP_FROM; do
+    val="$(read_env_value "$key")"
+    [ -n "$val" ] || missing+=("$key")
+  done
+  smtp_user="$(read_env_value ALERT_SMTP_USER)"
+  smtp_password="$(read_env_value ALERT_SMTP_PASSWORD)"
+  if [ -n "$smtp_user" ] && [ -z "$smtp_password" ]; then
+    missing+=("ALERT_SMTP_PASSWORD")
+  fi
+  if [ -z "$smtp_user" ] && [ -n "$smtp_password" ]; then
+    missing+=("ALERT_SMTP_USER")
+  fi
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "prod 启用观测栈缺少必填变量或值为空：${missing[*]}" >&2
+    echo "请在 $runtime_env_file 补齐（仅列出变量名，不输出变量值）" >&2
+    exit 1
+  fi
+}
+
+if [ "$env_name" = "prod" ]; then
+  preflight_observability
+fi
+
 new_tag="${IMAGE_TAG:?IMAGE_TAG 未设置}"
 # 只接受安全的 tag 字符；不允许空、空格、引号或斜杠。
 [[ "$new_tag" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || { echo "IMAGE_TAG 非法: $new_tag" >&2; exit 2; }
@@ -27,7 +84,8 @@ flock -n 9 || { echo "已有部署在执行" >&2; exit 1; }
 compose=(docker compose)
 migrate_cmd=(docker compose)
 if [ "$env_name" = "prod" ]; then
-  compose+=(--profile full)
+  # 生产启用观测栈；同时显式读取 .env 与 runtime.env 做插值（Grafana 密码来自 runtime.env）。
+  compose+=(--profile full --profile observability --env-file .env --env-file runtime.env)
 fi
 compose+=(-f compose.base.yml -f "compose.$env_name.yml")
 migrate_cmd+=(--profile tools -f compose.base.yml -f "compose.$env_name.yml")

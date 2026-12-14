@@ -543,7 +543,12 @@ head -c 1024 /tmp/sample-h264.mp4 > /tmp/truncated.mp4
   - 配置（`config/config_test.go`）：`TestLoadMetricsDefaults`、`TestLoadMetricsEnvOverride`、`TestValidateMetricsBindRejectsInvalid`（缺端口、越界、带 `http://` 前缀均启动失败；关闭时允许空地址）。
   - 进程生命周期（`internal/app/metrics_test.go`）：`TestStartMetricsServer`（启动并抓取）、`TestStartMetricsServerPortInUse`（端口占用返回错误）、`TestMetricsServerShutdown`（端口释放、`Serve` 返回 `http.ErrServerClosed`、重复 Shutdown 安全）、`TestMetricsDisabledNoListener`（关闭时不监听）、`TestHeartbeat`（按周期输出 `msg=heartbeat` 与 `uptime`，停止后退出不再输出）。
   - 装配（`internal/app/build_test.go`）：`TestBuildWiresDependencies` 断言 `d.metrics` 非 nil。
-- CI：`go test -race` + golangci-lint 通过
+- 6b-2 日志与告警（`add-log-alerting`，不改 Go 代码/迁移）：
+  - 配置静态校验：`scripts/check-observability-config.sh`（`make observability-config`，CI lint job 必跑）用 `docker compose config --format json` 解析根与 deploy 组合，断言五服务与 `observability` profile、所有发布端口 `host_ip=127.0.0.1` 且无 `0.0.0.0`、观测 bind 挂载源存在、告警名齐全（`ApiHigh5xxRatio`/`ApiDown`/`AccessLogDropped`/`ApiPanic`/`ApiLogSilence`）、`runbook_url` 锚点、Loki 7 天/Prometheus 15 天保留、Grafana 数据源与看板、Alertmanager 模板仅变量引用且开启 resolved/ApiDown 抑制。
+  - 反例：临时副本中把 Loki 端口改为 `0.0.0.0` 或重命名 `ApiDown`，脚本必须非零退出并指出原因（不改工作区）。`deploy.sh` 部署预检缺观测变量/认证变量不成对时非零退出，输出只含变量名不含值。
+  - 本地端到端与故障演练（记录在 `docs/drills/2026-12-14-observability-alerting.md`）：`--profile observability` 起栈并验证 `8081/healthz`、`9091/metrics`、Prometheus/Grafana 就绪与数据源健康、Loki 能查 `{service="api"}` JSON 日志、看板面板有数据；`xargs -P 50` 发 500 并发请求核对 `http_requests_total` 增量、`http_inflight_requests` 回 0、Loki 日志条数与标签无原始 ID/路径、日志无密码/token 明文；kill api 触发 `ApiDown` 并确认恢复 resolved；向 api stdout 注入 `panic recovered` 触发 `ApiPanic`；`LOG_QUEUE_SIZE=1` 并发触发 `AccessLogDropped`；停 api/日志链路等待 10 分钟验证 `ApiLogSilence`；每步核对 Alertmanager `/api/v2/alerts` 与 Mailpit 收件/恢复邮件。
+  - 生命周期与保留：`down`（不带 `-v`）再 `up` 后 Loki/Prometheus 卷与 Grafana provisioning/规则仍在；正常关闭 api 无 panic 噪音；核对 Loki `retention_period=168h`、compactor 清理与 Prometheus `--storage.tsdb.retention.time=15d` 运行时参数，最近 24h 日志/指标可查。
+- CI：`go test -race` + golangci-lint + `make observability-config` 通过
 - 覆盖率：service ≥ 70%
 - 发布演练：迁移后跑旧版本接口用例，验证向后兼容
 

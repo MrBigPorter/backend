@@ -25,7 +25,7 @@
 | 镜像 | postgres:18-alpine |
 | 容器名 | blog-db |
 | 账号/密码/库 | blog / blog / blog |
-| 端口 | 宿主机 5433 → 容器 5432（仅开发期映射） |
+| 端口 | 宿主机 `127.0.0.1:5433` → 容器 5432（仅开发期映射，只绑回环） |
 | 数据卷 | pg_data:/var/lib/postgresql（18+ 新布局，数据在子目录 `18/docker`） |
 | 健康检查 | pg_isready -U blog -d blog（5s 间隔） |
 
@@ -113,7 +113,7 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 - 优先级：环境变量 > 配置文件（Viper `AutomaticEnv` + `SetEnvKeyReplacer(".", "_")`）
 - 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT` 覆盖 yaml，不把密钥写进文件；连接池用 `DB_MAX_OPEN_CONNS`、`DB_MAX_IDLE_CONNS`、`DB_CONN_MAX_LIFETIME`、`DB_CONN_MAX_IDLE_TIME`（如 `30m`）覆盖；请求与后台任务用 `REQUEST_TIMEOUT`、`VIEW_FLUSH_INTERVAL`、`VIEW_FLUSH_TIMEOUT`、`VIEW_FLUSH_BATCH_SIZE`、`LOG_QUEUE_SIZE` 覆盖；缓存用 `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB`、`CACHE_TTL_SECONDS` 覆盖；限流用 `RATE_LIMIT_ENABLED`、`RATE_LIMIT_RPS`、`RATE_LIMIT_BURST`、`RATE_LIMIT_IDLE_SECONDS` 覆盖；指标用 `METRICS_ENABLED`、`METRICS_BIND` 覆盖
 - 日志只写 stdout，不落文件、不进数据库；`LOG_LEVEL` 支持 `debug/info/warn/error`，`LOG_FORMAT` 支持 `text/json`，非法值启动失败
-- prod 默认 `warn`：2xx 访问日志不出，排障时临时 `LOG_LEVEL=info`；采集、存储与告警链路见 [roadmap.md](roadmap.md)「日志与可观测链路」
+- prod 默认 `warn`：2xx 访问日志不出；**启用观测栈告警的环境必须设 `LOG_LEVEL=info`**，否则每 5 分钟的 `heartbeat` 日志被过滤，Loki `ApiLogSilence` 会误报。排障时临时 `LOG_LEVEL=info`；采集、存储与告警链路见 [observability.md](observability.md)
 - 启动校验：`env` 只能是 `dev/test/prod`；端口 1–65535；`DATABASE_URL` 去空白后非空；`JWT_SECRET` 非空，且 prod 拒绝开发默认值。任一不满足都在连库、监听前退出
 - 运行模式：prod 时 `router.New` 在创建 engine 前设 `gin.ReleaseMode`，日志不再打印路由表；dev/test 为 debug
 - 可信代理：由 `trusted_proxies` 配置，空值等价于 `SetTrustedProxies(nil)`，不信任任何代理；`ClientIP()` 取 TCP 对端地址，`X-Forwarded-For` / `X-Real-IP` 不会被采信。反代与 Swagger / CORS 详见 §3.3
@@ -146,7 +146,7 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 
 - 启动校验：`mail_verify_base_url` 非空且为 http/https 完整地址；`mail_workers` 1–8；`mail_max_attempts` 1–10；发送超时 1–30s；stale lock 1–30m 且大于发送超时；关闭宽限 5s–1m；保留期 1–365 天；topic/消费组非空；退避可解析；SMTP 端口 1–65535、TLS 模式三选一。`mail_enabled=true` 时 `smtp_host`、`smtp_from` 必填，且 `smtp_from` 必须能通过 `mail.ParseAddress`
 - 关闭邮件功能：`mail_enabled=false` 时 worker 在连库、连 SMTP 之前正常退出，进程不会反复重启
-- 本地 Mailpit：`docker compose up -d mailpit mail-worker`；1025 是 SMTP 端口，8025 是 Web UI。Mailpit 无认证、明文，只用于本地
+- 本地 Mailpit：`docker compose up -d mailpit mail-worker`；`127.0.0.1:1025` 是 SMTP 端口，`http://127.0.0.1:8025` 是 Web UI。Mailpit 无认证、明文，只用于本地
 - 优先级与其它配置一致：环境变量 > yaml。生产只通过环境变量注入 `SMTP_*`，yaml 里保持空值
 - 日志脱敏：只记 `delivery_id/event_type/attempt`；收件邮箱、`template_data`、SMTP 密码绝不进日志
 
@@ -175,8 +175,26 @@ rate_limit_idle_seconds: 300  # 超过 5 分钟未出现的 IP 从 map 中回收
 
 - 指标只走独立端口 `GET /metrics`，主端口 8080 不提供 `/metrics`（404）
 - 监听失败（端口占用等）直接让启动失败，不静默降级；关闭超时只记日志，不改变退出码
+- 容器部署（`deploy/runtime.env`）设 `METRICS_ENABLED=true`、`METRICS_BIND=0.0.0.0:9091`，由同 `observability` 网络的 Prometheus 抓 `api:9091`；**不要把 9091 发布到宿主**。本地 `--profile observability` 的 `api` 容器同样监听 `0.0.0.0:9091`，仅发布回环 `127.0.0.1:9091`
 - 完整指标清单、标签规则与排错见 `docs/observability.md`
 - 验证：`curl -s http://127.0.0.1:9091/metrics | grep -E 'http_requests_total|db_pool_'`
+
+### 3.5 可观测栈与告警邮件（`--profile observability`）
+
+| key | 默认 | 说明 |
+|---|---|---|
+| `GRAFANA_ADMIN_PASSWORD` | 根 compose 本地默认 `blog-local-admin`；prod 无默认 | Grafana 管理员密码，只从环境注入；prod 启用观测栈前必须在 `runtime.env` 填写 |
+| `ALERT_EMAIL_TO` | 根 compose `ops@blog.local` | 告警收件地址；prod 必填 |
+| `ALERT_SMTP_HOST` | 根 compose `mailpit` | Alertmanager SMTP 主机；prod 必填 |
+| `ALERT_SMTP_PORT` | 根 compose `1025`；示例模板 `587` | Alertmanager SMTP 端口 |
+| `ALERT_SMTP_USER` / `ALERT_SMTP_PASSWORD` | 空 | 需要认证时成对填写；只在 `runtime.env` / 根 compose 本地默认中，绝不进仓库配置与日志 |
+| `ALERT_SMTP_FROM` | 根 compose `alertmanager@blog.local` | 告警邮件发件地址；prod 必填 |
+| `ALERT_SMTP_REQUIRE_TLS` | 根 compose `false`；示例模板 `true` | 根本地 Mailpit 无 TLS；生产真实 SMTP 通常为 `true` |
+
+- 与 mail-worker 的 `SMTP_*` 分开：`ALERT_SMTP_*` 专供 Alertmanager 发告警邮件，`SMTP_*` 供业务通知邮件
+- 本地演练用根 compose 的 Mailpit（`mailpit:1025`，无认证/无 TLS），根 compose 已注入本地默认值；生产由 `deploy/compose.base.yml` 通过 `runtime.env` 注入，`deploy.sh prod` 启动前检查必填变量非空且报错不打印值
+- `LOG_LEVEL=info` 是日志告警前提，见 §3.4 与 §3 日志说明
+- 完整组件、端口、保留期与排查见 [observability.md](observability.md)，告警处置见 [runbook.md](runbook.md)
 
 ## 4. Go 模块与依赖
 

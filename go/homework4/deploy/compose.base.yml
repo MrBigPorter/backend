@@ -6,6 +6,10 @@
 #   prod:    docker compose -f compose.base.yml -f compose.prod.yml --profile full ...
 name: ${COMPOSE_PROJECT_NAME:-blog}
 
+include:
+  - path: observability/compose.observability.yml
+    env_file: observability/deploy.env
+
 x-logging: &default-logging
   driver: json-file
   options:
@@ -132,7 +136,9 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
-    networks: [internal, egress]
+    labels:
+      blog_logs: api
+    networks: [internal, egress, observability]
     restart: unless-stopped
     # 优雅关闭最多等 35s，给 Docker 留余量。
     stop_grace_period: 40s
@@ -140,6 +146,8 @@ services:
     cpus: 1
     mem_limit: 512m
 
+  # 观测栈变量（Grafana 密码、告警 SMTP、收件人）由 runtime.env 注入；
+  # 其余观测服务只读挂载共享配置，不需要宿主环境变量。
   # 一次性迁移。部署脚本显式执行：
   #   docker compose --profile tools run --rm migrate up
   migrate:
@@ -223,6 +231,9 @@ networks:
     internal: true
   # api/relay/worker 需要访问 R2；同时接 internal 才能连 db/kafka。
   egress:
+  # 观测组件与 api 互通；不直接暴露宿主端口以外流量。
+  observability:
+    internal: true
 
 volumes:
   pg_data:

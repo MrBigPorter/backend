@@ -56,6 +56,10 @@ jobs:
       - name: go build
         run: go build ./...
 
+      # 只做 docker compose config 解析与静态检查，不启动容器。
+      - name: observability config
+        run: make observability-config
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20

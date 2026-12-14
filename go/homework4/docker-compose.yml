@@ -1,3 +1,7 @@
+include:
+  - path: deploy/observability/compose.observability.yml
+    env_file: deploy/observability/dev.env
+
 services:
   db:
     image: postgres:18-alpine
@@ -7,7 +11,7 @@ services:
       POSTGRES_PASSWORD: blog
       POSTGRES_DB: blog
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - pg_data:/var/lib/postgresql
     healthcheck:
@@ -21,7 +25,7 @@ services:
     image: redis:7-alpine
     container_name: blog-redis
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -37,7 +41,7 @@ services:
     container_name: blog-kafka
     ports:
       # 宿主 19092 避开本机已有的 kafka-lab（它占着 9092）。
-      - "19092:29092"
+      - "127.0.0.1:19092:29092"
     environment:
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
       KAFKA_NODE_ID: 1
@@ -64,13 +68,14 @@ services:
       start_period: 20s
     restart: unless-stopped
 
-  # 本地收信服务器：SMTP 1025，Web UI http://localhost:8025。
+  # 本地收信服务器：SMTP 1025，Web UI http://127.0.0.1:8025。
   mailpit:
     image: axllent/mailpit:v1.21.8
     container_name: blog-mailpit
     ports:
-      - "1025:1025"
-      - "8025:8025"
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
+    networks: [default, observability]
     environment:
       MP_MAX_MESSAGES: 5000
       MP_SMTP_AUTH_ACCEPT_ANY: 1
@@ -172,6 +177,63 @@ services:
       mailpit:
         condition: service_healthy
     restart: unless-stopped
+
+  # 仅随 --profile observability 启动，供本地观测栈采集日志与指标。
+  api:
+    build:
+      context: .
+      target: api
+    profiles: ["observability"]
+    environment:
+      CONFIG_ENV: dev
+      DATABASE_URL: postgres://blog:blog@db:5432/blog?sslmode=disable
+      REDIS_ADDR: redis:6379
+      KAFKA_BROKERS: kafka:9092
+      LOG_FORMAT: json
+      LOG_LEVEL: info
+      METRICS_BIND: 0.0.0.0:9091
+    ports:
+      - "127.0.0.1:8081:8080"
+      - "127.0.0.1:9091:9091"
+    labels:
+      blog_logs: api
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks: [default, observability]
+
+  # 本地默认：Grafana 用开发默认密码，Prometheus 挂 dev 规则，Alertmanager 指 Mailpit。
+  grafana:
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-blog-local-admin}
+
+  prometheus:
+    command:
+      - --config.file=/etc/prometheus/prometheus.dev.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.listen-address=0.0.0.0:9090
+
+  alertmanager:
+    depends_on:
+      mailpit:
+        condition: service_started
+    environment:
+      ALERT_SMTP_HOST: mailpit
+      ALERT_SMTP_PORT: "1025"
+      ALERT_SMTP_USER: ""
+      ALERT_SMTP_PASSWORD: ""
+      ALERT_SMTP_FROM: alertmanager@blog.local
+      ALERT_EMAIL_TO: ops@blog.local
+      ALERT_SMTP_REQUIRE_TLS: "false"
+
+networks:
+  observability:
+  egress:
 
 volumes:
   pg_data:

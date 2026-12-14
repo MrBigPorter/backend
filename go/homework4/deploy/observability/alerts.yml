@@ -1,0 +1,42 @@
+groups:
+  - name: blog-api
+    rules:
+      - alert: ApiHigh5xxRatio
+        expr: |
+          (
+            sum(rate(http_requests_total{status=~"5.."}[5m]))
+            /
+            sum(rate(http_requests_total[5m]))
+          ) > 0.05
+          and
+          sum(rate(http_requests_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: critical
+          service: api
+        annotations:
+          summary: "API 5xx 响应比例超过 5%"
+          description: "最近 5 分钟 5xx 比例超过 5%，且请求速率大于 0.1 req/s。"
+          runbook_url: "docs/runbook.md#告警处置"
+
+      - alert: ApiDown
+        expr: up{job="blog-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: api
+        annotations:
+          summary: "API 指标抓取失败或进程不可用"
+          description: "Prometheus 连续 1 分钟无法抓取 api:9091。"
+          runbook_url: "docs/runbook.md#告警处置"
+
+      - alert: AccessLogDropped
+        expr: increase(access_log_dropped_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          service: api
+        annotations:
+          summary: "访问日志队列已发生丢弃"
+          description: "最近 5 分钟 access_log_dropped_total 有增长，检查日志队列容量与下游阻塞。"
+          runbook_url: "docs/runbook.md#告警处置"

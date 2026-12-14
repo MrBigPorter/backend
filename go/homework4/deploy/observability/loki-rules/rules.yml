@@ -1,0 +1,22 @@
+groups:
+  - name: blog-api-logs
+    rules:
+      - alert: ApiPanic
+        expr: count_over_time({service="api"} |= "panic recovered" [1m]) > 0
+        labels:
+          severity: critical
+          service: api
+        annotations:
+          summary: "API 日志出现 panic recovered"
+          description: "最近 1 分钟 api 日志包含 panic recovered，检查进程状态与恢复堆栈。"
+          runbook_url: "docs/runbook.md#告警处置"
+
+      - alert: ApiLogSilence
+        expr: absent_over_time({service="api"} |= "heartbeat" [10m])
+        labels:
+          severity: critical
+          service: api
+        annotations:
+          summary: "API 超过 10 分钟没有 heartbeat 日志"
+          description: "最近 10 分钟 Loki 未收到 api heartbeat，检查进程、Alloy 日志链路以及 LOG_LEVEL=info。"
+          runbook_url: "docs/runbook.md#告警处置"
