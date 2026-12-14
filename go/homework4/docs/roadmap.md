@@ -14,7 +14,7 @@
 | 4 | 用户体系 | 昵称、头像绑定、角色、改密码、评论审核/管理员 | RBAC（DB 权威 role，不入 JWT）、RequireAdmin、评论审核状态机 | 加列回填、`avatar_file_id` 外键、大小写不敏感唯一索引 | 已完成并归档（2026-12-10，迁移 000007） |
 | 4.5a | 异步邮件/通知 | 注册欢迎、登录提醒、改密通知、评论审核结果 | 复用事务性 outbox 与 Kafka，`mail-worker` + SMTP，失败重试与死信 | 000008 通知投递表、唯一事件键 | 已完成并归档（2026-12-11，`add-notification-pipeline`）；唯一未验证：compose 内 Mailpit 受 Docker Hub 阻断，收信以宿主机二进制补验 |
 | 4.5b | 邮箱验证 | 一次性验证链接、重发、未验证登录门禁 | token 只存哈希、发送时生成与轮换、存量用户回填、双层冷却 | 000009 `users.email_verified_at` + `email_verification_tokens` | 已实现并验收（2026-12-13，`add-email-verification`） |
-| 5 | 标签系统 | 标签、按标签筛选 | GORM many2many | 关联表、复合主键、唯一约束 | 可交付 |
+| 5 | 标签系统 | 标签、按标签筛选 | GORM many2many | 关联表、复合主键、唯一约束 | 已完成并归档（`2026-12-14-add-tags`；迁移 000010_tags） |
 | 6 | 生产化收尾 | 无新业务 | Prometheus、Swagger、CORS、CI、lint、全量测试、日志采集（Vector/Alloy → Loki → Grafana）、发布演练 | 版本升级演练、兼容旧代码发布 | 可交付 |
 | 7 | 并发与高负载专项 | 详情聚合、缓存击穿防护、审核/通知队列、计数分片 | errgroup、singleflight、worker pool、atomic 分片、pprof/goleak、连接池调优、Kafka 日志缓冲演练 | 无新增结构（点赞分片依赖点赞功能） | 压测报告 + 并发测试 |
 

@@ -9,6 +9,7 @@ import (
 
 	"log/slog"
 	"math/rand/v2"
+	"sort"
 	"sync/atomic"
 	"time"
 
@@ -57,6 +58,7 @@ type postSnapshot struct {
 	UserID    uint      `json:"user_id"`
 	Username  string    `json:"username"`
 	Status    string    `json:"status"`
+	Tags      []string  `json:"tags"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -70,8 +72,15 @@ func NewPostService(posts repository.PostRepository) *PostService {
 	}
 }
 
-// Create 校验并创建文章，返回带作者信息的文章。
+// Create 校验并创建文章（不带标签），返回带作者信息的文章。
 func (s *PostService) Create(ctx context.Context, userID uint, title, content string, status *string) (*models.Post, error) {
+	return s.CreateWithTags(ctx, userID, title, content, status, nil)
+}
+
+// CreateWithTags 校验并创建文章，文章与标签在同一 repository 事务里写入。
+// tags 为空/nil 表示不挂标签；标签先归一化，非法返回 ErrInvalidInput，
+// 超过 5 个返回 ErrTooManyTags。
+func (s *PostService) CreateWithTags(ctx context.Context, userID uint, title, content string, status *string, tags []string) (*models.Post, error) {
 	// 标题 trim 后按字符计 1–200，校验函数返回 trim 后的值
 	newTitle, err := validatePostTitle(title)
 	if err != nil {
@@ -91,6 +100,12 @@ func (s *PostService) Create(ctx context.Context, userID uint, title, content st
 		postStatus = *status
 	}
 
+	//标签归一化：入库只接受清洗后的名字
+	tagNames, err := normalizeTagNames(tags)
+	if err != nil {
+		return nil, err
+	}
+
 	// 作者只取自鉴权上下文，不读请求体
 	post := models.Post{
 		UserID:  userID,
@@ -98,11 +113,11 @@ func (s *PostService) Create(ctx context.Context, userID uint, title, content st
 		Content: content,
 		Status:  postStatus,
 	}
-	// 写库，GORM 会回填 ID 与创建/更新时间
-	if err := s.posts.Create(ctx, &post); err != nil {
+	// 写库：文章、标签、关联同一事务，GORM 会回填 ID 与创建/更新时间
+	if err := s.posts.CreateWithTags(ctx, &post, tagNames); err != nil {
 		return nil, err
 	}
-	// 再查一次以加载作者，响应里需要 username
+	// 再查一次以加载作者与标签，响应里需要 username 和 tags
 	created, err := s.posts.FindByID(ctx, post.ID)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
@@ -118,14 +133,26 @@ func (s *PostService) Create(ctx context.Context, userID uint, title, content st
 
 // List 返回全部文章，最新在前；无数据时返回空切片而不是 nil。
 func (s *PostService) List(ctx context.Context, query string, params pagination.Params) (pagination.Page[models.Post], error) {
+	return s.ListWithTag(ctx, query, "", params)
+}
+
+// ListWithTag 在 List 基础上按标签精确筛选；tag 为空表示不筛选。
+// 标签参数先归一化，非法值返回 ErrInvalidInput（不查库）。
+func (s *PostService) ListWithTag(ctx context.Context, query, tag string, params pagination.Params) (pagination.Page[models.Post], error) {
 	//1.校验搜索词
 	q, err := validateSearchQuery(query)
 	if err != nil {
 		return pagination.Page[models.Post]{}, err
 	}
-	// 2. 调 repository，参数原样传
+	//2.校验标签参数
+	t, err := normalizeTagFilter(tag)
+	if err != nil {
+		return pagination.Page[models.Post]{}, err
+	}
+	// 3. 调 repository，参数原样传
 	posts, total, err := s.posts.ListPublished(ctx, repository.PostListOptions{
 		Query:  q,
+		Tag:    t,
 		Limit:  params.Limit,
 		Offset: params.Offset,
 	})
@@ -270,11 +297,18 @@ func (s *PostService) applyViewCount(_ context.Context, post *models.Post) *mode
 	return post
 }
 
-// Update 局部更新文章；判断顺序固定为 400 → 404 → 403。
+// Update 局部更新文章（不动标签）；判断顺序固定为 400 → 404 → 403。
 func (s *PostService) Update(ctx context.Context, isAdmin bool, userID, postID uint, title, content *string) (*models.Post, error) {
-	// 1. 两个字段都没传视为参数错误；传了的字段必须合法
-	// *string 才能区分“没传”（nil）和“传了空串”
-	if title == nil && content == nil {
+	return s.UpdateWithTags(ctx, isAdmin, userID, postID, title, content, nil)
+}
+
+// UpdateWithTags 局部更新文章与标签。
+// tags 三态：nil 不动标签；&[]string{} 清空；非空整体替换（归一化后写入）。
+// 判断顺序固定为 400 → 404 → 403，字段与标签在同一 repository 事务里落库。
+func (s *PostService) UpdateWithTags(ctx context.Context, isAdmin bool, userID, postID uint, title, content *string, tags *[]string) (*models.Post, error) {
+	// 1. 没有任何字段/标签要改视为参数错误；传了的必须合法
+	// *string/*[]string 才能区分“没传”（nil）和“传了空值”
+	if title == nil && content == nil && tags == nil {
 		return nil, ErrInvalidInput
 	}
 
@@ -291,6 +325,16 @@ func (s *PostService) Update(ctx context.Context, isAdmin bool, userID, postID u
 		if err := validatePostContent(*content); err != nil {
 			return nil, err
 		}
+	}
+
+	// 标签归一化；nil 保持 nil（不动），空切片保持空（清空）
+	var tagNames *[]string
+	if tags != nil {
+		normalized, err := normalizeTagNames(*tags)
+		if err != nil {
+			return nil, err
+		}
+		tagNames = &normalized
 	}
 
 	// 2. 先查文章：不存在返回 404，优先于作者判断。
@@ -318,13 +362,14 @@ func (s *PostService) Update(ctx context.Context, isAdmin bool, userID, postID u
 	if content != nil {
 		updates["content"] = *content
 	}
-	// 5. WHERE 里再带一次 user_id，防止预查之后文章易主；
+	// 5. 字段与标签同一事务；updates 为空时 repository 会先确认文章存在。
+	//    WHERE 里再带一次 user_id，防止预查之后文章易主；
 	//    文章若已被并发删除，RowsAffected 为 0，按 404 处理。
 	var rows int64
 	if isAdmin {
-		rows, err = s.posts.UpdateFieldsAsAdmin(ctx, postID, updates)
+		rows, err = s.posts.UpdateFieldsWithTagsAsAdmin(ctx, postID, updates, tagNames)
 	} else {
-		rows, err = s.posts.UpdateFields(ctx, postID, userID, updates)
+		rows, err = s.posts.UpdateFieldsWithTags(ctx, postID, userID, updates, tagNames)
 	}
 
 	if err != nil {
@@ -333,9 +378,9 @@ func (s *PostService) Update(ctx context.Context, isAdmin bool, userID, postID u
 	if rows == 0 {
 		return nil, ErrPostNotFound
 	}
-	// 写成功才失效：下一次公开详情回库读到新内容。
+	// 写成功才失效：下一次公开详情回库读到新内容和新标签。
 	s.invalidatePostCache(ctx, postID)
-	// 6. 重新查询，返回更新后的字段和作者信息
+	// 6. 重新查询，返回更新后的字段、作者与标签
 	updated, err := s.posts.FindByID(ctx, postID)
 	if errors.Is(err, repository.ErrNotFound) {
 		return nil, ErrPostNotFound
@@ -582,20 +627,34 @@ func (s *PostService) FlushAllViews(ctx context.Context, limit int) (int, error)
 	}
 }
 
+// newPostSnapshot 把文章压成缓存快照。标签只存名字并按字典序排好，
+// 命中缓存时输出顺序与查库路径一致。
 func newPostSnapshot(p *models.Post) postSnapshot {
+	names := make([]string, len(p.Tags))
+	for i, tag := range p.Tags {
+		names[i] = tag.Name
+	}
+	sort.Strings(names)
+
 	return postSnapshot{
 		ID: p.ID, Title: p.Title, Content: p.Content,
 		UserID: p.UserID, Username: p.User.Username, Status: p.Status,
+		Tags:      names,
 		CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
 	}
 }
 
 func (s postSnapshot) toPost() *models.Post {
+	tags := make([]models.Tag, len(s.Tags))
+	for i, name := range s.Tags {
+		tags[i] = models.Tag{Name: name}
+	}
+
 	return &models.Post{
 		ID: s.ID, Title: s.Title, Content: s.Content,
 		UserID: s.UserID,
 		User:   models.UserPublic{ID: s.UserID, Username: s.Username},
-		Status: s.Status, CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt,
+		Status: s.Status, Tags: tags, CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt,
 	}
 }
 

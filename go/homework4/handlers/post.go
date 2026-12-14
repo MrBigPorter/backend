@@ -49,8 +49,8 @@ func (h *PostHandler) Create(c *gin.Context) {
 		response.Unauthorized(c, "登录已失效，请重新登录")
 		return
 	}
-	//创建文章
-	post, err := h.post.Create(c.Request.Context(), userID, req.Title, req.Content, req.Status)
+	//创建文章（含可选标签）
+	post, err := h.post.CreateWithTags(c.Request.Context(), userID, req.Title, req.Content, req.Status, req.Tags)
 	//判断错误类型
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidInput) {
@@ -59,6 +59,11 @@ func (h *PostHandler) Create(c *gin.Context) {
 		}
 		if errors.Is(err, service.ErrInvalidStatus) {
 			response.BusinessBadRequest(c, "状态不合法") // 400/40001
+			return
+		}
+		// 标签数量是业务规则（每篇最多 5 个），复用 40001
+		if errors.Is(err, service.ErrTooManyTags) {
+			response.BusinessBadRequest(c, "标签最多 5 个") // 400/40001
 			return
 		}
 		logger.FromContext(c.Request.Context()).Error("create post failed", "err", err)
@@ -106,8 +111,8 @@ func (h *PostHandler) List(c *gin.Context) {
 		return
 	}
 
-	// 2. q 原样传，trim/长度校验在 service 里
-	page, err := h.post.List(c.Request.Context(), c.Query("q"), params)
+	// 2. q 与 tag 原样传，trim/长度校验在 service 里
+	page, err := h.post.ListWithTag(c.Request.Context(), c.Query("q"), c.Query("tag"), params)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidInput) {
 			response.BadRequest(c, "参数不合法")
@@ -148,11 +153,16 @@ func (h *PostHandler) Update(c *gin.Context) {
 		return
 	}
 	//2.调用service，判断报错类型
-	post, err := h.post.Update(c.Request.Context(), currentIsAdmin(c), userID, uint(id), req.Title, req.Content)
+	post, err := h.post.UpdateWithTags(c.Request.Context(), currentIsAdmin(c), userID, uint(id), req.Title, req.Content, req.Tags)
 	if err != nil {
 		//参数不合法
 		if errors.Is(err, service.ErrInvalidInput) {
 			response.BadRequest(c, "参数不合法")
+			return
+		}
+		// 标签数量是业务规则（每篇最多 5 个），复用 40001
+		if errors.Is(err, service.ErrTooManyTags) {
+			response.BusinessBadRequest(c, "标签最多 5 个")
 			return
 		}
 		//文章不存在

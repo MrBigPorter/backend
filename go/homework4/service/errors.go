@@ -35,6 +35,9 @@ var (
 	ErrRoleForbidden = errors.New("role forbidden")
 	// ErrAvatarFileInvalid 绑定的文件不是本人上传的、用途不是 avatar、未就绪或已删除。
 	ErrAvatarFileInvalid = errors.New("avatar file invalid")
+	// ErrTooManyTags 一篇文章的标签数超过上限（去重后仍 >5）。
+	// handler 映射成 400/40001，与普通参数错误（40000）区分。
+	ErrTooManyTags = errors.New("too many tags")
 	// ErrFileServiceUnavailable 文件服务未启用（上传功能关闭），头像绑定无法完成。
 	ErrFileServiceUnavailable = errors.New("file service unavailable")
 )

@@ -46,6 +46,11 @@ type UserRouter interface {
 	UserRoutes(*gin.RouterGroup)
 }
 
+// TagRouter 是标签只读路由契约：GET /tags。
+type TagRouter interface {
+	TagRoutes(*gin.RouterGroup)
+}
+
 // Handlers 汇总所有 HTTP handler。
 // 新增业务时加字段即可，New 的签名不用改。
 type Handlers struct {
@@ -55,6 +60,7 @@ type Handlers struct {
 	Upload  UploadRouter
 	Health  HealthRouter
 	User    UserRouter
+	Tag     TagRouter
 }
 
 // Option 配置 router 的行为。
@@ -200,6 +206,10 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 	// user 相关路由；测试构造 Handlers 时可以不注入 User。
 	if h.User != nil {
 		h.User.UserRoutes(protected)
+	}
+	// 标签只读接口走公开组；未注入时跳过，老测试不用改 Handlers 字面量。
+	if h.Tag != nil {
+		h.Tag.TagRoutes(public)
 	}
 
 	return r

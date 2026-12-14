@@ -585,3 +585,13 @@ homework4/
 - 4.5b（邮箱验证）：注册事件已切换为 `register_verify`；新增 `POST /auth/resend-verification` 与 `GET /auth/verify-email`；登录新增未验证门禁（403/`40301`）；迁移 000009 加 `users.email_verified_at` 与 `email_verification_tokens`
 - 存量用户迁移时回填 `email_verified_at = now()`，避免上线即全员锁死；新注册用户为空，必须点验证链接
 - 重发接口只登记投递（`register_verify:<uid>:<uuid>`），token 在 worker 发送时生成；60 秒冷却 + Redis SetNX 双层防并发
+
+## 十二、迭代 5 标签系统（change `add-tags`）
+
+- 数据模型：`tags(id, name UNIQUE)` + `post_tags(post_id, tag_id)`；复合主键 `(post_id, tag_id)` 防重复，两个外键均 `ON DELETE CASCADE`，`idx_post_tags_tag_id` 支撑按标签反查；迁移 `000010_tags`，down 有损
+- 依赖关系：`PostRepository` 的 `CreateWithTags`/`UpdateFieldsWithTags*` 在事务内直接调用同包包级函数 `upsertTags(tx, names)`，不持有 `TagRepository`，避免跨 repository 组合；`TagRepository` 只负责标签统计读取；HTTP 层新增 `TagHandler` 挂 public 组，复用既有 IP 限流
+- 写入：标签名先归一化（trim、Unicode 小写、连续空白折叠、1–30 rune、拒绝控制字符、去重），再批量 `INSERT ... ON CONFLICT (name) DO UPDATE ... RETURNING` upsert；文章、标签与关联在同一 repository 事务内完成
+- 更新语义：`tags` 三态（缺失/`null` 不改、`[]` 清空、非空整体替换）；替换先删 `post_tags` 再按 `tag_id` 升序插入，降低并发死锁概率，最终为 last-write-wins
+- 读取：`FindByID`/`FindPublishedByID`/列表/作者列表/热门统一 `Preload("Tags")`，一页只多一条 `IN` 查询；DTO 按标签名升序输出，空集合为 `[]`
+- 筛选：`PostListOptions.Tag` 在 `applyFilters` 中 `JOIN post_tags JOIN tags` 精确匹配，count 与列表共用条件；`GET /api/v1/tags` 用 `LEFT JOIN posts` 只统计已发布且未删除文章，按 `post_count DESC, name ASC` 排序
+- 缓存：`postSnapshot` 增加 `Tags []string`，详情缓存命中直接返回；更新/删除/发布沿用 `invalidatePostCache`，标签变更无需额外失效逻辑

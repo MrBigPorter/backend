@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 
 	"blog/models"
@@ -12,6 +13,7 @@ import (
 
 type PostListOptions struct {
 	Query  string
+	Tag    string
 	Limit  int
 	Offset int
 }
@@ -79,6 +81,12 @@ type PostRepository interface {
 
 	//浏览量批量落库:批量入库 = 不是每来一次浏览就写一次数据库，而是攒一批，用一条 SQL 一起写进去
 	BatchIncrementViewCount(ctx context.Context, deltas map[uint]int64) error
+
+	CreateWithTags(ctx context.Context, post *models.Post, tagNames []string) error
+
+	UpdateFieldsWithTags(ctx context.Context, id, userID uint, updates map[string]any, tagNames *[]string) (int64, error)
+
+	UpdateFieldsWithTagsAsAdmin(ctx context.Context, id uint, updates map[string]any, tagNames *[]string) (int64, error)
 }
 
 type postRepository struct {
@@ -93,13 +101,14 @@ func (r *postRepository) Create(ctx context.Context, post *models.Post) error {
 	return r.db.WithContext(ctx).Create(post).Error
 }
 
-// FindByID 查文章详情，并 Preload 作者。
+// FindByID 查文章详情，并 Preload 作者与标签。
 // 先给 post.ID 赋值，是为了兼容测试里按 Dest.ID 判断目标的 GORM 回调。
 func (r *postRepository) FindByID(ctx context.Context, id uint) (*models.Post, error) {
 	post := models.Post{ID: id}
 
 	err := r.db.WithContext(ctx).
 		Preload("User", selectUserPublic).
+		Preload("Tags").
 		First(&post, "id = ?", id).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, ErrNotFound
@@ -129,6 +138,14 @@ func (r *postRepository) ListPublished(ctx context.Context, ops PostListOptions)
 		if ops.Query != "" {
 			db = db.Where(`title ILIKE ? ESCAPE '\'`, "%"+escapeLikePattern(ops.Query)+"%")
 		}
+		if ops.Tag != "" {
+			// 显式两步 JOIN：post_tags 把文章和标签连起来，tags 用来按名字精确匹配。
+			// 复合主键 (post_id, tag_id) 保证一篇文章对同一标签最多一行，count 不会重复。
+			db = db.
+				Joins("JOIN post_tags pt ON pt.post_id = posts.id").
+				Joins("JOIN tags t ON t.id = pt.tag_id").
+				Where("t.name = ?", ops.Tag)
+		}
 		return db
 	}
 
@@ -139,11 +156,14 @@ func (r *postRepository) ListPublished(ctx context.Context, ops PostListOptions)
 	}
 
 	// 第二步：取当前页。Select 只取列表要展示的列，不读正文 content。
+	// 列名一律带 posts. 前缀：JOIN 之后 id 在 posts 和 tags 里都有，裸写会歧义。
 	posts := []models.Post{} // 空结果也返回 []，不能是 nil
 	err := applyFilters(r.db.WithContext(ctx)).
-		Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at").
+		Select("posts.id", "posts.title", "posts.user_id", "posts.status",
+			"posts.view_count", "posts.created_at", "posts.updated_at").
 		Preload("User", selectUserPublic).
-		Order("created_at DESC, id DESC").
+		Preload("Tags").
+		Order("posts.created_at DESC, posts.id DESC").
 		Limit(ops.Limit).
 		Offset(ops.Offset).
 		Find(&posts).Error
@@ -160,6 +180,7 @@ func (r *postRepository) FindPublishedByID(ctx context.Context, id uint) (*model
 	// 查作者，文章
 	err := r.db.WithContext(ctx).
 		Preload("User", selectUserPublic).
+		Preload("Tags").
 		Where("id = ? AND status = ?", id, models.PostStatusPublished).First(&post).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -216,6 +237,7 @@ func (r *postRepository) ListByAuthor(ctx context.Context, userID uint, limit, o
 	err := applyFilters(r.db.WithContext(ctx)).
 		Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at").
 		Preload("User", selectUserPublic).
+		Preload("Tags").
 		Order("created_at DESC,id DESC").
 		Limit(limit).Offset(offset).Find(&posts).Error
 	if err != nil {
@@ -232,6 +254,7 @@ func (r *postRepository) ListHot(ctx context.Context, limit int) ([]models.Post,
 		Model(&models.Post{}).
 		Select("id", "title", "user_id", "status", "view_count", "created_at", "updated_at").
 		Preload("User", selectUserPublic).
+		Preload("Tags").
 		Where("status = ?", models.PostStatusPublished).
 		Order("view_count DESC,id DESC").
 		Limit(limit).
@@ -363,6 +386,129 @@ func (r *postRepository) BatchIncrementViewCount(ctx context.Context, deltas map
 		"WHERE posts.id = v.id AND posts.deleted_at IS NULL"
 	return r.db.WithContext(ctx).Exec(sql, args...).Error
 
+}
+
+func (r *postRepository) CreateWithTags(ctx context.Context, post *models.Post, tagNames []string) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 1. 创建文章；tx.Create 会把自增 id 回填到 post.ID
+		if err := tx.Create(post).Error; err != nil {
+			return err
+		}
+		// 2. 没有标签就结束（upsertTags 也能处理空，但提前返回省一次调用）
+		if len(tagNames) == 0 {
+			return nil
+		}
+
+		// 3. 建/复用标签（注意传 tx，不是 r.db）
+		tags, err := upsertTags(tx, tagNames)
+		if err != nil {
+			return err
+		}
+
+		// 4. 写关联；按 tag_id 升序，降低并发死锁概率
+		sort.Slice(tags, func(i, j int) bool {
+			return tags[i].ID < tags[j].ID
+		})
+		//写关联
+		for _, tag := range tags {
+			if err := tx.Exec(
+				"INSERT INTO post_tags (post_id, tag_id) VALUES (?, ?)", post.ID, tag.ID,
+			).Error; err != nil {
+				return err
+			}
+		}
+
+		return nil
+
+	})
+}
+
+// UpdateFieldsWithTags 作者本人更新文章字段与标签，返回文章的影响行数。
+// tagNames 语义：nil = 不动标签；&[]string{} = 清空；非空 = 整体替换。
+func (r *postRepository) UpdateFieldsWithTags(ctx context.Context, id, userID uint, updates map[string]any, tagNames *[]string) (int64, error) {
+	return r.updateFieldsWithTags(ctx, id,
+		"id = ? AND user_id = ? AND deleted_at IS NULL", []any{id, userID},
+		updates, tagNames)
+}
+
+// UpdateFieldsWithTagsAsAdmin 与 UpdateFieldsWithTags 的唯一区别是不校验作者归属。
+// 管理员身份由上层（middleware/service）保证；repository 只负责“文章存在且未删”。
+func (r *postRepository) UpdateFieldsWithTagsAsAdmin(ctx context.Context, id uint, updates map[string]any, tagNames *[]string) (int64, error) {
+	return r.updateFieldsWithTags(ctx, id,
+		"id = ? AND deleted_at IS NULL", []any{id},
+		updates, tagNames)
+}
+
+// updateFieldsWithTags 是两个对外方法的公共实现：字段更新与标签替换在同一事务里，
+// 任一失败整体回滚，不会出现“标题改了、标签没换”的半成品。
+//
+// where 由调用方在代码里写死（只拼我们自己的条件），用户输入始终走 ? 占位符。
+// 返回值 rows=0 表示文章不存在、已删除或无权限。
+func (r *postRepository) updateFieldsWithTags(
+	ctx context.Context, id uint, where string, whereArgs []any,
+	updates map[string]any, tagNames *[]string,
+) (int64, error) {
+	var rows int64
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 1. 先更新文章字段，确认这篇（且属于调用者的）文章确实存在。
+		if len(updates) > 0 {
+			// updates 非空时 RowsAffected==0 说明 WHERE 没匹配到行，标签一律不碰。
+			res := tx.Model(&models.Post{}).
+				Where(where, whereArgs...).
+				Updates(updates)
+			if res.Error != nil {
+				return res.Error
+			}
+			rows = res.RowsAffected
+			if rows == 0 {
+				return nil
+			}
+		} else {
+			// updates 为空时 GORM 不生成 SQL，RowsAffected 恒为 0，不能拿它判断存在性。
+			// 单独查一次；FOR UPDATE 行锁挡住并发删除，避免“查到存在”之后、写标签之前被删。
+			var exists uint
+			if err := tx.Raw(
+				"SELECT id FROM posts WHERE "+where+" FOR UPDATE",
+				whereArgs...,
+			).Scan(&exists).Error; err != nil {
+				return err
+			}
+			if exists == 0 {
+				return nil
+			}
+			// 文章确认存在、只是没有字段要写；返回 1 让上层知道“成功且命中”。
+			rows = 1
+		}
+
+		// 2. tagNames 为 nil：本次不涉及标签，文章字段已处理完，结束。
+		if tagNames == nil {
+			return nil
+		}
+
+		// 3. 确保标签在 tags 表里存在（新建或复用），拿到 id。
+		tags, err := upsertTags(tx, *tagNames)
+		if err != nil {
+			return err
+		}
+
+		// 4. 全量替换：先拆旧关联，再按新集合插入。
+		//    DELETE 只动 post_tags，不会删掉 tags 表里被其他文章共享的标签。
+		if err := tx.Exec("DELETE FROM post_tags WHERE post_id = ?", id).Error; err != nil {
+			return err
+		}
+		// 按 tag_id 升序插入：并发事务操作同一批标签时加锁顺序一致，降低死锁概率。
+		sort.Slice(tags, func(i, j int) bool { return tags[i].ID < tags[j].ID })
+		for _, tag := range tags {
+			if err := tx.Exec(
+				"INSERT INTO post_tags (post_id, tag_id) VALUES (?, ?)",
+				id, tag.ID,
+			).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return rows, err
 }
 
 // LIKE / ILIKE 的模式串里，这三个字符有特殊含义；不转义，用户在搜索框输入的字面量就会被当成通配符

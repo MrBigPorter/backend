@@ -62,7 +62,9 @@
 | 4 | PATCH | /api/v1/admin/comments/:id/status | 是（admin） | 审核评论：通过/拒绝 |
 | 4.5b | GET | /api/v1/auth/verify-email?token= | 否 | 点击邮件链接完成邮箱验证 |
 | 4.5b | POST | /api/v1/auth/resend-verification | 否 | 重发验证邮件，凭据正确 + 60 秒冷却 |
-| 5 | POST | /api/v1/posts | 是 | 创建文章时带 `tags: ["go","gorm"]` |
+| 5 | POST | /api/v1/posts | 是 | 创建文章，可带 `tags: ["go","gorm"]`（已实现） |
+| 5 | GET | /api/v1/posts?tag= | 否 | 按标签精确筛选，可与 `q`/分页组合（已实现） |
+| 5 | GET | /api/v1/tags | 否 | 公开只读标签列表与已发布文章数（已实现） |
 
 **迭代 4.5b（邮箱验证）新增两个公开接口，并改变登录语义。** 未验证邮箱的用户密码正确也不能登录，返回 403/`40301`。注册响应结构不变；验证邮件由 mail-worker 在发送时才生成 token，明文只出现在邮件链接里。
 
@@ -301,9 +303,9 @@ Content-Type: application/json
 
 完整矩阵见 [errors.md](errors.md) 的「用户资料与改密错误矩阵」。
 
-### 文章响应字段（迭代 4 起 11 字段）
+### 文章响应字段（迭代 5 起 12 字段）
 
-创建、公开详情、更新和作者详情成功返回的 `data` 恰好包含十一个字段，多一个都没有（发布与删除成功时只返回 `code`/`message`，不带 `data`）：
+创建、公开详情、更新和作者详情成功返回的 `data` 恰好包含十二个字段，多一个都没有（发布与删除成功时只返回 `code`/`message`，不带 `data`）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -316,10 +318,11 @@ Content-Type: application/json
 | avatar_url | 字符串 | 作者当前头像公开地址；未设置时为空字符串 |
 | status | 字符串 | `draft` 或 `published` |
 | view_count | 整数 | 浏览量 |
+| tags | 字符串数组 | 标签名，按名称升序；无标签为 `[]`，不会是 `null` |
 | created_at | 时间字符串 | 创建时间 |
 | updated_at | 时间字符串 | 更新时间 |
 
-列表类接口（公开列表、作者列表、搜索、热门）返回不含 `content` 的十字段摘要。响应不包含 `email`、`password`、`token_version`、`role`、`avatar_file_id`、`deleted_at`。
+列表类接口（公开列表、作者列表、搜索、热门）返回不含 `content` 的十一段摘要。响应不包含 `email`、`password`、`token_version`、`role`、`avatar_file_id`、`deleted_at`。
 
 ### 文章列表（迭代 3，公开，分页 + 搜索）
 
@@ -333,10 +336,12 @@ GET /api/v1/posts?page=1&size=10&q=并发
 
 `q` 是可选标题搜索词：先 trim，空串等于不过滤；按字符计最多 200 个，超长、含 NUL 或非法 UTF-8 返回 400/`40000`。`%`、`_`、`\` 按字面匹配，不会被当成通配符（`LIKE` 转义在 repository 完成）。
 
+`tag` 是可选标签筛选（迭代 5）：按标签名精确匹配，可与 `q`、`page`、`size` 同时使用。参数先按与写入相同的规则归一化（trim、连续空白折叠、小写），再查库；空值或纯空白等于不筛选，超长或含控制字符返回 400/`40000`，未知标签返回空 `items` 与 `total=0`。
+
 ```json
 {"code":0,"message":"ok","data":{
   "items":[
-    {"id":2,"title":"第二篇","user_id":1,"username":"porter","nickname":"Porter","avatar_url":"https://img.example.com/avatars/1/1.png","status":"published","view_count":12,"created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"}
+    {"id":2,"title":"第二篇","user_id":1,"username":"porter","nickname":"Porter","avatar_url":"https://img.example.com/avatars/1/1.png","status":"published","view_count":12,"tags":["go","并发"],"created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"}
   ],
   "page":1,
   "size":10,
@@ -346,7 +351,7 @@ GET /api/v1/posts?page=1&size=10&q=并发
 }}
 ```
 
-- 400 `page`/`size` 非法，或 `q` 超长/含 NUL/非法 UTF-8（`code=40000`），不查库
+- 400 `page`/`size` 非法，或 `q`/`tag` 超长/含 NUL/非法 UTF-8（`code=40000`），不查库
 - 500 数据库错误（`code=50000`）
 
 公开接口不读取 `Authorization`：带上无效或旧 token 仍返回 200。
@@ -357,7 +362,7 @@ GET /api/v1/posts?page=1&size=10&q=并发
 GET /api/v1/posts/hot?limit=10
 ```
 
-- 200：`data` 为 `{items, limit}`，`items` 是不含 `content` 的十字段摘要，按 `view_count` 倒序、同浏览量按 `id` 倒序
+- 200：`data` 为 `{items, limit}`，`items` 是不含 `content` 的十一段摘要（含 `tags`），按 `view_count` 倒序、同浏览量按 `id` 倒序
 - 只包含 `status=published` 且未软删除的文章；没有数据时 `items` 是 `[]`，不是 404
 - `limit`：默认 10；空或 `<1` 归一化为 10；`>50` 截断为 50；非整数（`abc`、`2.5`、超大数）返回 400/`40000`，不查库
 - 500：数据库错误（`code=50000`）
@@ -379,7 +384,7 @@ GET /api/v1/posts/hot?limit=10
 GET /api/v1/posts/1
 ```
 
-- 200：data 为单个文章，比列表多一个 `content` 字段，包含 `status`、`view_count` 与作者 `nickname`/`avatar_url`
+- 200：data 为单个文章，比列表多一个 `content` 字段，包含 `status`、`view_count`、`tags` 与作者 `nickname`/`avatar_url`
 - 400：`:id` 为 `0`、负数、非数字或超大数（`code=40000`），不查库
 - 404：文章不存在、已软删除，或目标是草稿（`code=40400`，「资源不存在」）
 - 500：数据库错误（`code=50000`）
@@ -388,13 +393,41 @@ GET /api/v1/posts/1
 
 **缓存说明（迭代 4）**：详情读取经过 Redis 快照 `blog:v1:post:detail:<id>`，快照只存标题、正文等不常变字段。`view_count` 与作者 `username`/`nickname`/`avatar_url` 在缓存命中时用一条 `posts JOIN users` 实时查询，所以用户改昵称/头像后，下一次详情请求立即返回新值，不需要等快照过期；标题/正文的修改仍由写成功后删除快照保证。列表、热门、评论本来就直接查库，不受快照影响。
 
+### 标签（迭代 5，已实现）
+
+- 创建与更新文章请求体增加可选 `tags: ["go", "并发"]`；服务端归一化后按名字新建或复用标签，每篇最多 5 个
+- 更新时 `tags` 缺失或 `null` 表示不改，`[]` 表示清空，非空数组表示整体替换
+- 文章详情、列表、搜索与热门响应增加 `tags` 字符串数组（按名称升序，无标签为 `[]`）；详情的 12 字段与摘要的 11 字段见上文「文章响应字段」
+- `GET /api/v1/posts?tag=go`：按标签精确筛选，可与 `q`、`page`、`size` 组合；未知标签返回空 `items`/`total=0`，非法标签返回 400/`40000`
+- `GET /api/v1/tags`：公开只读，返回 `{"items":[{"name":"go","post_count":3}]}`，按 `post_count` 倒序、同数按 `name` 升序；不分页，匿名可访问
+
+标签由文章写入时自动创建/复用，没有独立的增删改接口；删除文章或清空标签不会自动删除 `tags` 表里的行，`post_count=0` 的标签仍会出现在列表中，供前端保留可选筛选项。
+
+#### 标签列表
+
+```http
+GET /api/v1/tags
+```
+
+```json
+{"code":0,"message":"ok","data":{
+  "items":[
+    {"name":"go","post_count":3},
+    {"name":"并发","post_count":1},
+    {"name":"gorm","post_count":0}
+  ]
+}}
+```
+
+`post_count` 只统计 `status=published` 且未软删除的文章；草稿上的标签计为 0。没有标签时 `items` 是 `[]`，不是 404。公开接口不读取 `Authorization`，带上无效 token 仍返回 200。
+
 ### 创建文章（迭代 0，需登录）
 
 ```http
 POST /api/v1/posts
 Authorization: Bearer <token>
 
-{"title":"第一篇","content":"hello"}
+{"title":"第一篇","content":"hello","tags":["go","GORM"]}
 ```
 
 | 字段 | 规则 |
@@ -402,20 +435,22 @@ Authorization: Bearer <token>
 | title | 必填；trim 后按字符（rune）计 1–200；存 trim 后的值 |
 | content | 必填；trim 后非空；存原值，不 trim |
 | status | 可选；缺失或 `null` 默认为 `draft`；显式只接受 `draft` / `published`，其他值（含空串、`archived`、`DRAFT`）返回 400/`40001` |
+| tags | 可选；字符串数组。归一化：trim、连续空白折叠、Unicode 小写、去重保序；单个 1–30 字符，最多 5 个。空名/控制字符/超长 → 400/`40000`；超过 5 个 → 400/`40001` |
 | user_id | 不接受，传了也忽略；作者取自 token |
 
-成功返回 201，data 为九字段完整文章结构。显式 `published` 的文章立刻出现在公开列表；默认 `draft` 只在作者入口可见。
+成功返回 201，data 为十二字段完整文章结构（含归一化后的 `tags`）。显式 `published` 的文章立刻出现在公开列表；默认 `draft` 只在作者入口可见。
 
 ```json
 {"code":0,"message":"ok","data":{
   "id":1,"title":"第一篇","content":"hello","user_id":1,"username":"porter",
-  "status":"draft","view_count":0,
+  "status":"draft","view_count":0,"tags":["go","gorm"],
   "created_at":"2026-11-29T10:00:00Z","updated_at":"2026-11-29T10:00:00Z"
 }}
 ```
 
 - 400 缺字段 / 非法 JSON / 标题为空或超过 200 字符 / 内容为空 / body 超过 1MB（`code=40000`）
 - 400 `status` 非法（`code=40001`，「状态不合法」），不写库
+- 400 标签超过 5 个（`code=40001`，「标签最多 5 个」），不写库；标签本身非法（空名、超长、控制字符）走 `code=40000`
 - 401 无 token / token 无效、过期、版本失效（`code=40100`，「登录已失效，请重新登录」）
 - 503 鉴权时数据库不可用（`code=50301`）
 - 500 数据库错误（`code=50000`）
@@ -426,15 +461,18 @@ Authorization: Bearer <token>
 PUT /api/v1/posts/1
 Authorization: Bearer <token>
 
-{"title":"新标题"}
+{"title":"新标题","tags":["go","gorm"]}
 ```
 
-局部更新：`title`、`content` 至少传一个；传了就必须非空。未传的字段保持不变。请求体里的 `user_id`、`status`、`role` 一律忽略，作者、状态和权限不会被改写。
+局部更新：`title`、`content`、`tags` 至少传一个；传了就必须合法。未传的字段保持不变。请求体里的 `user_id`、`status`、`role` 一律忽略，作者、状态和权限不会被改写。
+
+`tags` 三态：字段缺失或 `null` 表示**不改**；`[]` 表示**清空**；非空数组表示**整体替换**（先归一化，再在同一事务里删除旧关联、写入新关联）。替换是 last-write-wins，并发修改同一篇文章时后提交的标签集合生效。标签非法返回 400/`40000`，超过 5 个返回 400/`40001`。
 
 迭代 4 起 `role=admin` 的用户可以更新任意未删除文章（包括他人已发布文章和他人草稿）；普通用户仍只能改自己的文章。判断顺序不变：先查文章（不存在/已软删 404），再交给作者校验；admin 跳过作者校验。
 
-- 200：data 为更新后的十一字段文章
-- 400 两个字段都没传 / 传了空值 / 非法 JSON / `:id` 为 `0`、负数、非数字或超大数（`code=40000`），数据不变
+- 200：data 为更新后的十二字段文章（含 `tags`）
+- 400 三个字段都没传 / 传了空值 / 标签非法 / 非法 JSON / `:id` 为 `0`、负数、非数字或超大数（`code=40000`），数据不变
+- 400 标签超过 5 个（`code=40001`），标签与字段都不变
 - 401 未登录或 token 失效（`code=40100`）
 - 403 普通用户改他人已发布文章（`code=40300`，「无权限」），数据不变
 - 404 文章不存在、已软删除（优先于作者判断），或普通用户改他人草稿（返回 404 避免探测）
@@ -483,12 +521,12 @@ Authorization: Bearer <token>
 
 返回当前用户未删除文章，**包含草稿**，不包含他人文章。`data` 是[分页信封](#分页迭代-3)，按 `created_at DESC, id DESC` 排序；无文章时 `items` 为 `[]`。**BREAKING**：迭代 2 的 `data` 是裸数组，客户端改为从 `data.items` 取列表。
 
-每项是不含 `content` 的十字段摘要，包含 `status`、`view_count` 与作者 `nickname`/`avatar_url`：
+每项是不含 `content` 的十一段摘要，包含 `status`、`view_count`、`tags` 与作者 `nickname`/`avatar_url`：
 
 ```json
 {"code":0,"message":"ok","data":{
   "items":[
-    {"id":3,"title":"草稿","user_id":1,"username":"porter","nickname":"Porter","avatar_url":"https://img.example.com/avatars/1/1.png","status":"draft","view_count":0,"created_at":"2026-11-29T11:00:00Z","updated_at":"2026-11-29T11:00:00Z"}
+    {"id":3,"title":"草稿","user_id":1,"username":"porter","nickname":"Porter","avatar_url":"https://img.example.com/avatars/1/1.png","status":"draft","view_count":0,"tags":[],"created_at":"2026-11-29T11:00:00Z","updated_at":"2026-11-29T11:00:00Z"}
   ],
   "page":1,
   "size":10,
@@ -511,9 +549,9 @@ GET /api/v1/users/me/posts/1
 Authorization: Bearer <token>
 ```
 
-作者查看自己的文章，草稿也返回完整十一字段内容。访问他人文章一律 404，响应不包含标题或内容；发布与查看作者详情都不增加 `view_count`。
+作者查看自己的文章，草稿也返回完整十二字段内容。访问他人文章一律 404，响应不包含标题或内容；发布与查看作者详情都不增加 `view_count`。
 
-- 200：data 为十一字段完整文章，含 `status`、作者 `nickname`/`avatar_url`；已发布文章还带当前 `view_count`
+- 200：data 为十二字段完整文章，含 `status`、`tags`、作者 `nickname`/`avatar_url`；已发布文章还带当前 `view_count`
 - 400 `:id` 为 `0`、负数、非数字或超大数（`code=40000`），不查库
 - 401 未登录或 token 失效（`code=40100`）
 - 404 文章不存在、已软删除，或属于他人（`code=40400`）
@@ -907,8 +945,9 @@ Authorization: Bearer <token>
 | page | 1 | 1–1000000，越界自动归一化 | `abc`、`1.5`、超出 int64 → 400/`40000`，不查库 |
 | size | 10 | 1–100，越界自动归一化 | 同上 |
 | q | 空 | trim 后 1–200 个字符；仅公开文章列表支持 | 超长、含 NUL、非法 UTF-8 → 400/`40000`，不查库 |
+| tag | 空 | 归一化后 1–30 个字符；仅公开文章列表支持；空值等于不筛选 | 超长、含控制字符 → 400/`40000`，不查库 |
 
-`page=0`、`page=-1`、`size=0`、`size=101` 这类整数不做报错，按最近合法值处理（1 / 1 / 10 / 100）。`q` 的 `%`、`_`、`\` 按字面匹配，由 repository 做 `LIKE` 转义；空白 `q` 等价于不传。
+`page=0`、`page=-1`、`size=0`、`size=101` 这类整数不做报错，按最近合法值处理（1 / 1 / 10 / 100）。`q` 的 `%`、`_`、`\` 按字面匹配，由 repository 做 `LIKE` 转义；空白 `q` 等价于不传。`tag` 与写入走同一套归一化，`?tag=GO` 与 `?tag=go` 等价。
 
 ```http
 GET /api/v1/posts?page=2&size=10

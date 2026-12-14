@@ -251,6 +251,8 @@ CREATE TABLE post_tags (
 CREATE INDEX idx_post_tags_tag_id ON post_tags (tag_id);
 ```
 
+以上结构已由迭代 5 的 `000010_tags` 落地（2026-12-14，change `add-tags`，开发库已到版本 10）：`up` 只新增两张表与索引，不改既有表；`down` 先 `DROP TABLE post_tags`（索引随表删除）再 `DROP TABLE tags`，属有损回退——标签与文章标签关联全部丢失，`posts` 数据保留，执行前需备份。模型侧由 `models.Tag` 与 `Post.Tags []Tag gorm:"many2many:post_tags;"` 映射。
+
 ## 三、Schema 演进
 
 | 迭代 | 变更 | 迁移文件 |
@@ -264,7 +266,7 @@ CREATE INDEX idx_post_tags_tag_id ON post_tags (tag_id);
 | 4 | users 加 nickname / avatar_url / avatar_file_id / role / password_updated_at；回填；role CHECK；lower(email) 唯一索引；评论待审索引 | `000007_user_profile` |
 | 4.5a | 新建 notification_deliveries（事件唯一键、claim/locked/user 索引） | `000008_notification_deliveries` |
 | 4.5b | users 加 email_verified_at（存量回填 now()）；新建 email_verification_tokens 与未使用 token 部分唯一索引 | `000009_email_verification` |
-| 5 | 新建 tags、post_tags | `000010_tags` |
+| 5 | 新建 tags、post_tags（已实现） | `000010_tags` |
 | 6 | 无结构变更（发布演练） | — |
 
 ### 迭代 2：文章生命周期（000004）

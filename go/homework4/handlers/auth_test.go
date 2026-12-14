@@ -112,12 +112,12 @@ func newTestEngineWithRouterOptions(t *testing.T, store cache.Store, filesEnable
 	}
 
 	// 每个用例从空表开始，避免互相污染。
-	if err := conn.Exec("TRUNCATE TABLE files, comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
+	if err := conn.Exec("TRUNCATE TABLE files, comments, posts, users, tags RESTART IDENTITY CASCADE").Error; err != nil {
 		t.Fatalf("清空测试表失败: %v", err)
 	}
 	t.Cleanup(func() {
 		// 连接可能已被某个用例关掉，这里失败也无所谓，忽略错误。
-		conn.Exec("TRUNCATE TABLE files, comments, posts, users RESTART IDENTITY CASCADE")
+		conn.Exec("TRUNCATE TABLE files, comments, posts, users, tags RESTART IDENTITY CASCADE")
 		// 每个用例都会新建连接池；全量几十个用例不关的话，会把
 		// Postgres 的 max_connections 耗尽（service 包同样处理）。
 		if sqlDB, err := conn.DB(); err == nil {
@@ -148,6 +148,7 @@ func newTestEngineWithRouterOptions(t *testing.T, store cache.Store, filesEnable
 		"https://cdn.example.com",
 	).WithFileServiceEnabled(filesEnabled)
 	postSvc := service.NewPostService(repository.NewPostRepository(conn)).WithCache(store)
+	tagSvc := service.NewTagService(repository.NewTagRepository(conn))
 	commentSvc := service.NewCommentService(repository.NewCommentRepository(conn), repository.NewPostRepository(conn))
 	// 文件删除接口也挂进测试引擎：头像绑定后删文件必须返回 409（4.4）。
 	fileSvc := service.NewFileService(repository.NewFileRepository(conn), storage.Disabled{}, service.FileServiceOptions{})
@@ -165,6 +166,7 @@ func newTestEngineWithRouterOptions(t *testing.T, store cache.Store, filesEnable
 			Comment: handlers.NewCommentHandler(commentSvc),
 			Upload:  handlers.NewUploadHandler(fileSvc),
 			Health:  handlers.NewHealthHandler(sqlDB),
+			Tag:     handlers.NewTagHandler(tagSvc),
 		},
 		conn,
 		"test-secret",

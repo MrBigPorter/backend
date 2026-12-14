@@ -1,4 +1,4 @@
-# 博客后端测试报告（2026-12-13 全量运行）
+# 博客后端测试报告（2026-12-14 全量运行）
 
 本报告只记录下面这一次全量自动化运行，所有结果都来自本次执行留下的日志；复现命令见第 7 节。
 
@@ -6,16 +6,16 @@
 
 | 项 | 值 |
 |---|---|
-| 运行时间 | 2026-12-13 22:56（UTC+8） |
-| 代码基线 | `f74e2d0` + 本次改动（迭代 4.5b 邮箱验证：迁移 000009、`register_verify` 事件、验证/重发接口、登录 403 门禁、token 哈希存储与单次消费、Mailpit 与故障演练） |
+| 运行时间 | 2026-12-14 16:07（UTC+8） |
+| 代码基线 | `4e685f0` + 本次改动（迭代 5 标签系统：迁移 000010、tags/post_tags、事务内 upsert、`?tag=` 筛选、`GET /tags`、DTO 与缓存带标签） |
 | 操作系统 | macOS 26.7.2（arm64） |
 | Go | 1.27.4 |
 | 数据库 | PostgreSQL 18.7，宿主端口 5433 |
-| 测试库 | `blog_test`，迁移版本 9；不使用开发库 `blog` |
+| 测试库 | `blog_test`，迁移版本 10；不使用开发库 `blog` |
 | 全量命令 | `TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' go test -race -count=1 -v ./...` |
 | 冒烟命令 | `SMOKE_BASE_URL=http://127.0.0.1:18081 go test -tags smoke -count=1 -v -run '^TestSmoke$' ./smoke` |
-| 全量日志 | `/tmp/h4-full.log`（不提交） |
-| 冒烟日志 | `/tmp/h4-smoke-20261209.log`（不提交） |
+| 全量日志 | `/tmp/h4-tags-full.log`（不提交） |
+| 冒烟日志 | `/tmp/h4-tags-smoke.log`（不提交） |
 
 第 2–4 节只使用全量与冒烟日志作为执行证据。没有日志支撑的手工操作不写成 PASS。第 8 节的补充实测另有日志，逐项列在对应小节。
 
@@ -26,10 +26,10 @@
 <!-- stats:begin -->
 | 口径 | 数量 |
 |---|---:|
-| 顶层测试 | 677 |
-| 子测试 | 856 |
-| 合计 RUN | 1533 |
-| PASS | 1516 |
+| 顶层测试 | 715 |
+| 子测试 | 900 |
+| 合计 RUN | 1615 |
+| PASS | 1598 |
 | FAIL | 0 |
 | SKIP | 0 |
 
@@ -42,11 +42,11 @@
 | `blog/cmd/transcode-worker` | 15 | ok |
 | `blog/config` | 22 | ok |
 | `blog/db` | 11 | ok |
-| `blog/handlers` | 148 | ok |
+| `blog/handlers` | 157 | ok |
 | `blog/internal/app` | 26 | ok |
 | `blog/middleware` | 36 | ok |
-| `blog/migrations` | 9 | ok |
-| `blog/models` | 8 | ok |
+| `blog/migrations` | 12 | ok |
+| `blog/models` | 9 | ok |
 | `blog/pkg/bloom` | 4 | ok |
 | `blog/pkg/cache` | 3 | ok |
 | `blog/pkg/counter` | 8 | ok |
@@ -61,18 +61,18 @@
 | `blog/pkg/response` | 5 | ok |
 | `blog/pkg/storage` | 7 | ok |
 | `blog/pkg/token` | 5 | ok |
-| `blog/repository` | 98 | ok |
+| `blog/repository` | 113 | ok |
 | `blog/router` | 8 | ok |
-| `blog/service` | 180 | ok |
+| `blog/service` | 190 | ok |
 | `blog/smoke` | 0 | no test files |
 <!-- stats:end -->
 
 说明：
 
-- 本次全量 0 失败：677 个顶层用例 + 856 个子测试，共 1533 次 RUN；日志中 `--- FAIL` 为 0，29 个有测试的包全部 `ok`。
-- 统计块的 PASS 是 1516，比 RUN 少 17：这 17 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
+- 本次全量 0 失败：715 个顶层用例 + 900 个子测试，共 1615 次 RUN；日志中 `--- FAIL` 为 0，29 个有测试的包全部 `ok`。
+- 统计块的 PASS 是 1598，比 RUN 少 17：这 17 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
 - `blog/smoke` 只在 `smoke` 构建标签下编译，不参与全量。
-- 冒烟是单独一次运行：1 个顶层用例 `TestSmoke` + 12 个子测试，全部 PASS。
+- 冒烟是单独一次运行（服务连 `blog_test`，端口 18082）：1 个顶层用例 `TestSmoke` + 12 个子测试，全部 PASS。
 - 本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，普通 `go test` 显示 `[no test files]`，单独运行。`blog` 与 `blog/cmd/migrate` 是入口包，用子进程验证退出码（见 4.7、4.8）。
 
 ## 3. 失败项
@@ -86,7 +86,7 @@
 ### 4.1 阅读约定
 
 - 用例 ID 格式 `TC-<域>-<三位序号>`。
-- 默认前置条件：`blog_test` 已迁移到版本 7；纯单元测试不依赖数据库。
+- 默认前置条件：`blog_test` 已迁移到版本 10；纯单元测试不依赖数据库。
 - “输入/步骤”只写额外命令；没有写命令的行表示“包含在全量运行中”，测试函数名就是自动化入口。
 - 每个顶层测试至少在本节出现一次，且只在用例清单中出现一次。
 - 失败用例保留实际值；其余写 PASS。
@@ -161,14 +161,14 @@
 |---|---|---|---|---|---|---|---|
 | TC-POST-001 | 创建文章成功 | 已登录 | `POST /api/v1/posts` | 201；返回文章；作者为当前用户 | `TestCreatePostHandler` | PASS | PASS |
 | TC-POST-002 | 创建文章校验 | 已登录 | 非法 JSON、缺 title/content、空白、201 字符 title、未登录、旧 token | 400/401；不落库；错误码统一 | `TestCreatePostHandlerBadRequest`、`TestCreatePostHandlerStatus`、`TestCreatePostHandlerUnauthorized`、`TestCreatePostHandlerOldToken` | PASS | PASS |
-| TC-POST-003 | 公开列表、详情与搜索 | 已有 published/draft | 分页、搜索、非法参数、空列表 | 只返回 published；八字段且无 content；分页信封正确；非法参数不查库 | `TestListPostHandler`、`TestGetPostHandler`、`TestPublicDetailNineFields`、`TestPublicListEnvelopeAndPaging`、`TestPublicListSearch`、`TestPublicListInvalidParamsWithoutDB` | PASS | PASS |
+| TC-POST-003 | 公开列表、详情与搜索 | 已有 published/draft | 分页、搜索、非法参数、空列表 | 只返回 published；十二字段（摘要十一字段）且无 content；分页信封正确；非法参数不查库 | `TestListPostHandler`、`TestGetPostHandler`、`TestPublicDetailNineFields`、`TestPublicListEnvelopeAndPaging`、`TestPublicListSearch`、`TestPublicListInvalidParamsWithoutDB` | PASS | PASS |
 | TC-POST-004 | 更新文章 | 作者已登录 | `PUT /api/v1/posts/:id`，部分字段 | 200；只改传入字段；非作者 403/404 | `TestUpdatePostHandler` | PASS | PASS |
 | TC-POST-005 | 删除文章 | 作者已登录 | `DELETE /api/v1/posts/:id` | 204/200；软删除；重复删除幂等 | `TestDeletePostHandler` | PASS | PASS |
 | TC-POST-006 | 文章读写内部错误 | 仓储/鉴权库不可用 | 创建、更新、发布、作者列表/详情、创建评论 | 500 统一信封；不 panic；不误判为 401 | `TestPostHandlerReadInternalError`、`TestPostHandlerAuthDBUnavailable` | PASS | PASS |
 | TC-POST-007 | 发布文章 handler | 作者草稿 | `POST /api/v1/posts/:id/publish`；无/坏 token；非法 id | 200 并转 published；重复发布幂等；未授权 401；非法 id 不查库 | `TestPublishPostHandlerSuccess`、`TestPublishPostHandlerVisibility`、`TestPublishPostHandlerAuth`、`TestPublishPostHandlerInvalidIDNoQuery` | PASS | PASS |
 | TC-POST-008 | 作者列表与详情 | 作者有多篇草稿/已发布 | 作者列表、分页、非法参数、无/坏 token、作者详情 | 只返回本人文章；分页正确；未授权 401；他人文章 404 | `TestListMineHandler`、`TestListMineHandlerInvalidParams`、`TestListMineHandlerRequiresAuth`、`TestGetMineHandler`、`TestGetMineHandlerRequiresAuth` | PASS | PASS |
 | TC-POST-009 | 作者路由鉴权与 ID 校验 | 无/坏 token；id 为 0/-1/abc/超大数 | 作者详情、更新、删除、发布、公开详情 | 未授权 401；非法 id 直接 400，不查库 | `TestPostHandlerInvalidIDNoQuery`、`TestAuthorRoutesRequireAuth`、`TestPublicPostRoutesIgnoreBadToken` | PASS | PASS |
-| TC-POST-010 | 热门文章 | 已有不同浏览量文章 | 默认 limit、截断/上限、非法 limit、空表 | 按浏览量倒序；只返回 published；八字段无 content；非法 limit 400 | `TestHotPostsHandler`、`TestHotPostsHandlerInvalidLimit`、`TestHotPostsHandlerEmpty` | PASS | PASS |
+| TC-POST-010 | 热门文章 | 已有不同浏览量文章 | 默认 limit、截断/上限、非法 limit、空表 | 按浏览量倒序；只返回 published；十一字段无 content；非法 limit 400 | `TestHotPostsHandler`、`TestHotPostsHandlerInvalidLimit`、`TestHotPostsHandlerEmpty` | PASS | PASS |
 | TC-POST-011 | 仓储创建与读取 | 测试库 | 创建后查作者、标题含 SQL、查不存在、公开详情 | 作者正确；SQL 按文本处理；草稿/软删视为不存在 | `TestPostRepositoryCreateAndFindByID`、`TestPostRepositoryFindPublishedByID`、`TestPostRepositoryListPublished` | PASS | PASS |
 | TC-POST-012 | 仓储公开分页与搜索 | 多篇 published/draft | 第一页、第二页、末页、越界、搜索命中/大小写/特殊字符/注入 | 只返回 published；total 与分页条件一致；特殊字符按字面量 | `TestPostRepositoryListPublishedPaged`、`TestPostRepositoryListPublishedSearch` | PASS | PASS |
 | TC-POST-013 | 仓储作者查询 | 多作者、多状态 | 作者列表、作者详情、鉴权查询 | 只返回本人；他人/软删视为不存在；鉴权查询只取 id/user_id/status | `TestPostRepositoryListByAuthor`、`TestPostRepositoryFindByIDForAuthor`、`TestPostRepositoryFindForAuth` | PASS | PASS |
@@ -195,7 +195,7 @@
 | TC-POST-034 | 搜索词校验 | 无 | 空串、空白、单字符、200/201 字符、NUL、非法 UTF-8 | 空/空白不过滤；200 可搜索；201/NUL/非法 UTF-8 拒绝 | `TestValidateSearchQuery` | PASS | PASS |
 | TC-POST-035 | 管理员改删文章（仓储） | 文章属于他人/不存在/已软删 | 管理员更新/删除任意文章；重复删除 | 可改他人文章且作者不变；可删他人文章；重复删除与不存在返回 0 行；已删文章不能再更新 | `TestPostRepositoryAdminOps` | PASS | PASS |
 | TC-POST-036 | 管理员改删文章（服务层） | 文章属于他人/草稿/已软删 | `Update/Delete(..., isAdmin=true, ...)`；普通用户对照 | 管理员可改删他人已发布与草稿；已软删/不存在仍 404；普通非作者已发布 403、草稿 404 | `TestPostUpdateDeleteAsAdmin`、`TestUpdatePostForbidden`、`TestUpdatePostVisibility`、`TestDeletePostVisibility` | PASS | PASS |
-| TC-POST-037 | 文章 DTO 字段与作者资料 | 作者改过昵称并绑定头像 | 公开详情/列表、作者详情/列表、热门 | 详情恰好 11 字段、摘要恰好 10 字段；nickname/avatar_url 为新值；列表无 content；无 email/role/avatar_file_id/deleted_at/password | `TestPostDTOAuthorNicknameAndAvatar`、`TestCreatePostHandler`、`TestPublicListEnvelopeAndPaging`、`TestGetMineHandler`、`TestHotPostsHandler` | PASS | PASS |
+| TC-POST-037 | 文章 DTO 字段与作者资料 | 作者改过昵称并绑定头像 | 公开详情/列表、作者详情/列表、热门 | 详情恰好 12 字段（含 tags）、摘要恰好 11 字段；nickname/avatar_url 为新值；列表无 content；无 email/role/avatar_file_id/deleted_at/password | `TestPostDTOAuthorNicknameAndAvatar`、`TestCreatePostHandler`、`TestPublicListEnvelopeAndPaging`、`TestGetMineHandler`、`TestHotPostsHandler` | PASS | PASS |
 | TC-POST-038 | 管理员写后缓存失效 | 公开详情已写缓存 | 管理员更新、再读、再写缓存、管理员删除 | 更新后公开详情读到新标题；删除后公开详情 404 | `TestAdminWriteInvalidatesCache` | PASS | PASS |
 | TC-POST-039 | 权限伪造与并发管理员更新 | 普通用户/作者携带伪造字段；50 轮并发 | 请求体伪造 `user_id`/`role` 更新、删除；两路管理员并发更新不同字段 | 伪造字段被忽略、归属不变；伪造 role 仍 403；50 轮不丢字段、`-race` 无竞争 | `TestUpdatePostForgeFieldsIgnored`、`TestAdminUpdateConcurrent50Rounds` | PASS | PASS |
 | TC-POST-040 | 迭代 4 权限矩阵 | 普通用户、管理员；他人已发布/草稿/不存在/已软删文章 | 普通用户改删他人文章；管理员改删他人草稿与已发布；响应字段检查 | 普通用户已发布 403/`40300`、草稿 404（不暴露存在性）；管理员改删成功且 `status`/`user_id` 不变；不存在与已软删 404；不泄露 email/role/password/avatar_file_id | `TestPostPermissionMatrix` | PASS | PASS |
@@ -1391,3 +1391,66 @@ Docker Hub 在本机 daemon 侧不可达，Mailpit 镜像拉取失败；改用 `
 **集成演练**
 
 Mailpit 实收、SMTP 停机重试、消费端停机补发、10 万行 `EXPLAIN` 见 `docs/mail-flow.md` 第十节（2026-12-13 手工演练记录）。
+
+## 19. 迭代 5 标签系统（2026-12-14）
+
+第 2 节统计块即本次全量运行；下列用例全部来自 `/tmp/h4-tags-full.log`，均在 `-race` 下 PASS。`TestTagFilterQueryPlanUsesIndex` 带 `perf` 构建标签，单独运行，不计入全量统计。
+
+**模型与迁移**
+
+| 用例 | 场景 | 结果 |
+|---|---|---|
+| `TestPostTagsMany2ManyMapping` | `Post.Tags` 映射 `post_tags` 连接表，字段与主键正确 | PASS |
+| `TestTagsMigrationUpDownUp` | 迁移 000010 up → down → up 幂等，索引与唯一约束存在 | PASS |
+| `TestPostTagsCompositePrimaryKey` | 复合主键拒绝重复 `(post_id, tag_id)` | PASS |
+| `TestPostTagsCascadeOnPostDelete` | 删除文章级联清理 `post_tags` | PASS |
+
+**仓库（`repository`）**
+
+| 用例 | 场景 | 结果 |
+|---|---|---|
+| `TestTagUpsertCreatesAndReuses` | 批量 `ON CONFLICT` upsert：同名复用、新名创建 | PASS |
+| `TestTagListCountsOnlyPublished` | 标签列表只统计 published 且未软删文章 | PASS |
+| `TestTagListEmptyReturnsEmptySlice` | 无标签时返回空切片而非 nil | PASS |
+| `TestCreatePostWithTagsAtomic` | 文章与标签关联在同一事务提交 | PASS |
+| `TestUpdatePostTagsTriState` | `nil` 不动、`[]` 清空、非空整体替换 | PASS |
+| `TestUpdatePostWithTagsRollbackOnFailure` | 文章更新失败时标签改动回滚 | PASS |
+| `TestPostReadPreloadsTagsWithoutNPlusOne` | 列表/详情用一次 `IN` 预加载标签，无 N+1 | PASS |
+| `TestListPostsFilteredByTag` | `?tag=` 精确匹配且只返回 published | PASS |
+| `TestListPostsTagAndSearchCombined` | 标签与关键词组合筛选 | PASS |
+| `TestListPostsTagTotalMatchesItems` | total 与分页条件同口径，复合主键不重复计数 | PASS |
+| `TestConcurrentTagUpsertSameName` | 50 goroutine 并发建同名标签只产生 1 行 | PASS |
+| `TestConcurrentTagReplace` | 50 goroutine 并发替换同一文章标签，无 500/无部分写入 | PASS |
+| `TestCreatePostTagsRollbackOnFailure` | 标签写入失败时文章不落库 | PASS |
+| `TestUpdateTagsRollbackOnPostFailure` | 文章更新失败时标签与关联均不变 | PASS |
+| `TestListPostsQueryCountBounded` | 页大小 1/5/10 时 SQL 条数恒定，不随页大小增长 | PASS |
+| `TestTagFilterQueryPlanUsesIndex` | 10 万文章 `EXPLAIN (ANALYZE, BUFFERS)` 命中 `idx_post_tags_tag_id`；筛选 total=1000，10 条列表 5.95ms（`go test -tags=perf`） | PASS |
+
+**service**
+
+| 用例 | 场景 | 结果 |
+|---|---|---|
+| `TestNormalizeTagNames` | 去首尾空白、折叠空白、小写、去重、1–30 rune、拒绝控制字符 | PASS |
+| `TestCreatePostWithTags` | 创建文章时归一化并写入标签 | PASS |
+| `TestUpdatePostTagsNilEmptyReplace` | 服务层 nil/空/非空三种更新语义 | PASS |
+| `TestListPostsInvalidTagParam` | 超长/控制字符标签参数返回 `ErrInvalidInput` | PASS |
+| `TestGetPostDetailWithTags` | 详情返回按名称排序的标签 | PASS |
+| `TestPostDetailCacheIncludesTags` | 详情缓存快照包含标签 | PASS |
+| `TestPostDetailCacheInvalidatedAfterTagUpdate` | 更新标签后详情缓存失效 | PASS |
+| `TestListTagsOrderByCountThenName` | 标签列表按文章数倒序、名称升序 | PASS |
+| `TestListTagsEmptyReturnsEmptySlice` | 空列表返回空切片 | PASS |
+| `TestTagFilterInvalidParamNoQuery` | 非法标签参数在查库前拒绝（关闭连接池仍返回输入错误） | PASS |
+
+**handlers**
+
+| 用例 | 场景 | 结果 |
+|---|---|---|
+| `TestPostDTOIncludesTags` | 详情/摘要 DTO 含 `tags` 且按名称排序 | PASS |
+| `TestPostDTOEmptyTagsSerializesAsArray` | 空标签序列化为 `[]` 而非 `null` | PASS |
+| `TestCreatePostHTTPWithTags` | 创建接口接受 `tags`，响应回显归一化结果 | PASS |
+| `TestUpdatePostHTTPTagsTriState` | 更新接口 nil/空/非空语义 | PASS |
+| `TestListPostsHTTPTagFilter` | 列表接口 `?tag=` 筛选 | PASS |
+| `TestGetTagsHTTP` | `GET /api/v1/tags` 返回 `{items:[{name,post_count}]}` 且按计数倒序 | PASS |
+| `TestTagsEndToEnd` | 创建带标签 → 列表/详情/热门返回 → `?tag=` 筛选 → 替换/清空 → 删除后计数变化 | PASS |
+| `TestTagFilterExcludesDraftsAndDeleted` | 草稿与软删文章不进入筛选结果和计数 | PASS |
+| `TestTagResponseNoInternalFields` | 响应不含 `tag_id`/`post_id` 等内部字段 | PASS |

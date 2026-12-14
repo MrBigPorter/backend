@@ -24,7 +24,7 @@ func jsonString(t *testing.T, fields map[string]json.RawMessage, key string) str
 	return got
 }
 
-// 迭代 4 / 5.3：文章详情 11 字段、列表摘要 10 字段，作者昵称与头像实时读取。
+// 迭代 4 / 5.3：文章详情 12 字段、列表摘要 11 字段，作者昵称与头像实时读取。
 // 先改昵称并绑定头像，再依次检查公开详情/列表、作者详情/列表、热门，
 // 确认每个入口都带上最新的 nickname/avatar_url。
 func TestPostDTOAuthorNicknameAndAvatar(t *testing.T) {
@@ -55,15 +55,15 @@ func TestPostDTOAuthorNicknameAndAvatar(t *testing.T) {
 	const wantNickname = "Alice 新昵称"
 	wantAvatar := "https://cdn.example.com/" + file.FinalKey
 
-	// 公开详情：11 字段。
+	// 公开详情：12 字段。
 	rec = sendJSON(t, engine, http.MethodGet, fmt.Sprintf("/api/v1/posts/%d", published.ID), "", "")
 	resp := parseRaw(t, rec)
 	var detail map[string]json.RawMessage
 	if err := json.Unmarshal(resp.Data, &detail); err != nil {
 		t.Fatalf("解析详情失败: %v", err)
 	}
-	if len(detail) != 11 {
-		t.Fatalf("详情字段数 = %d, want 11: %v", len(detail), detail)
+	if len(detail) != 12 {
+		t.Fatalf("详情字段数 = %d, want 12: %v", len(detail), detail)
 	}
 	if got := jsonString(t, detail, "nickname"); got != wantNickname {
 		t.Fatalf("详情 nickname = %q, want %q", got, wantNickname)
@@ -87,15 +87,15 @@ func TestPostDTOAuthorNicknameAndAvatar(t *testing.T) {
 			env.Items[0].Nickname, env.Items[0].AvatarURL, wantNickname, wantAvatar)
 	}
 
-	// 作者详情：11 字段，作者字段一致。
+	// 作者详情：12 字段，作者字段一致。
 	rec = sendJSON(t, engine, http.MethodGet, fmt.Sprintf("/api/v1/users/me/posts/%d", published.ID), "", token)
 	resp = parseRaw(t, rec)
 	var authorDetail map[string]json.RawMessage
 	if err := json.Unmarshal(resp.Data, &authorDetail); err != nil {
 		t.Fatalf("解析作者详情失败: %v", err)
 	}
-	if len(authorDetail) != 11 {
-		t.Fatalf("作者详情字段数 = %d, want 11: %v", len(authorDetail), authorDetail)
+	if len(authorDetail) != 12 {
+		t.Fatalf("作者详情字段数 = %d, want 12: %v", len(authorDetail), authorDetail)
 	}
 	if got := jsonString(t, authorDetail, "nickname"); got != wantNickname {
 		t.Fatalf("作者详情 nickname = %q, want %q", got, wantNickname)

@@ -147,13 +147,17 @@ func TestPostCacheMissThenHit(t *testing.T) {
 		t.Fatalf("第一次缓存调用 gets=%d sets=%d，期望 2/1（详情 key + 负缓存 key）", gets, sets)
 	}
 
-	// 快照必须恰好 8 个字段，且不含 view_count / 作者可变字段 / deleted_at / token_version
+	// 快照必须恰好 9 个字段（迭代 5 起多一个 tags），
+	// 且不含 view_count / 作者可变字段 / deleted_at / token_version
 	var snap map[string]any
 	if err := json.Unmarshal(fc.data[cache.PostDetailKey(post.ID)], &snap); err != nil {
 		t.Fatalf("快照不是合法 JSON: %v", err)
 	}
-	if len(snap) != 8 {
-		t.Fatalf("快照字段数 = %d，期望 8：%v", len(snap), snap)
+	if len(snap) != 9 {
+		t.Fatalf("快照字段数 = %d，期望 9：%v", len(snap), snap)
+	}
+	if _, ok := snap["tags"]; !ok {
+		t.Fatalf("快照应包含 tags：%v", snap)
 	}
 	for _, k := range []string{"view_count", "nickname", "avatar_url", "deleted_at", "token_version"} {
 		if _, ok := snap[k]; ok {

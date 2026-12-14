@@ -3,10 +3,13 @@ package models_test
 import (
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"blog/models"
+
+	"gorm.io/gorm/schema"
 )
 
 func TestUserJSONOmitsSensitiveFields(t *testing.T) {
@@ -60,6 +63,38 @@ func TestEmailVerificationTokenJSONOmitsTokenHash(t *testing.T) {
 func TestUserPublicTableName(t *testing.T) {
 	if got := (models.UserPublic{}).TableName(); got != "users" {
 		t.Fatalf("TableName() = %q, 期望 %q", got, "users")
+	}
+}
+
+// TestPostTagsMany2ManyMapping 断言 Post.Tags 映射到 post_tags 关联表，
+// 关联列是 post_id 与 tag_id，与迁移 000010 一致。
+func TestPostTagsMany2ManyMapping(t *testing.T) {
+	s, err := schema.Parse(&models.Post{}, &sync.Map{}, schema.NamingStrategy{})
+	if err != nil {
+		t.Fatalf("解析 Post 模型失败: %v", err)
+	}
+
+	rel, ok := s.Relationships.Relations["Tags"]
+	if !ok {
+		t.Fatal("Post 缺少 Tags 关联")
+	}
+	if rel.Type != schema.Many2Many {
+		t.Fatalf("Tags 关联类型 = %v，期望 many2many", rel.Type)
+	}
+	if rel.JoinTable == nil || rel.JoinTable.Table != "post_tags" {
+		t.Fatalf("Tags 关联表 = %+v，期望 post_tags", rel.JoinTable)
+	}
+
+	var joinCols []string
+	for _, f := range rel.JoinTable.Fields {
+		if f.DBName == "" { // GORM 额外插入的 gorm:"-" 字段，不对应列
+			continue
+		}
+		joinCols = append(joinCols, f.DBName)
+	}
+	want := map[string]bool{"post_id": true, "tag_id": true}
+	if len(joinCols) != 2 || !want[joinCols[0]] || !want[joinCols[1]] {
+		t.Fatalf("post_tags 关联列 = %v，期望 [post_id tag_id]", joinCols)
 	}
 }
 

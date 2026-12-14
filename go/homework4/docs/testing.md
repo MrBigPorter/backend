@@ -508,6 +508,22 @@ head -c 1024 /tmp/sample-h264.mp4 > /tmp/truncated.mp4
 - 级联：删文章后 post_tags 清理
 - 迁移：up/down 后关联表结构正确
 
+计划测试落点（实现时按下述名字补齐）：
+
+- 归一化与校验：`TestNormalizeTagNames` 表驱动覆盖首尾空白、Unicode 小写、内部空白折叠、1/30/31 rune、NUL/控制字符、去重保序
+- 事务原子性：`TestCreatePostWithTagsAtomic`、`TestUpdatePostWithTagsRollbackOnFailure` 断言失败后文章、标签与关联均无部分状态
+- 并发：`TestConcurrentTagUpsertSameName`（≥50 轮只产生一行 `tags`）、`TestConcurrentTagReplace`（同一文章并发替换，最终为某一完整集合，无 500、无部分写入）
+- 读路径：`TestPostReadPreloadsTagsWithoutNPlusOne` 断言一页文章的标签查询条数固定；`TestPostDetailCacheIncludesTags`、`TestPostDetailCacheInvalidatedAfterTagUpdate` 覆盖缓存命中与写后失效
+- 筛选：`TestListPostsFilteredByTag`、`TestListPostsTagAndSearchCombined`、`TestListPostsTagTotalMatchesItems`；软删除与草稿不计入 `TestTagFilterExcludesDraftsAndDeleted`
+- 标签列表：`TestTagListCountsOnlyPublished`、`TestListTagsOrderByCountThenName`、`TestListTagsEmptyReturnsEmptySlice`
+- 数据量：`TestTagFilterQueryPlanUsesIndex`（`-tags=perf`，10 万篇文章，`EXPLAIN (ANALYZE, BUFFERS)` 断言使用 `idx_post_tags_tag_id`）、`TestListPostsQueryCountBounded`
+- 安全：`TestTagResponseNoInternalFields`（无 `tag_id`/`post_id`）、`TestTagFilterInvalidParamNoQuery`（非法参数不查库）、公开接口忽略无效 token
+
+两条固定口径：
+
+- 列表 Preload 避免 N+1：用 `openLoggedSession` 把 SQL 写进内存，同一页在 `limit=1` 与 `limit=5` 下访问 `post_tags` 的 SQL 条数都必须**恰好 1 条**（越多说明退化成逐篇查询）；同时断言每篇文章的 `Tags` 非空。对应 `TestPostReadPreloadsTagsWithoutNPlusOne`。
+- 并发 upsert 同名标签：≥50 轮并发 `UpsertByNames` 同一个标签名，结束后 `tags` 表里该名字只有一行，所有调用返回同一个 `ID`；`-race` 下无数据竞争、无失败。对应 `TestConcurrentTagUpsertSameName`。
+
 ### 迭代 6 — 生产化
 
 - 全量回归：迭代 0–5 所有用例

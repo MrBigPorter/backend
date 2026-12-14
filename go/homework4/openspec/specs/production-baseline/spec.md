@@ -8,7 +8,7 @@
 
 ### Requirement: 版本化数据库迁移
 
-数据库结构 MUST 由 `migrations/` 下的版本化 SQL 管理，通过 `schema_migrations` 记录当前版本；应用启动 MUST NOT 执行 `AutoMigrate`。空库执行 `up` MUST 建立与现有环境一致的 `users`、`posts`、`comments` 表及索引/外键；`down` MUST 能按版本回退。000004 MUST 按「加可空无默认列 → 回填 `status='published'` → 设置默认 `draft` 与 NOT NULL → 建 CHECK/索引」的顺序执行，down 1 属有损回退。000006 MUST 在版本 5 之上创建 `files`、`video_transcodes`、`outbox`，down MUST 先删 `outbox`、`video_transcodes`，再删 `files`。000007 MUST 在版本 6 之上增加用户资料列、`avatar_file_id` 外键、角色约束与两个索引，down MUST 按相反顺序回退。000008 MUST 在版本 7 之上创建 `notification_deliveries` 及其唯一约束与查询索引，MUST NOT 修改既有表；down MUST 先删索引再删表。000009 MUST 在版本 8 之上增加 `users.email_verified_at` 可空列并把存量用户回填为 `now()`，同时创建 `email_verification_tokens`（`user_id` 外键、`token_hash` 唯一、`expires_at`、`used_at`、`created_at`）与「每用户最多一个未使用 token」的部分唯一索引；down MUST 先删 token 表再删列，属有损回退。
+数据库结构 MUST 由 `migrations/` 下的版本化 SQL 管理，通过 `schema_migrations` 记录当前版本；应用启动 MUST NOT 执行 `AutoMigrate`。空库执行 `up` MUST 建立与现有环境一致的 `users`、`posts`、`comments` 表及索引/外键；`down` MUST 能按版本回退。000004 MUST 按「加可空无默认列 → 回填 `status='published'` → 设置默认 `draft` 与 NOT NULL → 建 CHECK/索引」的顺序执行，down 1 属有损回退。000006 MUST 在版本 5 之上创建 `files`、`video_transcodes`、`outbox`，down MUST 先删 `outbox`、`video_transcodes`，再删 `files`。000007 MUST 在版本 6 之上增加用户资料列、`avatar_file_id` 外键、角色约束与两个索引，down MUST 按相反顺序回退。000008 MUST 在版本 7 之上创建 `notification_deliveries` 及其唯一约束与查询索引，MUST NOT 修改既有表；down MUST 先删索引再删表。000009 MUST 在版本 8 之上增加 `users.email_verified_at` 可空列并把存量用户回填为 `now()`，同时创建 `email_verification_tokens`（`user_id` 外键、`token_hash` 唯一、`expires_at`、`used_at`、`created_at`）与「每用户最多一个未使用 token」的部分唯一索引；down MUST 先删 token 表再删列，属有损回退。000010 MUST 在版本 9 之上创建 `tags`（`name` 唯一）与 `post_tags`（`(post_id, tag_id)` 复合主键、两个外键均 `ON DELETE CASCADE`），并创建 `post_tags(tag_id)` 索引；down MUST 先删索引与 `post_tags` 再删 `tags`，属有损回退。
 
 #### Scenario: 空库执行迁移
 
@@ -109,6 +109,21 @@
 
 - **WHEN** 在测试库执行 `up` → `down 1` → `up`
 - **THEN** 每次结构与首次 `up` 一致，无重复建列、约束或索引错误
+
+#### Scenario: 从版本 9 升级到 000010
+
+- **WHEN** 版本 9 的数据库执行 `up`
+- **THEN** 创建 `tags` 与 `post_tags`、唯一约束、复合主键与 `post_tags(tag_id)` 索引，版本变为 10，既有表与数据不变
+
+#### Scenario: 000010 down 有损
+
+- **WHEN** 从版本 10 执行 `down 1`
+- **THEN** 先删除 `post_tags` 索引与表，再删除 `tags` 表；版本回到 9，文章与用户数据保留，已打标签数据丢失
+
+#### Scenario: 000010 重复升降级
+
+- **WHEN** 在版本 10 执行 `down 1` 后再执行 `up`
+- **THEN** 结构与第一次升级后一致，不出现重复建表或索引错误
 
 ### Requirement: 健康检查
 
@@ -330,17 +345,22 @@ HTTP 请求 MUST 在分组配置的时限内完成，超时 MUST 返回 504 与 
 
 ### Requirement: 文章详情缓存
 
-公开文章详情 MAY 使用进程外缓存；缓存 MUST NOT 改变可见性、响应字段或错误码。成功的更新、发布与删除 MUST 使该文章的公开详情缓存失效，随后请求 MUST 读到新状态；新建文章 MUST NOT 返回旧缓存。缓存不可用或超时 MUST 降级为直接查询数据库并仍返回 200 或 404，MUST NOT 因缓存故障返回 5xx。缓存命中时浏览量 MUST 仍按公开详情规则计数，响应中的 `view_count` MUST 反映当前已知值。作者入口 MUST NOT 读写公开详情缓存。
+公开文章详情 MAY 使用进程外缓存；缓存 MUST NOT 改变可见性、响应字段或错误码。成功的更新、发布与删除 MUST 使该文章的公开详情缓存失效，随后请求 MUST 读到新状态；新建文章 MUST NOT 返回旧缓存。缓存快照 MUST 包含文章的 `tags`，缓存命中时标签 MUST 与数据库当前值一致。缓存不可用或超时 MUST 降级为直接查询数据库并仍返回 200 或 404，MUST NOT 因缓存故障返回 5xx。缓存命中时浏览量 MUST 仍按公开详情规则计数，响应中的 `view_count` MUST 反映当前已知值。作者入口 MUST NOT 读写公开详情缓存。
 
 #### Scenario: 缓存命中不改变响应
 
 - **WHEN** 同一篇已发布文章详情被连续请求两次
-- **THEN** 两次均返回 200 且九字段内容一致，第二次请求的 `view_count` 不少于第一次
+- **THEN** 两次均返回 200 且字段集合与公开详情契约一致，第二次请求的 `view_count` 不少于第一次
 
 #### Scenario: 写后失效
 
 - **WHEN** 作者更新标题、发布草稿或删除文章后，再请求公开详情
 - **THEN** 分别读到新标题、发布后的文章或 404，不出现旧缓存内容
+
+#### Scenario: 更新标签后缓存失效
+
+- **WHEN** 作者通过 `PUT /api/v1/posts/:id` 更新标签后再次请求公开详情
+- **THEN** 返回的 `tags` 为新标签集合，不出现旧缓存中的标签
 
 #### Scenario: 缓存故障降级
 
@@ -356,7 +376,6 @@ HTTP 请求 MUST 在分组配置的时限内完成，超时 MUST 返回 504 与 
 
 - **WHEN** 作者请求 `/users/me/posts/:id` 查看自己的草稿
 - **THEN** 读取数据库实时数据，不返回公开详情缓存内容
-
 ### Requirement: 公开详情存在性过滤
 
 公开详情 MAY 在访问缓存或数据库之前使用进程内布隆过滤器判断 ID 是否可能属于已发布文章集合；该过滤器仅在单实例部署下启用。启用时，过滤器判定「一定不存在」MUST 直接返回 404，且 MUST NOT 读取缓存或查询数据库；判定「可能存在」MUST 继续原有的缓存 → 负缓存 → 数据库流程，最终结果 MUST NOT 因误判而改变。已发布文章 ID MUST 在启动时全量载入，并在以 `published` 创建或发布成功后加入；草稿 MUST NOT 加入。过滤器未配置或加载失败 MUST 降级为不过滤。删除文章无需清除过滤器中的位，残留 MUST NOT 导致已删除文章返回 200。多实例部署若无法跨实例同步发布事件，MUST 关闭该过滤器。

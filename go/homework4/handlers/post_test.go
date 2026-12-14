@@ -30,7 +30,7 @@ type rawResponse struct {
 	Data    json.RawMessage `json:"data"`
 }
 
-// postBody 对应文章详情响应契约的 11 个字段，用来反序列化和断言。
+// postBody 对应文章详情响应契约的 12 个字段，用来反序列化和断言。
 type postBody struct {
 	ID        uint      `json:"id"`
 	Title     string    `json:"title"`
@@ -41,6 +41,7 @@ type postBody struct {
 	AvatarURL string    `json:"avatar_url"`
 	Status    string    `json:"status"`
 	ViewCount int64     `json:"view_count"`
+	Tags      []string  `json:"tags"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -214,12 +215,12 @@ func TestCreatePostHandler(t *testing.T) {
 		t.Fatalf("content = %q, 期望保留原文", post.Content)
 	}
 
-	// 响应字段必须正好是详情契约里的 11 个，不能多也不能少。
+	// 响应字段必须正好是详情契约里的 12 个，不能多也不能少。
 	var fields map[string]any
 	decodeData(t, rec, &fields)
 	wantKeys := []string{
 		"id", "title", "content", "user_id", "username", "nickname", "avatar_url",
-		"status", "view_count", "created_at", "updated_at",
+		"status", "view_count", "tags", "created_at", "updated_at",
 	}
 	if len(fields) != len(wantKeys) {
 		t.Fatalf("响应字段数 = %d, 期望 %d, 实际: %+v", len(fields), len(wantKeys), fields)

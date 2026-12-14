@@ -132,6 +132,11 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 	d.postSvc = postSvc
 	postHandler := handlers.NewPostHandler(postSvc)
 
+	// 标签只读接口：数据由文章事务写入，这里只负责列表统计。
+	tagRepo := repository.NewTagRepository(dbConn)
+	tagSvc := service.NewTagService(tagRepo)
+	tagHandler := handlers.NewTagHandler(tagSvc)
+
 	ids, err := postRepo.ListPublishedIDs(context.Background())
 	if err != nil {
 		log.Warn("加载已发布文章 ID 失败，布隆过滤器降级", "error", err)
@@ -224,6 +229,7 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 			Upload:  uploadHandler,
 			Health:  healthHandler,
 			User:    userHandler,
+			Tag:     tagHandler,
 		},
 		dbConn,
 		cfg.JWTSecret,

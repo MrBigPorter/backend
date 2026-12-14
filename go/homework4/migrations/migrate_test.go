@@ -844,18 +844,116 @@ func assertEmailVerificationDropped(t *testing.T, conn *gorm.DB) {
 	}
 }
 
+// assertTagsSchema 断言 000010 的 tags/post_tags 结构：
+// name 唯一、复合主键 (post_id, tag_id)、两个级联外键、按 tag_id 反查的索引。
+func assertTagsSchema(t *testing.T, conn *gorm.DB) {
+	t.Helper()
+
+	assertTables(t, conn, map[string]bool{
+		"tags":      true,
+		"post_tags": true,
+	})
+
+	nameCol := getColumn(t, conn, "tags", "name")
+	if nameCol.DataType != "character varying" {
+		t.Fatalf("tags.name 类型 = %q，期望 character varying", nameCol.DataType)
+	}
+	if nameCol.IsNullable != "NO" {
+		t.Fatal("tags.name 可空，期望 NOT NULL")
+	}
+	var nameLen *int64
+	err := conn.Raw(`
+		SELECT character_maximum_length FROM information_schema.columns
+		WHERE table_schema = ? AND table_name = 'tags' AND column_name = 'name'`,
+		testSchema).Scan(&nameLen).Error
+	if err != nil {
+		t.Fatalf("查询 tags.name 长度失败: %v", err)
+	}
+	if nameLen == nil || *nameLen != 30 {
+		t.Fatalf("tags.name 长度 = %v，期望 30", nameLen)
+	}
+	if !indexExists(t, conn, "tags", "tags_name_key") {
+		t.Fatal("缺少 tags.name 唯一约束")
+	}
+
+	// 复合主键必须正好是 (post_id, tag_id)，列顺序决定最左前缀能加速哪类查询。
+	var pkCols []string
+	err = conn.Raw(`
+		SELECT a.attname
+		FROM pg_constraint c
+		CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+		JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+		WHERE c.conrelid = ?::regclass AND c.contype = 'p'
+		ORDER BY k.ord`, testSchema+".post_tags").Scan(&pkCols).Error
+	if err != nil {
+		t.Fatalf("查询 post_tags 主键失败: %v", err)
+	}
+	if len(pkCols) != 2 || pkCols[0] != "post_id" || pkCols[1] != "tag_id" {
+		t.Fatalf("post_tags 主键列 = %v，期望 [post_id tag_id]", pkCols)
+	}
+
+	// 两个外键都必须存在且 ON DELETE CASCADE（confdeltype='c'）。
+	for _, fk := range []struct {
+		name     string
+		refTable string
+	}{
+		{"post_tags_post_id_fkey", "posts"},
+		{"post_tags_tag_id_fkey", "tags"},
+	} {
+		var got struct {
+			DeleteRule string
+			RefTable   string
+		}
+		err := conn.Raw(`
+			SELECT confdeltype::text AS delete_rule, confrelid::regclass::text AS ref_table
+			FROM pg_constraint
+			WHERE conname = ? AND conrelid = ?::regclass`,
+			fk.name, testSchema+".post_tags").Scan(&got).Error
+		if err != nil {
+			t.Fatalf("查询外键 %s 失败: %v", fk.name, err)
+		}
+		if got.DeleteRule != "c" {
+			t.Fatalf("外键 %s 动作 = %q，期望 c（CASCADE）", fk.name, got.DeleteRule)
+		}
+		if !strings.HasSuffix(got.RefTable, fk.refTable) {
+			t.Fatalf("外键 %s 引用表 = %q，期望 %s", fk.name, got.RefTable, fk.refTable)
+		}
+	}
+
+	// 复合主键最左列是 post_id，按 tag_id 反查需要单独索引。
+	if !indexExists(t, conn, "post_tags", "idx_post_tags_tag_id") {
+		t.Fatal("缺少索引 idx_post_tags_tag_id")
+	}
+	if !indexIsValid(t, conn, "idx_post_tags_tag_id") {
+		t.Fatal("索引 idx_post_tags_tag_id 的 indisvalid=false")
+	}
+	if def := indexDefinition(t, conn, "idx_post_tags_tag_id"); !strings.Contains(def, "tag_id") {
+		t.Fatalf("索引 idx_post_tags_tag_id 定义缺少 tag_id，实际: %s", def)
+	}
+}
+
+// assertTagsDropped 断言 000010 down 之后标签两张表消失。
+func assertTagsDropped(t *testing.T, conn *gorm.DB) {
+	t.Helper()
+
+	assertTables(t, conn, map[string]bool{
+		"tags":      false,
+		"post_tags": false,
+	})
+}
+
 // TestMigrationUpDownUp 走一次完整生命周期：
-// up 建全表/索引/生命周期列/查询索引/文件表/用户资料/通知投递/邮箱验证 → down 5 回滚 000009–000005 → up 恢复；
-// down 6 回滚到 000004 之前 → down 1 回滚 000003 → up 恢复。
+// up 建全表/索引/生命周期列/查询索引/文件表/用户资料/通知投递/邮箱验证/标签 → down 6 回滚 000010–000005 → up 恢复；
+// down 7 回滚到 000004 之前 → down 1 回滚 000003 → up 恢复。
 func TestMigrationUpDownUp(t *testing.T) {
 	dsn := setupMigrationSchema(t)
 	conn := openScopedDB(t, dsn)
 
-	// 1. up：九个版本都执行，版本应为 9。
+	// 1. up：十个版本都执行，版本应为 10。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 9)
+	assertVersion(t, dsn, 10)
 	assertTables(t, conn, map[string]bool{
 		"users":                     true,
 		"posts":                     true,
@@ -865,6 +963,8 @@ func TestMigrationUpDownUp(t *testing.T) {
 		"outbox":                    true,
 		"notification_deliveries":   true,
 		"email_verification_tokens": true,
+		"tags":                      true,
+		"post_tags":                 true,
 	})
 	assertCommentsSchema(t, conn)
 	assertPostsLifecycleSchema(t, conn)
@@ -873,22 +973,26 @@ func TestMigrationUpDownUp(t *testing.T) {
 	assertUserProfileSchema(t, conn)
 	assertNotificationDeliverySchema(t, conn)
 	assertEmailVerificationSchema(t, conn)
+	assertTagsSchema(t, conn)
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
 		t.Fatal("up 后缺少索引 idx_posts_created_at_id")
 	}
 
-	// 2. down 5：回滚 000009–000005，token 表/投递表/资料列/文件表/查询索引删除，扩展保留。
-	if err := migrations.Down(dsn, 5); err != nil {
-		t.Fatalf("回滚 000009–000005 失败: %v", err)
+	// 2. down 6：回滚 000010–000005，标签表/token 表/投递表/资料列/文件表/查询索引删除，扩展保留。
+	if err := migrations.Down(dsn, 6); err != nil {
+		t.Fatalf("回滚 000010–000005 失败: %v", err)
 	}
 	assertVersion(t, dsn, 4)
 	assertTables(t, conn, map[string]bool{
+		"tags":                      false,
+		"post_tags":                 false,
 		"email_verification_tokens": false,
 		"notification_deliveries":   false,
 		"files":                     false,
 		"video_transcodes":          false,
 		"outbox":                    false,
 	})
+	assertTagsDropped(t, conn)
 	assertEmailVerificationDropped(t, conn)
 	for _, idx := range []string{
 		"idx_posts_title_trgm",
@@ -906,32 +1010,36 @@ func TestMigrationUpDownUp(t *testing.T) {
 	// 000004 的结构与索引不受影响。
 	assertPostsLifecycleSchema(t, conn)
 
-	// 3. 再 up：000005–000009 恢复，索引重新有效。
+	// 3. 再 up：000005–000010 恢复，索引重新有效。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 9)
+	assertVersion(t, dsn, 10)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
 	assertUserProfileSchema(t, conn)
 	assertNotificationDeliverySchema(t, conn)
 	assertEmailVerificationSchema(t, conn)
+	assertTagsSchema(t, conn)
 
-	// 4. down 6：回滚 000009–000004，版本回到 3。
-	if err := migrations.Down(dsn, 6); err != nil {
-		t.Fatalf("回滚六步失败: %v", err)
+	// 4. down 7：回滚 000010–000004，版本回到 3。
+	if err := migrations.Down(dsn, 7); err != nil {
+		t.Fatalf("回滚七步失败: %v", err)
 	}
 	assertVersion(t, dsn, 3)
 	assertTables(t, conn, map[string]bool{
 		"users":                     true,
 		"posts":                     true,
 		"comments":                  true,
+		"tags":                      false,
+		"post_tags":                 false,
 		"email_verification_tokens": false,
 		"notification_deliveries":   false,
 		"files":                     false,
 		"video_transcodes":          false,
 		"outbox":                    false,
 	})
+	assertTagsDropped(t, conn)
 	assertEmailVerificationDropped(t, conn)
 	for _, col := range []string{"status", "view_count", "deleted_at"} {
 		if columnExists(t, conn, "posts", col) {
@@ -971,7 +1079,7 @@ func TestMigrationUpDownUp(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("最后 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 9)
+	assertVersion(t, dsn, 10)
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
 		t.Fatal("重新 up 后索引 idx_posts_created_at_id 没有恢复")
 	}
@@ -982,6 +1090,7 @@ func TestMigrationUpDownUp(t *testing.T) {
 	assertUserProfileSchema(t, conn)
 	assertNotificationDeliverySchema(t, conn)
 	assertEmailVerificationSchema(t, conn)
+	assertTagsSchema(t, conn)
 }
 
 // TestMigration000004Backfill 验证存量回填和新行默认值：
@@ -993,9 +1102,9 @@ func TestMigration000004Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	// 退掉 000009、000008、000007、000006、000005 和 000004，回到「没有 status 列」的版本 3。
-	if err := migrations.Down(dsn, 6); err != nil {
-		t.Fatalf("回滚 000009–000004 失败: %v", err)
+	// 退掉 000010、000009、000008、000007、000006、000005 和 000004，回到「没有 status 列」的版本 3。
+	if err := migrations.Down(dsn, 7); err != nil {
+		t.Fatalf("回滚 000010–000004 失败: %v", err)
 	}
 	assertVersion(t, dsn, 3)
 
@@ -1111,8 +1220,8 @@ func TestMigration000004DownIsLossy(t *testing.T) {
 		t.Fatalf("软删除文章失败: %v", err)
 	}
 
-	if err := migrations.Down(dsn, 6); err != nil {
-		t.Fatalf("回滚 000009–000004 失败: %v", err)
+	if err := migrations.Down(dsn, 7); err != nil {
+		t.Fatalf("回滚 000010–000004 失败: %v", err)
 	}
 
 	var n int64
@@ -1124,9 +1233,9 @@ func TestMigration000004DownIsLossy(t *testing.T) {
 	}
 }
 
-// TestMigration000005DownKeepsData down 2 回滚 000006 与 000005：
-// 三张文件表随 000006 删除，000005 只删三个查询索引；数据行、000004 的结构
-// 与 pg_trgm 扩展都必须保留，再 up 后表与索引恢复。
+// TestMigration000005DownKeepsData down 6 回滚 000010–000005：
+// 标签表、三张文件表、投递表与 token 表随各自迁移删除，000005 只删三个查询索引；
+// 数据行、000004 的结构与 pg_trgm 扩展都必须保留，再 up 后表与索引恢复。
 func TestMigration000005DownKeepsData(t *testing.T) {
 	dsn := setupMigrationSchema(t)
 	conn := openScopedDB(t, dsn)
@@ -1134,12 +1243,13 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 9)
+	assertVersion(t, dsn, 10)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
 	assertUserProfileSchema(t, conn)
 	assertNotificationDeliverySchema(t, conn)
 	assertEmailVerificationSchema(t, conn)
+	assertTagsSchema(t, conn)
 
 	userID := insertUser(t, conn, "keep-index-data")
 	var postID uint
@@ -1172,17 +1282,20 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	}
 	before := queryCounts()
 
-	if err := migrations.Down(dsn, 5); err != nil {
-		t.Fatalf("回滚 000009–000005 失败: %v", err)
+	if err := migrations.Down(dsn, 6); err != nil {
+		t.Fatalf("回滚 000010–000005 失败: %v", err)
 	}
 	assertVersion(t, dsn, 4)
 	assertTables(t, conn, map[string]bool{
+		"tags":                      false,
+		"post_tags":                 false,
 		"email_verification_tokens": false,
 		"notification_deliveries":   false,
 		"files":                     false,
 		"video_transcodes":          false,
 		"outbox":                    false,
 	})
+	assertTagsDropped(t, conn)
 	assertEmailVerificationDropped(t, conn)
 	assertUserProfileDropped(t, conn)
 
@@ -1212,12 +1325,13 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 9)
+	assertVersion(t, dsn, 10)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
 	assertUserProfileSchema(t, conn)
 	assertNotificationDeliverySchema(t, conn)
 	assertEmailVerificationSchema(t, conn)
+	assertTagsSchema(t, conn)
 }
 
 // TestMigration000007Backfill 验证存量用户回填与新行约束：
@@ -1230,9 +1344,9 @@ func TestMigration000007Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	// 退掉 000009、000008 与 000007，回到「没有资料列」的版本 6。
-	if err := migrations.Down(dsn, 3); err != nil {
-		t.Fatalf("回滚 000009/000008/000007 失败: %v", err)
+	// 退掉 000010、000009、000008 与 000007，回到「没有资料列」的版本 6。
+	if err := migrations.Down(dsn, 4); err != nil {
+		t.Fatalf("回滚 000010/000009/000008/000007 失败: %v", err)
 	}
 	assertVersion(t, dsn, 6)
 	for _, col := range []string{"nickname", "avatar_file_id", "avatar_url", "role", "password_updated_at"} {
@@ -1244,9 +1358,9 @@ func TestMigration000007Backfill(t *testing.T) {
 	userID := insertPreProfileUser(t, conn, "legacy-profile")
 
 	if err := migrations.Up(dsn); err != nil {
-		t.Fatalf("应用 000007–000009 失败: %v", err)
+		t.Fatalf("应用 000007–000010 失败: %v", err)
 	}
-	assertVersion(t, dsn, 9)
+	assertVersion(t, dsn, 10)
 
 	var got struct {
 		Nickname       string
@@ -1350,11 +1464,12 @@ func TestMigration000009Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	if err := migrations.Down(dsn, 1); err != nil {
-		t.Fatalf("回滚 000009 失败: %v", err)
+	if err := migrations.Down(dsn, 2); err != nil {
+		t.Fatalf("回滚 000010 与 000009 失败: %v", err)
 	}
 	assertVersion(t, dsn, 8)
 	assertEmailVerificationDropped(t, conn)
+	assertTagsDropped(t, conn)
 
 	userID := insertUser(t, conn, "legacy-verify")
 	var deliveryID uint
@@ -1369,8 +1484,9 @@ func TestMigration000009Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 9)
+	assertVersion(t, dsn, 10)
 	assertEmailVerificationSchema(t, conn)
+	assertTagsSchema(t, conn)
 
 	var verified bool
 	err = conn.Raw(`SELECT email_verified_at IS NOT NULL FROM users WHERE id = ?`, userID).Scan(&verified).Error
@@ -1440,5 +1556,202 @@ func TestMigration000009Backfill(t *testing.T) {
 	}
 	if remaining != 0 {
 		t.Fatalf("删除用户后仍有 %d 条 token，期望级联删除", remaining)
+	}
+}
+
+// TestTagsMigrationUpDownUp 验证 000010 的升降级：
+// up 后开始记录标签；down 1 只删标签两张表，posts 数据保留（有损的是标签）；
+// 再 up 结构恢复、标签数据为空，可以重新建立关联。
+func TestTagsMigrationUpDownUp(t *testing.T) {
+	dsn := setupMigrationSchema(t)
+	conn := openScopedDB(t, dsn)
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行 up 失败: %v", err)
+	}
+	assertVersion(t, dsn, 10)
+	assertTagsSchema(t, conn)
+
+	userID := insertUser(t, conn, "tags-lifecycle")
+	var postID uint
+	err := conn.Raw(`
+		INSERT INTO posts (title, content, user_id, status)
+		VALUES ('带标签的文章', 'x', ?, 'published') RETURNING id`, userID).Scan(&postID).Error
+	if err != nil {
+		t.Fatalf("插入文章失败: %v", err)
+	}
+	var tagID uint
+	err = conn.Raw(`INSERT INTO tags (name) VALUES ('go') RETURNING id`).Scan(&tagID).Error
+	if err != nil {
+		t.Fatalf("插入标签失败: %v", err)
+	}
+	if err := conn.Exec(`INSERT INTO post_tags (post_id, tag_id) VALUES (?, ?)`, postID, tagID).Error; err != nil {
+		t.Fatalf("插入关联失败: %v", err)
+	}
+
+	if err := migrations.Down(dsn, 1); err != nil {
+		t.Fatalf("回滚 000010 失败: %v", err)
+	}
+	assertVersion(t, dsn, 9)
+	assertTagsDropped(t, conn)
+
+	var posts int64
+	err = conn.Raw(`SELECT count(*) FROM posts WHERE id = ?`, postID).Scan(&posts).Error
+	if err != nil {
+		t.Fatalf("查询文章失败: %v", err)
+	}
+	if posts != 1 {
+		t.Fatalf("down 000010 后文章数量 = %d，期望 1（标签回滚不影响 posts）", posts)
+	}
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("重新 up 失败: %v", err)
+	}
+	assertVersion(t, dsn, 10)
+	assertTagsSchema(t, conn)
+
+	var tags int64
+	if err := conn.Raw(`SELECT count(*) FROM tags`).Scan(&tags).Error; err != nil {
+		t.Fatalf("查询标签数量失败: %v", err)
+	}
+	if tags != 0 {
+		t.Fatalf("down 是有损回滚，重新 up 后 tags 应为空，实际 %d 行", tags)
+	}
+	// 结构恢复后可以重新写入标签并关联文章。
+	if err := conn.Exec(`
+		INSERT INTO tags (name) VALUES ('redis')`).Error; err != nil {
+		t.Fatalf("重新 up 后插入标签失败: %v", err)
+	}
+}
+
+// TestPostTagsCompositePrimaryKey 复合主键 (post_id, tag_id) 防止同一文章重复关联同一标签，
+// 但同一标签可以关联到不同文章。
+func TestPostTagsCompositePrimaryKey(t *testing.T) {
+	dsn := setupMigrationSchema(t)
+	conn := openScopedDB(t, dsn)
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行 up 失败: %v", err)
+	}
+
+	userID := insertUser(t, conn, "tags-pk")
+	insertPost := func(title string) uint {
+		var id uint
+		err := conn.Raw(`
+			INSERT INTO posts (title, content, user_id)
+			VALUES (?, 'x', ?) RETURNING id`, title, userID).Scan(&id).Error
+		if err != nil {
+			t.Fatalf("插入文章失败: %v", err)
+		}
+		return id
+	}
+	firstPostID := insertPost("第一篇")
+	secondPostID := insertPost("第二篇")
+
+	var tagID uint
+	err := conn.Raw(`INSERT INTO tags (name) VALUES ('go') RETURNING id`).Scan(&tagID).Error
+	if err != nil {
+		t.Fatalf("插入标签失败: %v", err)
+	}
+
+	if err := conn.Exec(`INSERT INTO post_tags (post_id, tag_id) VALUES (?, ?)`, firstPostID, tagID).Error; err != nil {
+		t.Fatalf("首次关联失败: %v", err)
+	}
+	err = conn.Exec(`INSERT INTO post_tags (post_id, tag_id) VALUES (?, ?)`, firstPostID, tagID).Error
+	if err == nil {
+		t.Fatal("重复关联同一 (post_id, tag_id) 成功，期望被复合主键拒绝")
+	}
+	if !strings.Contains(err.Error(), "post_tags_pkey") {
+		t.Fatalf("错误 = %v，期望提到 post_tags_pkey", err)
+	}
+
+	// 同一标签关联到另一篇文章是合法的。
+	if err := conn.Exec(`INSERT INTO post_tags (post_id, tag_id) VALUES (?, ?)`, secondPostID, tagID).Error; err != nil {
+		t.Fatalf("同一标签关联第二篇文章失败: %v", err)
+	}
+}
+
+// TestPostTagsCascadeOnPostDelete ON DELETE CASCADE 只删关联行：
+// 删文章后标签还在，删标签后文章还在。
+func TestPostTagsCascadeOnPostDelete(t *testing.T) {
+	dsn := setupMigrationSchema(t)
+	conn := openScopedDB(t, dsn)
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行 up 失败: %v", err)
+	}
+
+	userID := insertUser(t, conn, "tags-cascade")
+	insertPost := func(title string) uint {
+		var id uint
+		err := conn.Raw(`
+			INSERT INTO posts (title, content, user_id)
+			VALUES (?, 'x', ?) RETURNING id`, title, userID).Scan(&id).Error
+		if err != nil {
+			t.Fatalf("插入文章失败: %v", err)
+		}
+		return id
+	}
+	deletedPostID := insertPost("将被删除")
+	keptPostID := insertPost("保留的文章")
+
+	insertTag := func(name string) uint {
+		var id uint
+		err := conn.Raw(`INSERT INTO tags (name) VALUES (?) RETURNING id`, name).Scan(&id).Error
+		if err != nil {
+			t.Fatalf("插入标签失败: %v", err)
+		}
+		return id
+	}
+	goTagID := insertTag("go")
+	redisTagID := insertTag("redis")
+
+	for _, pair := range [][2]uint{
+		{deletedPostID, goTagID},
+		{deletedPostID, redisTagID},
+		{keptPostID, goTagID},
+	} {
+		if err := conn.Exec(`INSERT INTO post_tags (post_id, tag_id) VALUES (?, ?)`, pair[0], pair[1]).Error; err != nil {
+			t.Fatalf("插入关联失败: %v", err)
+		}
+	}
+
+	countLinks := func() int64 {
+		var n int64
+		if err := conn.Raw(`SELECT count(*) FROM post_tags`).Scan(&n).Error; err != nil {
+			t.Fatalf("查询关联数量失败: %v", err)
+		}
+		return n
+	}
+
+	// 删文章：只删它的两条关联，标签本身与其它文章的关联都保留。
+	if err := conn.Exec(`DELETE FROM posts WHERE id = ?`, deletedPostID).Error; err != nil {
+		t.Fatalf("删除文章失败: %v", err)
+	}
+	if got := countLinks(); got != 1 {
+		t.Fatalf("删除文章后关联行数量 = %d，期望 1", got)
+	}
+	var tagsAfterPostDelete int64
+	if err := conn.Raw(`SELECT count(*) FROM tags`).Scan(&tagsAfterPostDelete).Error; err != nil {
+		t.Fatalf("查询标签数量失败: %v", err)
+	}
+	if tagsAfterPostDelete != 2 {
+		t.Fatalf("删除文章后标签数量 = %d，期望 2（标签复用）", tagsAfterPostDelete)
+	}
+
+	// 删标签：只删 go 的剩余关联，文章本身不受影响。
+	if err := conn.Exec(`DELETE FROM tags WHERE id = ?`, goTagID).Error; err != nil {
+		t.Fatalf("删除标签失败: %v", err)
+	}
+	if got := countLinks(); got != 0 {
+		t.Fatalf("删除标签后关联行数量 = %d，期望 0", got)
+	}
+	var keptPosts int64
+	err := conn.Raw(`SELECT count(*) FROM posts WHERE id = ?`, keptPostID).Scan(&keptPosts).Error
+	if err != nil {
+		t.Fatalf("查询保留文章失败: %v", err)
+	}
+	if keptPosts != 1 {
+		t.Fatalf("删除标签后文章数量 = %d，期望 1（文章不随标签删除）", keptPosts)
 	}
 }

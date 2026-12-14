@@ -7,7 +7,7 @@
 
 ### Requirement: 文章创建
 
-已登录用户 SHALL 通过 `POST /api/v1/posts` 创建文章；请求体 MUST 含 `title` 与 `content`，作者 MUST 取自鉴权上下文，MUST NOT 接受请求体中的 `user_id`。未指定 `status`（字段缺失或显式 `null`）时 MUST 创建为 `draft`；显式指定时 MUST 只接受 `draft` 或 `published`，非法值 MUST 返回 400 与 `code=40001`。成功后 MUST 返回 201 与完整文章视图。
+已登录用户 SHALL 通过 `POST /api/v1/posts` 创建文章；请求体 MUST 含 `title` 与 `content`，可选 `tags`，作者 MUST 取自鉴权上下文，MUST NOT 接受请求体中的 `user_id`。未指定 `status`（字段缺失或显式 `null`）时 MUST 创建为 `draft`；显式指定时 MUST 只接受 `draft` 或 `published`，非法值 MUST 返回 400 与 `code=40001`。`tags` 的命名、数量与错误规则 MUST 遵守 `tags` capability。成功后 MUST 返回 201 与完整文章视图。
 
 #### Scenario: 创建成功
 
@@ -28,6 +28,16 @@
 
 - **WHEN** 已登录用户提交 `{"title":"第一篇","content":"hello","status":"published"}`
 - **THEN** 返回 201，data 的 `status` 为 `published`，该文章出现在公开列表
+
+#### Scenario: 创建时携带标签
+
+- **WHEN** 已登录用户提交 `{"title":"第一篇","content":"hello","tags":["go"]}`
+- **THEN** 返回 201，data 的 `tags` 包含 `go`，文章与新创建或复用的标签建立关联
+
+#### Scenario: 创建时标签非法
+
+- **WHEN** 提交的 `tags` 含空标签、超过 30 字符、控制字符或超过 5 个标签
+- **THEN** 返回 400（`code=40000` 或 `code=40001`），文章与标签均不写入
 
 #### Scenario: 请求体伪造 user_id
 
@@ -115,7 +125,7 @@
 
 ### Requirement: 文章分页与列表摘要
 
-`GET /api/v1/posts` MUST 接受 `page` 与 `size` 查询参数。`page` 默认 1、`size` 默认 10、`size` 上限 100；`page` 小于 1 MUST 归一化为 1，`page` 大于 1000000 MUST 截断为 1000000；`size` 小于 1 MUST 归一化为 10，`size` 大于 100 MUST 截断为 100。非整数或溢出整数范围的参数 MUST 返回 400 与 `code=40000`。响应 MUST 使用 `items`、`page`、`size`、`total`、`total_pages`、`has_next` 六字段信封；`items` 中每项 MUST 为不含 `content` 的列表摘要。`total` MUST 为当前过滤条件下全部可见文章数，`total_pages` MUST 为 `ceil(total/size)`（`total=0` 时为 0），`has_next` MUST 为 `page*size < total`。
+`GET /api/v1/posts` MUST 接受 `page`、`size` 与 `tag` 查询参数。`page` 默认 1、`size` 默认 10、`size` 上限 100；`page` 小于 1 MUST 归一化为 1，`page` 大于 1000000 MUST 截断为 1000000；`size` 小于 1 MUST 归一化为 10，`size` 大于 100 MUST 截断为 100。非整数或溢出整数范围的参数 MUST 返回 400 与 `code=40000`。`tag` MUST 按归一化后的标签名精确筛选，可与 `q` 同时生效；非法 `tag` MUST 返回 400 与 `code=40000`。响应 MUST 使用 `items`、`page`、`size`、`total`、`total_pages`、`has_next` 六字段信封；`items` 中每项 MUST 为不含 `content` 且包含 `tags` 的列表摘要。`total` MUST 为当前过滤条件下全部可见文章数，`total_pages` MUST 为 `ceil(total/size)`（`total=0` 时为 0），`has_next` MUST 为 `page*size < total`。
 
 #### Scenario: 默认分页
 
@@ -155,7 +165,17 @@
 #### Scenario: 列表项不含正文
 
 - **WHEN** 分页列表成功返回
-- **THEN** `items` 中每项只含 `id`、`title`、`user_id`、`username`、`status`、`view_count`、`created_at`、`updated_at`，不出现 `content`
+- **THEN** `items` 中每项不含 `content`，字段集合与「文章响应契约」的列表字段一致，并包含 `tags`
+
+#### Scenario: 按标签筛选列表
+
+- **WHEN** 请求 `GET /api/v1/posts?tag=go&page=1&size=10`
+- **THEN** 返回 200，只返回带 `go` 标签的已发布文章，`total` 为匹配总数
+
+#### Scenario: 标签与搜索组合
+
+- **WHEN** 请求 `GET /api/v1/posts?tag=go&q=并发`
+- **THEN** 返回 200，只返回同时带 `go` 标签且标题匹配 `并发` 的文章，`total` 使用同一过滤条件
 
 ### Requirement: 作者文章列表分页
 
@@ -237,7 +257,7 @@
 
 ### Requirement: 热门文章
 
-`GET /api/v1/posts/hot` MUST 允许未登录访问，只返回 `status=published` 且未删除的文章。结果 MUST 按 `view_count` 倒序、同一计数按 `id` 倒序排列，最多返回 `limit` 条。`limit` 默认 10、上限 50；非整数 MUST 返回 400 与 `code=40000`，小于 1 MUST 归一化为 10，大于 50 MUST 截断为 50。响应 MUST 为 `items` 与 `limit` 两字段，`items` 中每项 MUST 为不含 `content` 的列表摘要；无数据时 `items` MUST 为 `[]` 并返回 200。
+`GET /api/v1/posts/hot` MUST 允许未登录访问，只返回 `status=published` 且未删除的文章。结果 MUST 按 `view_count` 倒序、同一计数按 `id` 倒序排列，最多返回 `limit` 条。`limit` 默认 10、上限 50；非整数 MUST 返回 400 与 `code=40000`，小于 1 MUST 归一化为 10，大于 50 MUST 截断为 50。响应 MUST 为 `items` 与 `limit` 两字段，`items` 中每项 MUST 为不含 `content` 且包含 `tags` 的列表摘要；无数据时 `items` MUST 为 `[]` 并返回 200。
 
 #### Scenario: 按浏览量排序
 
@@ -272,11 +292,11 @@
 #### Scenario: 热门项不含正文
 
 - **WHEN** 热门接口成功返回
-- **THEN** `items` 中每项只含 `id`、`title`、`user_id`、`username`、`status`、`view_count`、`created_at`、`updated_at`
+- **THEN** `items` 中每项不含 `content`，字段集合与「文章响应契约」的列表字段一致，并包含 `tags`
 
 ### Requirement: 文章公开读取
 
-`GET /api/v1/posts` 与 `GET /api/v1/posts/:id` MUST 允许未登录访问，只返回 `status=published` 且未软删除的文章，并 MUST 忽略 `Authorization` 头。列表 MUST 支持 `page`/`size` 分页与 `q` 标题搜索，按 `created_at` 倒序、同一时间按 `id` 倒序，返回六字段分页信封；无数据时 `items` MUST 为 `[]`。详情 MUST 返回完整文章内容与作者信息，作者信息 MUST 包含 `nickname` 与 `avatar_url`。草稿、已删除与不存在的文章 MUST 一律返回 404。
+`GET /api/v1/posts` 与 `GET /api/v1/posts/:id` MUST 允许未登录访问，只返回 `status=published` 且未软删除的文章，并 MUST 忽略 `Authorization` 头。列表 MUST 支持 `page`/`size` 分页、`q` 标题搜索与 `tag` 标签筛选，按 `created_at` 倒序、同一时间按 `id` 倒序，返回六字段分页信封；无数据时 `items` MUST 为 `[]`。详情 MUST 返回完整文章内容、作者信息与 `tags`，作者信息 MUST 包含 `nickname` 与 `avatar_url`。草稿、已删除与不存在的文章 MUST 一律返回 404。
 
 #### Scenario: 列表公开且按时间倒序
 
@@ -301,7 +321,7 @@
 #### Scenario: 查看详情
 
 - **WHEN** 未登录用户请求存在的已发布文章 `GET /api/v1/posts/1`
-- **THEN** 返回 200、`code=0`，data 含文章内容、作者信息与 `view_count`，作者信息含 nickname 与 avatar_url
+- **THEN** 返回 200、`code=0`，data 含文章内容、作者信息、`view_count` 与 `tags`，作者信息含 nickname 与 avatar_url
 
 #### Scenario: 文章不存在
 
@@ -332,6 +352,16 @@
 
 - **WHEN** 请求 `GET /api/v1/posts?q=Go&page=2&size=5`
 - **THEN** 返回 200，`items` 为匹配搜索且按时间倒序的第 6–10 条，`total` 为匹配总数
+
+#### Scenario: 公开列表按标签筛选
+
+- **WHEN** 请求 `GET /api/v1/posts?tag=go`，存在带该标签与不带该标签的已发布文章
+- **THEN** 返回 200，`items` 只含带 `go` 标签的文章，每项 `tags` 包含 `go`
+
+#### Scenario: 详情包含标签
+
+- **WHEN** 请求带标签的已发布文章详情
+- **THEN** 返回 200，`tags` 按标签名升序；文章无标签时 `tags` 为 `[]`
 
 #### Scenario: 作者昵称与头像
 
@@ -404,7 +434,7 @@
 
 ### Requirement: 文章局部更新
 
-文章作者 SHALL 通过 `PUT /api/v1/posts/:id` 局部更新自己的文章；role 为 `admin` 的用户 SHALL 能更新任意未软删除文章，包括他人草稿。请求体 MUST 至少包含 `title`、`content` 之一；提供的字段 MUST 非空。文章不存在或已软删除 MUST 返回 404；对普通用户，草稿目标 MUST 返回 404，已发布但非作者 MUST 返回 403。管理员 MUST 跳过作者判断，但 MUST 仍遵守存在性与软删除规则。每次更新 MUST 只写入本次请求提供的字段；并发更新同一文章的不同字段 MUST NOT 互相覆盖。
+文章作者 SHALL 通过 `PUT /api/v1/posts/:id` 局部更新自己的文章；role 为 `admin` 的用户 SHALL 能更新任意未软删除文章，包括他人草稿。请求体 MUST 至少包含 `title`、`content`、`tags` 之一；提供的 `title` 与 `content` MUST 非空。`tags` 缺失或显式 `null` MUST 不修改标签；`tags: []` MUST 清空标签；非空数组 MUST 整体替换标签，命名与数量规则 MUST 遵守 `tags` capability。文章不存在或已软删除 MUST 返回 404；对普通用户，草稿目标 MUST 返回 404，已发布但非作者 MUST 返回 403。管理员 MUST 跳过作者判断，但 MUST 仍遵守存在性与软删除规则。每次更新 MUST 只写入本次请求提供的字段；并发更新同一文章的不同字段 MUST NOT 互相覆盖。
 
 #### Scenario: 只更新标题
 
@@ -416,10 +446,30 @@
 - **WHEN** 作者提交 `{"content":"新内容"}`
 - **THEN** 返回 200、`code=0`，内容更新，标题保持不变
 
+#### Scenario: 只更新标签
+
+- **WHEN** 作者提交 `{"tags":["redis"]}`
+- **THEN** 返回 200、`code=0`，标签整体替换为 `["redis"]`，标题与内容保持不变
+
+#### Scenario: 清空标签
+
+- **WHEN** 作者提交 `{"tags":[]}`
+- **THEN** 返回 200，文章标签被清空，响应 `tags` 为 `[]`
+
+#### Scenario: 标签为 null 不修改
+
+- **WHEN** 作者提交 `{"title":"新标题","tags":null}`
+- **THEN** 返回 200，标题更新，原有标签保持不变
+
 #### Scenario: 并发更新不同字段
 
 - **WHEN** 两个请求同时更新同一篇文章，一个只提交 `title`，另一个只提交 `content`，且两个请求都返回 200
 - **THEN** 最终文章的标题与内容分别是两个请求提交的新值，不得有一个字段被旧值覆盖
+
+#### Scenario: 并发更新标签与标题
+
+- **WHEN** 两个请求同时更新同一篇文章，一个提交 `tags`，另一个提交 `title`，且两个请求都返回 200
+- **THEN** 最终标题为新标题，标签为新标签集合，不出现其中一个变更被回滚或部分写入
 
 #### Scenario: 更新与删除并发
 
@@ -428,12 +478,17 @@
 
 #### Scenario: 两个字段都没传
 
-- **WHEN** 作者提交 `{}`，或两个字段都为 `null`
+- **WHEN** 作者提交 `{}`，或 `title` 与 `content` 都为 `null` 且未提供 `tags`
+- **THEN** 返回 400、`code=40000`，且不修改数据
+
+#### Scenario: 三个字段都为 null
+
+- **WHEN** 作者提交 `{"title":null,"content":null,"tags":null}`
 - **THEN** 返回 400、`code=40000`，且不修改数据
 
 #### Scenario: 提供的字段为空
 
-- **WHEN** 作者提交 `{"title":"   "}` 或 `{"content":""}`
+- **WHEN** 作者提交 `{"title":"   "}`、`{"content":""}` 或 `{"tags":[""]}`
 - **THEN** 返回 400、`code=40000`，且不修改数据
 
 #### Scenario: 非作者更新
@@ -590,17 +645,22 @@
 
 ### Requirement: 文章响应契约
 
-文章详情、创建、更新、发布与作者入口的响应 MUST 只包含 `id`、`title`、`content`、`user_id`、`username`、`nickname`、`avatar_url`、`status`、`view_count`、`created_at`、`updated_at` 十一个字段；列表、搜索与热门的每个 `items` 项 MUST 只包含除 `content` 外的十个字段。所有文章响应 MUST NOT 包含密码、`token_version`、`role`、`avatar_file_id`、`deleted_at` 等内部字段。创建用 201，列表、详情、更新、删除、发布成功用 200。
+文章详情、创建、更新、发布与作者入口的响应 MUST 只包含 `id`、`title`、`content`、`user_id`、`username`、`nickname`、`avatar_url`、`status`、`view_count`、`tags`、`created_at`、`updated_at` 十二个字段；列表、搜索与热门的每个 `items` 项 MUST 只包含除 `content` 外的十一个字段。`tags` MUST 为按标签名升序的字符串数组，无标签时为 `[]`。所有文章响应 MUST NOT 包含密码、`token_version`、`role`、`avatar_file_id`、`deleted_at` 等内部字段。创建用 201，列表、详情、更新、删除、发布成功用 200。
 
 #### Scenario: 响应字段固定
 
 - **WHEN** 创建、详情、更新、发布或作者入口成功返回
-- **THEN** data 的字段集合与上述十一个字段一致，`username` 为作者归一化后的用户名，`nickname` 与 `avatar_url` 为作者当前公开资料
+- **THEN** data 的字段集合与上述十二个字段一致，`username` 为作者归一化后的用户名，`nickname` 与 `avatar_url` 为作者当前公开资料
 
 #### Scenario: 列表响应字段固定
 
 - **WHEN** 分页列表、搜索或热门接口成功返回
-- **THEN** 每个 `items` 项的字段集合与上述十个字段一致，不包含 `content`
+- **THEN** 每个 `items` 项的字段集合与上述十一个字段一致，不包含 `content`
+
+#### Scenario: 标签字段固定
+
+- **WHEN** 任意文章响应成功返回
+- **THEN** `tags` 为字符串数组，按标签名升序，无标签时为 `[]`，不出现 `tag_id`、`post_id` 或 `post_tags`
 
 #### Scenario: 作者公开字段
 
@@ -616,7 +676,6 @@
 
 - **WHEN** 作者通过创建、作者列表或作者详情获取自己的草稿
 - **THEN** 响应中的 `status` 为 `draft`，`view_count` 为 0
-
 ### Requirement: 文章输入校验
 
 `title` MUST 去除首尾空白后按字符（rune）计为 1–200；`content` MUST 去除首尾空白后非空，入库与响应 MUST 保留原文（不 trim）。校验失败 MUST 返回 400，且不写入数据库。
