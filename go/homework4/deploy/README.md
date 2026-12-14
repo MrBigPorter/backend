@@ -62,25 +62,28 @@ chmod 600 .env runtime.env
 
 ## 3. 部署
 
+固定顺序：**备份并校验可恢复 → 检查迁移非 dirty → 新镜像 expand 迁移 → 拉取/启动新镜像 → 健康检查与冒烟**。备份或迁移失败必须在启动新镜像前停止。
+
 ```bash
 cd /opt/blog/prod
 
-# 1) 拉镜像（prod 启用观测栈；--env-file 让 Grafana 密码等从 runtime.env 插值）
+# 1) 备份并校验：backup.sh 自动检查非空、pg_restore -l 可读并生成 .sha256
+out="$(./scripts/backup.sh /opt/blog/prod)"
+(cd /opt/blog/backups/prod && sha256sum -c "$(basename "$out").sha256")
+
+# 2) 检查迁移状态：必须 dirty=false；dirty=true 立即停止并按 runbook 人工处理
+docker compose --profile tools -f compose.base.yml -f compose.prod.yml run --rm migrate version
+
+# 3) 迁移（.env 已切到新 IMAGE_TAG；migrate 也需要 JWT_SECRET、KAFKA_BROKERS 和 config/）
+docker compose --profile tools -f compose.base.yml -f compose.prod.yml run --rm migrate up
+
+# 4) 拉镜像并启动（prod 启用观测栈；--env-file 让 Grafana/SMTP 等从 runtime.env 插值）
 docker compose --env-file .env --env-file runtime.env \
   -f compose.base.yml -f compose.prod.yml --profile full --profile observability pull
-
-# 2) 备份（迁移前必须做）
-./scripts/backup.sh /opt/blog/prod
-
-# 3) 迁移；migrate 也需要 JWT_SECRET、KAFKA_BROKERS 和 config/
-docker compose --env-file .env --env-file runtime.env \
-  -f compose.base.yml -f compose.prod.yml --profile tools run --rm migrate up
-
-# 4) 启动
 docker compose --env-file .env --env-file runtime.env \
   -f compose.base.yml -f compose.prod.yml --profile full --profile observability up -d
 
-# 5) 健康检查
+# 5) 健康检查与冒烟：/healthz 只证明 DB 可连，还要请求本次新增业务接口
 curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS http://127.0.0.1:9090/-/ready
 curl -fsS http://127.0.0.1:3000/api/health
@@ -88,6 +91,17 @@ curl -fsS http://127.0.0.1:3000/api/health
 
 正常发布直接执行 `deploy/scripts/deploy.sh prod`：脚本会自动追加 `--profile full --profile observability` 和
 `--env-file .env --env-file runtime.env`，并在改动 `.env` 前完成观测变量预检；`migrate` 命令保持 `--profile tools` 不变。
+`deploy.sh` 在健康检查失败（约 90 秒）时会自动恢复旧 `IMAGE_TAG` 并只重启 `api`。
+
+重要发布前可在独立恢复库验证备份，不覆盖生产库：
+
+```bash
+c=(docker compose --env-file .env --env-file runtime.env -f compose.base.yml -f compose.prod.yml)
+"${c[@]}" exec -T db sh -c 'createdb -U "$POSTGRES_USER" blog_restore'
+"${c[@]}" exec -T db sh -c 'pg_restore -U "$POSTGRES_USER" -d blog_restore --no-owner --no-privileges --exit-on-error' < "$out"
+"${c[@]}" exec -T db sh -c 'psql -U "$POSTGRES_USER" -d blog_restore -Atc "select version,dirty from schema_migrations;"'
+"${c[@]}" exec -T db sh -c 'dropdb -U "$POSTGRES_USER" blog_restore'
+```
 
 staging 用 `compose.staging.yml`，且**不要**加 `--profile full`：R2 未配置时 worker 会退出并反复重启。
 staging 默认不启用观测栈；如确需手动启用，显式加 `--profile observability`，并在 `deploy/.env` 或环境变量中
@@ -102,12 +116,31 @@ cd go/homework4 && make observability-config
 
 ## 4. 回滚
 
-1. 改 `.env` 的 `IMAGE_TAG` 为上一个版本；
-2. 跳过 migrate，直接 `docker compose ... up -d`；
-3. 再查 `/healthz`。
+首选回滚只切回旧镜像并重启 `api`，**不执行迁移、保留新 schema**：
 
-生产 schema 默认向前修复，不用 `migrate down`。迁移失败且 `dirty=true` 时停止发布，按
-[../docs/runbook.md](../docs/runbook.md) 人工处理。
+```bash
+cd /opt/blog/prod
+# 先把 .env 的 IMAGE_TAG 改回上一个版本，再只重建 api：
+docker compose --env-file .env --env-file runtime.env \
+  -f compose.base.yml -f compose.prod.yml --profile full --profile observability \
+  up -d --no-deps api
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+staging 把 `compose.prod.yml` 换成 `compose.staging.yml`，不加 `--profile full`：
+
+```bash
+docker compose --env-file .env --env-file runtime.env \
+  -f compose.base.yml -f compose.staging.yml up -d --no-deps api
+```
+
+要点：
+
+- 回滚后 schema 仍停留在新版本（当前为 10），新表与新增数据（如 `tags`/`post_tags`）保留；再切回新镜像后仍可查到。
+- 旧镜像不包含新增接口，相关路由返回 404 属预期；回滚后按旧版本能力做冒烟验收。
+- **不要用旧镜像运行 `migrate up/down`**，也不要为回滚而执行 `migrate down`。
+- `migrate down` 仅当 schema 本身必须回退、已停写并已备份时作为最后手段：`000009` down 会丢全部邮箱验证状态与未使用 token；`000010` down 会丢全部标签与文章标签关联（`posts` 保留）。数据不能丢时用 §3 的整库备份恢复。
+- 迁移失败且 `dirty=true` 时停止发布，不强行 `force`，按 [../docs/runbook.md](../docs/runbook.md) §3.2 / §3.6 人工处理。
 
 ## 5. 打 tag 自动发布（默认关闭）
 

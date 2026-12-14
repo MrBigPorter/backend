@@ -1,35 +1,35 @@
-# 博客后端测试报告（2026-12-14 全量运行）
+# 博客后端测试报告（2026-12-14 至 2026-12-15 全量运行）
 
-本报告只记录下面这一次全量自动化运行，所有结果都来自本次执行留下的日志；复现命令见第 7 节。迭代 6a 的手工冒烟与新增用例见第 18 节。
+本报告只记录下面这一次全量自动化运行，所有结果都来自本次执行留下的日志；复现命令见第 7 节。迭代 6a 的手工冒烟与新增用例见第 18 节，迭代 6b 指标用例见第 20 节，迭代 6c 发布升级/回滚演练见第 21 节及 `docs/drills/2026-12-14-release-upgrade-rollback.md`。
 
 ## 1. 运行信息
 
 | 项 | 值 |
 |---|---|
-| 运行时间 | 2026-12-14 18:06（UTC+8） |
-| 代码基线 | `ce6d7b0` + 本次改动（迭代 6a 接口生产化：Swagger 文档、CORS、可信代理配置化、配置校验与路由测试） |
+| 运行时间 | 2026-12-14 23:57 至 2026-12-15 00:00（本机日志时间） |
+| 代码基线 | `e3551be` + 本次文档/规格/演练改动（迭代 6c `add-release-drill`；未改 Go 代码、迁移 SQL、Compose 生产配置或部署脚本，迁移仍为 10） |
 | 操作系统 | macOS 26.7.2（arm64） |
 | Go | 1.27.4 |
 | 数据库 | PostgreSQL 18.7，宿主端口 5433 |
 | 测试库 | `blog_test`，迁移版本 10；不使用开发库 `blog` |
 | 全量命令 | `TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' go test -race -count=1 -v ./...` |
-| 冒烟命令 | 手工 curl（开发配置，见 §18.2）；自动化 smoke 见 §4.13 |
-| 全量日志 | `/tmp/h4-6a-full.log`（不提交） |
-| 冒烟日志 | `/tmp/h4-6a-smoke.log` 与 `/tmp/h4-6a-app.log`（不提交） |
+| 冒烟命令 | 手工 curl（开发配置，见 §18.2）；发布升级/回滚演练见 `docs/drills/2026-12-14-release-upgrade-rollback.md`；自动化 smoke 见 §4.13 |
+| 全量日志 | `/tmp/h4-6c-full.log`（不提交） |
+| 冒烟日志 | `/tmp/h4-6a-smoke.log` 与 `/tmp/h4-6a-app.log`（历史 6a 手工冒烟，不提交）；6c 演练输出摘要见演练记录 |
 
 第 2–4 节只使用全量与冒烟日志作为执行证据。没有日志支撑的手工操作不写成 PASS。第 8 节的补充实测另有日志，逐项列在对应小节。
 
 ## 2. 结果总览
 
-下面的统计块由 `./scripts/test-report-stats.sh /tmp/h4-full.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
+下面的统计块由 `./scripts/test-report-stats.sh /tmp/h4-6c-full.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
 
 <!-- stats:begin -->
 | 口径 | 数量 |
 |---|---:|
-| 顶层测试 | 735 |
-| 子测试 | 940 |
-| 合计 RUN | 1675 |
-| PASS | 1658 |
+| 顶层测试 | 754 |
+| 子测试 | 947 |
+| 合计 RUN | 1701 |
+| PASS | 1684 |
 | FAIL | 0 |
 | SKIP | 0 |
 
@@ -40,12 +40,13 @@
 | `blog/cmd/migrate` | 2 | ok |
 | `blog/cmd/outbox-relay` | 8 | ok |
 | `blog/cmd/transcode-worker` | 15 | ok |
-| `blog/config` | 27 | ok |
+| `blog/config` | 30 | ok |
 | `blog/db` | 11 | ok |
 | `blog/docs/swagger` | 0 | no test files |
 | `blog/handlers` | 157 | ok |
-| `blog/internal/app` | 26 | ok |
-| `blog/middleware` | 42 | ok |
+| `blog/internal/app` | 31 | ok |
+| `blog/internal/metrics` | 6 | ok |
+| `blog/middleware` | 46 | ok |
 | `blog/migrations` | 12 | ok |
 | `blog/models` | 9 | ok |
 | `blog/pkg/bloom` | 4 | ok |
@@ -63,17 +64,17 @@
 | `blog/pkg/storage` | 7 | ok |
 | `blog/pkg/token` | 5 | ok |
 | `blog/repository` | 113 | ok |
-| `blog/router` | 17 | ok |
+| `blog/router` | 18 | ok |
 | `blog/service` | 190 | ok |
 | `blog/smoke` | 0 | no test files |
 <!-- stats:end -->
 
 说明：
 
-- 本次全量 0 失败：735 个顶层用例 + 940 个子测试，共 1675 次 RUN；日志中 `--- FAIL` 为 0，30 个包均无失败（28 个有测试的包 `ok`，`blog/smoke` 与 `blog/docs/swagger` 按约定无测试文件）。
-- 统计块的 PASS 是 1598，比 RUN 少 17：这 17 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
+- 本次全量 0 失败：754 个顶层用例 + 947 个子测试，共 1701 次 RUN；日志中 `--- FAIL` 为 0，32 个包均无失败（30 个有测试的包 `ok`，`blog/smoke` 与 `blog/docs/swagger` 按约定无测试文件）。
+- 统计块的 PASS 是 1684，比 RUN 少 17：这 17 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
 - `blog/smoke` 只在 `smoke` 构建标签下编译，不参与全量。
-- 本轮新增 20 个顶层用例（配置、Swagger、可信代理、CORS），全部在全量日志中 PASS；手工冒烟见 §18.2。
+- 6a 新增的 20 个顶层用例见 §18；6b-1 新增的 19 个指标用例（配置、指标注册、中间件、`/metrics` 生命周期）见 §20，全部在全量日志中 PASS；6c 不新增 Go 测试，只做一次性隔离环境的发布升级/回滚演练，见 §21 与演练记录。
 - 本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，`blog/docs/swagger` 是 swag 生成物，二者由 `check-package-tests.sh` 豁免；Swagger 生成物由 `router/swagger_test.go` 间接覆盖。
 
 ## 3. 失败项
@@ -423,7 +424,7 @@
 
 | 项目 | 结果 |
 |---|---|
-| 全量 `go test -race ./...` | 677 顶层 + 856 子测试；1533 RUN / 0 FAIL / 0 SKIP |
+| 全量 `go test -race ./...` | 754 顶层 + 947 子测试；1701 RUN / 0 FAIL / 0 SKIP |
 | 冒烟 `TestSmoke` | 1 顶层 + 12 子测试全 PASS |
 | 覆盖率 `go test -cover ./...` | 29 个包有数字；`handlers` 85.2%、`service` 85.4%、`repository` 67.5%、`middleware` 93.1%、`blog` 85.7%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
 | `/healthz` 降级 | PASS：停库后 503 / `50301` / 无泄漏，起回恢复 200 |
@@ -1500,3 +1501,46 @@ Mailpit 实收、SMTP 停机重试、消费端停机补发、10 万行 `EXPLAIN`
 | 不允许来源预检 | 同上，`Origin: https://evil.example.net` | 204，无任何 `Access-Control-Allow-*` |
 | 普通跨域响应 | `GET /api/v1/posts` 带允许 Origin | 200，带 `Allow-Origin`、`Expose-Headers`、`Vary: Origin` |
 | 伪造转发头 | `GET /api/v1/posts` 带 `X-Forwarded-For: 1.2.3.4` | 访问日志 `client_ip=127.0.0.1`（未信任代理） |
+
+## 20. 迭代 6b 指标与可观测用例（2026-12-14 至 2026-12-15 全量运行）
+
+全量日志 `/tmp/h4-6c-full.log` 中以下 19 个 6b-1 顶层用例全部 PASS（6b-2 日志/告警栈为配置与本地演练，无新增 Go 测试，演练记录见 `docs/drills/2026-12-14-observability-alerting.md`）。
+
+| 包 | 自动化用例 | 场景 | 本次实际 |
+|---|---|---|---|
+| `config` | `TestLoadMetricsDefaults` | 未配置时指标默认值 | PASS |
+| `config` | `TestLoadMetricsEnvOverride` | 环境变量覆盖指标配置 | PASS |
+| `config` | `TestValidateMetricsBindRejectsInvalid` | 非法 `METRICS_BIND` 启动校验拒绝 | PASS |
+| `internal/metrics` | `TestMetricsHandlerServesRegistry` | `/metrics` handler 暴露注册表 | PASS |
+| `internal/metrics` | `TestMetricsObserveRequest` | HTTP 请求指标计数与耗时观察 | PASS |
+| `internal/metrics` | `TestMetricsInflightGauge` | 在途请求 gauge 增减 | PASS |
+| `internal/metrics` | `TestMetricsNewRegistriesAreIndependent` | 新注册表互不影响 | PASS |
+| `internal/metrics` | `TestMetricsRegistryExposesSeries` | 指标序列与标签可被抓取 | PASS |
+| `internal/metrics` | `TestMetricsDroppedCounterFunc` | 日志队列丢弃计数回调 | PASS |
+| `middleware` | `TestMetricsMiddlewareRecordsRequest` | 指标中间件记录请求 | PASS |
+| `middleware` | `TestMetricsMiddlewareConcurrentRequests` | 并发请求下指标无竞争 | PASS |
+| `middleware` | `TestMetricsNoSensitiveLabels` | 指标标签不含敏感值 | PASS |
+| `middleware` | `TestMetricsRouteLabelUsesTemplate` | 路由标签使用模板而非原始路径 | PASS |
+| `internal/app` | `TestStartMetricsServer` | 独立指标服务启动并响应 | PASS |
+| `internal/app` | `TestStartMetricsServerPortInUse` | 指标端口占用时启动失败 | PASS |
+| `internal/app` | `TestMetricsDisabledNoListener` | 关闭指标时不监听端口 | PASS |
+| `internal/app` | `TestMetricsServerShutdown` | 指标服务随应用优雅关闭 | PASS |
+| `internal/app` | `TestHeartbeat` | 5 分钟心跳日志与观测前提 | PASS |
+| `router` | `TestRouterMetricsNotExposedOnMainPort` | 主 API 端口不暴露 `/metrics` | PASS |
+
+## 21. 迭代 6c 发布升级/回滚演练验收（2026-12-14）
+
+本 change 不改 Go 代码与迁移 SQL，不新增自动化测试；验收以一次性隔离环境（独立 Compose project `hw4-release-drill-20261214-155005`、库 `blog_release_drill`、`127.0.0.1:18080`、临时假凭据 0600）中的真实演练为证据，完整命令、耗时、行数核对与失败处理见 `docs/drills/2026-12-14-release-upgrade-rollback.md`。
+
+| 演练项 | 结果 |
+|---|---|
+| 旧镜像 schema 9 基线（`4e685f0`） | 100 用户 / 1000 文章 / 1000 评论造数成功；注册/登录/列表/创建文章冒烟 2xx；`version=9 dirty=false` |
+| 备份与恢复验证 | `backup.sh` 0.8s 产出 57K 备份，非空、`pg_restore -l` 101 条目、sha256 与 `.sha256` 一致；恢复到独立库 0.1s 后版本与 `101/1001/1000` 行数一致 |
+| 反例：未迁移先启新镜像 | `/healthz` 仍 200，但 `/api/v1/tags`、`?tag=go`、带 tags 创建均 500（缺表 `42P01`）；切回旧镜像后恢复，数据与版本 9 不变 |
+| 新镜像执行 9→10 迁移 | 0.9s，`version=10 dirty=false`；`tags`、`post_tags`、`idx_post_tags_tag_id` 存在，基线行数不变 |
+| 旧镜像兼容 schema 10 | 登录/列表/创建文章正常；`GET /api/v1/tags` 404 属预期；新表与基线数据保留 |
+| 新镜像标签冒烟 | `/healthz` 200；创建带 `go`/`release` 标签文章 201、`?tag=go` 返回该文、`/api/v1/tags` 返回 `go:1 release:1`；`/readyz` 当前未实现返回 404（如实记录，不作门禁） |
+| 回滚与再前滚 | 只切 `IMAGE_TAG` + `up -d --no-deps api`，未执行迁移；schema 保持 10、标签与关联保留；再前滚后 `?tag=go` 与 `/api/v1/tags` 仍可查到 |
+| 异常故障注入 | 临时 override 置 `UPLOAD_ENABLED=true` 且 R2 为空，新镜像启动失败并循环重启，日志无密钥；恢复配置并切回旧镜像后 `/healthz` 200，数据与 schema 10 完整 |
+| 隔离与清理 | 演练前后共享 `homework4` 容器状态一致；临时 project 的容器/卷/网络、worktree、临时目录、临时镜像与 18080 监听均已清除；全程未触碰开发库 `blog` |
+| 门禁 | `format`/`vet` 无产品代码改动；全量 `test` 与 `check-tests`、矩阵与测试报告门禁均通过（见 §1–§2 与 `make check-*`） |

@@ -91,7 +91,7 @@ curl -s -X POST http://localhost:8080/api/v1/login \
 
 成功响应带 `Cache-Control: no-store`，用 `curl -si` 可看到；token 用 `jq -r .data.token` 取出。错误码见 [errors.md](errors.md)。
 
-> `/healthz` 已实现（迭代 1，tasks 5.1，含 2 秒数据库 ping）：`curl -si localhost:8080/healthz` 返回 200；数据库断开时返回 503/`50301`，响应不包含 SQL 或连接细节。响应头与响应体都带同一个 `X-Request-ID`/`request_id`，可用 `curl -si -H 'X-Request-ID: trace-123' ...` 验证回显。`/readyz` 的拆分留到迭代 6。
+> `/healthz` 已实现（迭代 1，tasks 5.1，含 2 秒数据库 ping）：`curl -si localhost:8080/healthz` 返回 200；数据库断开时返回 503/`50301`，响应不包含 SQL 或连接细节。响应头与响应体都带同一个 `X-Request-ID`/`request_id`，可用 `curl -si -H 'X-Request-ID: trace-123' ...` 验证回显。`/readyz` 当前未实现（返回 404），发布冒烟不要依赖它。
 
 ### 1.5 看日志
 
@@ -610,6 +610,14 @@ pg_restore -l "$BACKUP_DIR/blog-$TS.dump" | head
 shasum -a 256 "$BACKUP_DIR"/*.dump > "$BACKUP_DIR/SHA256SUMS-$TS.txt"   # Linux 用 sha256sum
 ```
 
+生产部署优先用 `deploy/scripts/backup.sh <环境目录> [备份目录]`：脚本会自动检查备份非空、`pg_restore -l` 可读，并写出 `.sha256` 文件（`umask 077`）。校验哈希：
+
+```bash
+cd /opt/blog/prod
+out="$(./scripts/backup.sh /opt/blog/prod /opt/blog/backups/prod)"
+(cd /opt/blog/backups/prod && sha256sum -c "$(basename "$out").sha256")
+```
+
 恢复演练（在临时库做，不碰生产）：
 
 ```bash
@@ -639,7 +647,7 @@ go build -o blog .
 
 ```bash
 go run ./cmd/migrate -url "$DATABASE_URL" up
-go run ./cmd/migrate -url "$DATABASE_URL" version   # 期望版本 2，dirty=false
+go run ./cmd/migrate -url "$DATABASE_URL" version   # 期望版本 10，dirty=false
 ```
 
 迁移失败进入 dirty 状态时，先定位失败语句，修复后用 `force <version>` 恢复；生产优先向前修复，不依赖 down。
@@ -666,12 +674,12 @@ JWT_SECRET="$(openssl rand -base64 32)" \
 
 | 缺口 | 影响 |
 |---|---|
-| 没有 `/readyz` | `/healthz` 暂时兼做就绪检查；liveness/readiness 拆分留到迭代 6 |
-| 没有 Dockerfile / compose app 服务 | 只能本机二进制模拟生产 |
-| 明文 HTTP | 必须由 Nginx 等反向代理终止 TLS |
-| 日志只有 stdout | 需要平台采集；Request-ID 与 slog 结构化日志在迭代 1 实现，采集/存储/告警见 [roadmap.md](roadmap.md)「日志与可观测链路」 |
+| 没有 `/readyz` | 当前只有 `/healthz`（含 2 秒 DB ping），不校验迁移版本或新增表结构；发布冒烟必须额外请求新功能接口（见 3.6） |
+| 明文 HTTP | 必须由 Caddy / Nginx 等反向代理终止 TLS |
 | `JWT_SECRET` 无轮换机制 | 更换密钥会使全部 token 失效，用户需重新登录 |
 | 时区 | 容器默认 UTC，接口 `created_at` 是 `...Z`；本机开发可能是 `+08:00`，对比时注意 |
+
+> 本小节的 `go build` / `go run` 是**本机二进制模拟生产**；正式容器部署已提供多阶段 `Dockerfile`（`api`/`relay`/`worker`/`mail-worker` 非 root 运行阶段）与 `deploy/compose.*.yml`，流程见 [../deploy/README.md](../deploy/README.md) 与本手册 3.6。日志写 stdout 后由观测栈（Alloy → Loki / Prometheus / Alertmanager）采集与告警，见 [observability.md](observability.md) 与 [roadmap.md](roadmap.md)「日志与可观测链路」。
 
 **上线前检查**
 
@@ -850,19 +858,88 @@ WHERE expires_at < now() - interval '7 days';
 UPDATE users SET email_verified_at = now() WHERE email_verified_at IS NULL;
 ```
 
-### 3.6 目标态（迭代 1 起逐步落地）
+### 3.6 发布与回滚
+
+本节是 VPS + Docker Compose 的发布与回滚约束；真实升级/回滚演练证据见 [drills/2026-12-14-release-upgrade-rollback.md](drills/2026-12-14-release-upgrade-rollback.md)。`deploy/scripts/deploy.sh prod|staging` 已按以下顺序自动化执行，手工发布按同样顺序操作。
+
+**固定顺序**：备份 → 校验备份可恢复 → 检查迁移版本非 `dirty` → 用新镜像执行 expand 迁移 → 拉取/启动新镜像 → 健康检查与冒烟。备份或迁移失败必须停在启动新镜像之前；迁移失败时 `deploy.sh` 会恢复旧 `IMAGE_TAG`，旧 `api` 未被重启。
+
+```bash
+cd /opt/blog/prod
+
+# 1) 备份（脚本自动做非空 + pg_restore -l + sha256）
+out="$(./scripts/backup.sh /opt/blog/prod)"
+(cd /opt/blog/backups/prod && sha256sum -c "$(basename "$out").sha256")
+
+# 2) 检查迁移状态：必须 dirty=false；dirty=true 立即停止，按 3.2 人工处理
+docker compose --profile tools -f compose.base.yml -f compose.prod.yml run --rm migrate version
+
+# 3) 执行迁移（使用 .env 中的新 IMAGE_TAG；prod 脚本同时带 --profile full --profile observability）
+docker compose --profile tools --env-file .env --env-file runtime.env \
+  -f compose.base.yml -f compose.prod.yml run --rm migrate up
+
+# 4) 拉取并启动新版本
+docker compose --env-file .env --env-file runtime.env \
+  -f compose.base.yml -f compose.prod.yml --profile full --profile observability pull
+docker compose --env-file .env --env-file runtime.env \
+  -f compose.base.yml -f compose.prod.yml --profile full --profile observability up -d
+
+# 5) 健康检查与冒烟；/healthz 只证明 DB 可连，还要请求本次新增接口
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+staging 命令把 `compose.prod.yml` 换成 `compose.staging.yml`，**不加** `--profile full`。
+
+**备份恢复验证**：每次重要发布前或定期，在独立库恢复一次，不要覆盖生产库：
+
+```bash
+# 在 db 容器内建独立恢复库，恢复后核对迁移版本与关键表行数，再 DROP
+c=(docker compose --env-file .env --env-file runtime.env -f compose.base.yml -f compose.prod.yml)
+"${c[@]}" exec -T db sh -c 'createdb -U "$POSTGRES_USER" blog_restore'
+"${c[@]}" exec -T db sh -c 'pg_restore -U "$POSTGRES_USER" -d blog_restore --no-owner --no-privileges --exit-on-error' < "$out"
+"${c[@]}" exec -T db sh -c 'psql -U "$POSTGRES_USER" -d blog_restore -Atc "select version,dirty from schema_migrations;"'
+"${c[@]}" exec -T db sh -c 'dropdb -U "$POSTGRES_USER" blog_restore'
+```
+
+**向前兼容（expand）迁移**：同一发布窗口内，新迁移必须让上一版镜像还能运行：优先新增表、可空列、带默认值列或新索引，不在同一发布中删除列/表或改变旧代码依赖的语义。破坏性变更拆成多次发布（expand → 数据迁移 → contract）。以 `000010_tags` 为例：只新增 `tags`、`post_tags` 与 `idx_post_tags_tag_id`，旧镜像在 schema 10 上登录、列表、创建文章仍正常，仅标签新路由返回 404；回滚窗口内不执行 `migrate down`。
+
+**回滚（首选：切回旧镜像，保留新 schema）**：
+
+```bash
+cd /opt/blog/prod
+# 把 .env 的 IMAGE_TAG 改回上一个版本后，仅重建/重启 api：
+docker compose --env-file .env --env-file runtime.env \
+  -f compose.base.yml -f compose.prod.yml --profile full --profile observability \
+  up -d --no-deps api
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+要点：
+
+- 回滚**只切 `IMAGE_TAG` + `up -d --no-deps api`，不执行任何迁移**；schema 保留在新版本，新表数据（如标签与 `post_tags`）保留，再切回新镜像后仍可查到。
+- 禁止用旧镜像运行 `migrate up/down`。`deploy.sh` 健康检查失败（45 次 × 2 秒，约 90 秒）时自动恢复旧 `IMAGE_TAG` 并只重启 `api`，同样保留新 schema。
+- 回滚后按旧版本能力验收核心接口；新增接口在旧镜像上 404 属预期。当前没有 `/readyz`，且 `/healthz` 不检查表结构，发布冒烟必须覆盖新增业务接口。
+
+**`migrate down` 仅作最后手段**：只有当 schema 本身必须回退、已停止写入并已备份时，才由运维人工执行，且必须明确数据损失：
+
+- `000009` down（有损）：删除 `email_verification_tokens` 与 `users.email_verified_at`，所有验证状态和未使用 token 丢失；
+- `000010` down（有损）：删除 `post_tags` 与 `tags`，所有标签与文章标签关联丢失（`posts` 保留）。
+
+若数据不能丢，应停写后用 3.1 的整库备份恢复并重新启动上一版镜像，而不是执行 down。
+
+### 3.7 目标态（迭代 1 起逐步落地）
 
 | 项 | 目标 | 状态 |
 |---|---|---|
-| 镜像 | 多阶段 Dockerfile，builder 编译 → 运行镜像非 root | 后续迭代 |
-| 容器编排 | compose 增加 `app` 服务，`depends_on: db healthy`，`docker compose logs -f app` | 后续迭代 |
-| 迁移 | golang-migrate 独立步骤：备份 → migrate up → 启 app；不再用 AutoMigrate | 迭代 1 已实现（`make migrate-*` / `cmd/migrate`） |
-| 探针 | `/healthz` 含 2 秒 DB ping（迭代 1，已实现）；`/readyz` 拆分（迭代 6，与指标一起） | 已实现：tasks 5.1；`/readyz` 计划迭代 6 |
+| 镜像 | 多阶段 Dockerfile，builder 编译 → 运行镜像非 root | 已实现：根 `Dockerfile` 的 `api`/`relay`/`worker`/`mail-worker` 阶段，均以 `USER nobody` 运行 |
+| 容器编排 | compose 增加 `app` 服务，`depends_on: db healthy`，`docker compose logs -f app` | 已实现：`deploy/compose.base.yml` + `compose.prod/staging.yml`，`deploy.sh` 发布；根 `docker-compose.yml` 仍只起依赖 |
+| 迁移 | golang-migrate 独立步骤：备份 → migrate up → 启 app；不再用 AutoMigrate | 迭代 1 已实现（`make migrate-*` / `cmd/migrate`），当前版本 10 |
+| 探针 | `/healthz` 含 2 秒 DB ping（迭代 1，已实现）；`/readyz` 拆分 | `/healthz` 已实现；`/readyz` 尚未实现（当前返回 404），发布冒烟不依赖它 |
 | 关闭 | `signal.NotifyContext` + `http.Server.Shutdown`，在途请求上限 35s | 已实现：tasks 8.1 / 7.3（四个 HTTP 超时、`WriteTimeout` 45s、Shutdown 35s，先关 DB 后退出） |
-| 可观测 | Request-ID、结构化日志（迭代 1 已实现）、指标（迭代 6） | 指标计划：迭代 6 |
-| 密钥 | 来自平台 Secret，不进镜像、不进仓库 | 后续迭代 |
+| 可观测 | Request-ID、结构化日志、指标、日志采集与告警 | 已实现：Prometheus `9091/metrics`、Alloy → Loki → Grafana、Alertmanager 告警（见 [observability.md](observability.md)） |
+| 密钥 | 来自平台 Secret，不进镜像、不进仓库 | `runtime.env` 0600 注入，仓库只留 example |
 
-这部分设计与理由见 [architecture.md](architecture.md) 第 3 节，落地后本文再补操作命令。
+这部分设计与理由见 [architecture.md](architecture.md) 第 3 节。
 
 ## 四、环境对照与常见问题
 
@@ -876,10 +953,10 @@ UPDATE users SET email_verified_at = now() WHERE email_verified_at IS NULL;
 | 密钥 | yaml 里的开发值 | 测试代码里的 `test-secret` | `JWT_SECRET`（Secret） |
 | 日志 | slog text/info，stdout | 测试输出，`-v` 才详细 | slog json/warn，stdout 由平台采集 |
 | 迁移 | `make migrate-up`（独立步骤） | 测试 helper 内 `migrations.Up` | 独立迁移步骤：备份 → migrate up → 启 app |
-| 探针 | `/healthz` | 测试内直接调用 handler | `/healthz`（`/readyz` 迭代 6） |
+| 探针 | `/healthz` | 测试内直接调用 handler | `/healthz`（`/readyz` 未实现） |
 | TLS | 无 | 无 | 反向代理终止 |
 
-> [architecture.md](architecture.md) 里的“容器联调”形态（compose 起 app）尚未实现，Dockerfile 在后续迭代补。
+> 容器部署形态已实现：根 `Dockerfile` 提供 `api`/`relay`/`worker`/`mail-worker` 运行阶段，`deploy/compose.*.yml` + `deploy/scripts/deploy.sh` 负责 VPS 编排与发布；仓库根 `docker-compose.yml` 仍只用于本地起依赖。
 
 ### 4.2 常见问题
 
