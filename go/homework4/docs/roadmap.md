@@ -15,7 +15,7 @@
 | 4.5a | 异步邮件/通知 | 注册欢迎、登录提醒、改密通知、评论审核结果 | 复用事务性 outbox 与 Kafka，`mail-worker` + SMTP，失败重试与死信 | 000008 通知投递表、唯一事件键 | 已完成并归档（2026-12-11，`add-notification-pipeline`）；唯一未验证：compose 内 Mailpit 受 Docker Hub 阻断，收信以宿主机二进制补验 |
 | 4.5b | 邮箱验证 | 一次性验证链接、重发、未验证登录门禁 | token 只存哈希、发送时生成与轮换、存量用户回填、双层冷却 | 000009 `users.email_verified_at` + `email_verification_tokens` | 已实现并验收（2026-12-13，`add-email-verification`） |
 | 5 | 标签系统 | 标签、按标签筛选 | GORM many2many | 关联表、复合主键、唯一约束 | 已完成并归档（`2026-12-14-add-tags`；迁移 000010_tags） |
-| 6 | 生产化收尾 | 无新业务 | Prometheus、Swagger、CORS、CI、lint、全量测试、日志采集（Alloy → Loki → Grafana）、发布演练 | 版本升级演练、兼容旧代码发布 | 已完成（2026-12-14）：6a/6b 已归档，6c 已完成演练与文档（归档待提交确认） |
+| 6 | 生产化收尾 | 无新业务 | Prometheus、Swagger、CORS、CI、lint、全量测试、日志采集（Alloy → Loki → Grafana）、发布演练 | 版本升级演练、兼容旧代码发布 | 已完成并归档（2026-12-15）：6a/6b/6c 全部归档，主 spec `release-process` 已同步 |
 | 7 | 并发与高负载专项 | 详情聚合、缓存击穿防护、审核/通知队列、计数分片 | errgroup、singleflight、worker pool、atomic 分片、pprof/goleak、连接池调优、Kafka 日志缓冲演练 | 无新增结构（点赞分片依赖点赞功能） | 压测报告 + 并发测试 |
 
 ## 迭代 3 交付状态（2026-12-05）
@@ -66,14 +66,14 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 
 邮箱+密码登录本身是同步鉴权，不走 Kafka；邮箱验证码登录另开 `add-email-otp`，Kafka 只负责发信。
 
-## 迭代 6 — 生产化收尾（已完成；6a/6b 已归档，6c 归档待提交确认）
+## 迭代 6 — 生产化收尾（已完成并归档，2026-12-15）
 
 迭代 6 拆成串行 change，均不新增业务功能：
 
 - 6a `add-api-production`：Swagger、CORS、`TRUSTED_PROXIES`，主 spec `api-documentation`、`cross-origin-access`（2026-12-14 归档）。
 - 6b-1 `add-metrics`：独立 `9091/metrics` 端点、核心 HTTP/DB/日志队列指标与 5 分钟 `heartbeat`，主 spec `runtime-observability`（2026-12-14 归档）。
 - 6b-2 `add-log-alerting`：共享 `deploy/observability/` Compose 起 Alloy → Loki → Grafana 日志链路，Prometheus 抓取指标，Alertmanager 邮件告警；五条告警 `ApiHigh5xxRatio`、`ApiDown`、`AccessLogDropped`、`ApiPanic`、`ApiLogSilence` 均本地演练触发与恢复；观测端口只绑回环，SMTP/Grafana 密码只从环境变量注入；主 spec `log-pipeline`、`alerting`（2026-12-14 归档）。配置与告警说明见 `docs/observability.md`、`docs/runbook.md`，演练记录见 `docs/drills/2026-12-14-observability-alerting.md`。
-- 6c `add-release-drill`（已完成，演练与文档已落地，归档待提交确认）：新增 `release-process` 规格，固化发布顺序（备份并校验 → 迁移非 dirty → expand 迁移 → 新镜像 → 健康/冒烟）、向前兼容迁移要求、切回旧镜像且保留新 schema 的回滚策略与演练隔离；在一次性隔离环境用 `000010_tags` 完成真实 9→10 升级、旧镜像兼容 schema 10、回滚/再前滚与故障注入演练（记录见 `docs/drills/2026-12-14-release-upgrade-rollback.md`），并补齐 `docs/runbook.md` §3.6 与 `deploy/README.md` §3–§4。
+- 6c `add-release-drill`（已完成并归档，2026-12-15）：新增并同步主 spec `release-process`，固化发布顺序（备份并校验 → 迁移非 dirty → expand 迁移 → 新镜像 → 健康/冒烟）、向前兼容迁移要求、切回旧镜像且保留新 schema 的回滚策略与演练隔离；在一次性隔离环境用 `000010_tags` 完成真实 9→10 升级、旧镜像兼容 schema 10、回滚/再前滚与故障注入演练（记录见 `docs/drills/2026-12-14-release-upgrade-rollback.md`），并补齐 `docs/runbook.md` §3.6 与 `deploy/README.md` §3–§4。
 
 ## 热门文章（迭代 3）
 

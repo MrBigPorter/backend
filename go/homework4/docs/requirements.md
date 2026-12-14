@@ -76,7 +76,7 @@
 ### 迭代 6 — 生产化
 - 6a 接口生产化（已完成并归档，2026-12-14）：Swagger 文档生成与托管、CORS 允许列表、可信代理配置化、配置启动校验；无数据库迁移
 - 6b 可观测性（已完成并归档，2026-12-14）：独立 `9091/metrics` Prometheus 指标与 `heartbeat`、Docker 日志 → Alloy → Loki → Grafana、Prometheus/Loki 规则经 Alertmanager 邮件告警（五条告警本地演练触发/恢复）
-- 6c 发布演练（已完成，演练与文档已落地，归档待提交确认）：固定发布顺序（备份校验 → 非 dirty → expand 迁移 → 新镜像 → 健康/冒烟）、兼容旧代码的 schema 迁移、只切旧镜像并保留新 schema 的回滚策略、真实 `000010_tags` 9→10 升级/回滚/故障注入演练与记录
+- 6c 发布演练（已完成并归档，2026-12-15）：固定发布顺序（备份校验 → 非 dirty → expand 迁移 → 新镜像 → 健康/冒烟）、兼容旧代码的 schema 迁移、只切旧镜像并保留新 schema 的回滚策略、真实 `000010_tags` 9→10 升级/回滚/故障注入演练与记录；主 spec `release-process` 已同步
 
 ### 迭代 7 — 并发与高负载
 - 压测与观测基线：`testing.B`、`-race`、goleak、pprof、连接池口径
