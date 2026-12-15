@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"net/http"
 
+	"blog/pkg/eventqueue"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -23,7 +25,7 @@ type Metrics struct {
 
 // New 创建独立的 registry，并注册库自带的 Go 运行时与进程指标。
 // poolStats 与 dropped 是回调：Prometheus 每次抓取时调用它们读取当前值。
-func New(poolStats func() sql.DBStats, dropped func() int64) *Metrics {
+func New(poolStats func() sql.DBStats, dropped func() int64, eventStats ...func() eventqueue.Stats) *Metrics {
 	// 测试里可以传 nil，统一兜底成空数据，避免指标端点因缺省回调 panic。
 	if dropped == nil {
 		dropped = func() int64 { return 0 }
@@ -65,6 +67,11 @@ func New(poolStats func() sql.DBStats, dropped func() int64) *Metrics {
 	// 数据库连接池：每次被抓取时调用 sql.DB.Stats() 取当前快照。
 	RegisterDBPool(reg, poolStats)
 
+	// 事件队列：可选传入 Stats 快照回调，抓取时读取当前值。
+	if len(eventStats) > 0 && eventStats[0] != nil {
+		registerEventQueueMetrics(reg, eventStats[0])
+	}
+
 	return &Metrics{
 		registry: reg,
 		requests: requests,
@@ -94,4 +101,53 @@ func (m *Metrics) InflightInc() {
 // InflightDec 请求结束时调用，必须与 InflightInc 成对出现。
 func (m *Metrics) InflightDec() {
 	m.inflight.Dec()
+}
+
+// registerEventQueueMetrics 把事件队列快照映射为 Prometheus 指标。
+func registerEventQueueMetrics(reg *prometheus.Registry, stats func() eventqueue.Stats) {
+	counter := func(name, help string, get func(eventqueue.Stats) int64) {
+		reg.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: name,
+			Help: help,
+		}, func() float64 {
+			return float64(get(stats()))
+		}))
+	}
+
+	counter("event_queue_enqueued_total", "已接受入队的事件总数。", func(s eventqueue.Stats) int64 { return s.Enqueued })
+	counter("event_queue_processed_total", "处理成功的事件总数。", func(s eventqueue.Stats) int64 { return s.Processed })
+	counter("event_queue_retries_total", "事件重试总次数。", func(s eventqueue.Stats) int64 { return s.Retries })
+	counter("event_queue_failed_total", "重试耗尽后失败的事件总数。", func(s eventqueue.Stats) int64 { return s.Failed })
+	counter("event_queue_duplicates_total", "因幂等键重复被拒绝的事件总数。", func(s eventqueue.Stats) int64 { return s.Duplicates })
+	counter("event_queue_abandoned_total", "关闭超时被放弃的事件总数。", func(s eventqueue.Stats) int64 { return s.Abandoned })
+
+	for _, rejected := range []struct {
+		reason string
+		get    func(eventqueue.Stats) int64
+	}{
+		{reason: "full", get: func(s eventqueue.Stats) int64 { return s.RejectedFull }},
+		{reason: "closed", get: func(s eventqueue.Stats) int64 { return s.RejectedClosed }},
+	} {
+		rejected := rejected
+		reg.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name:        "event_queue_rejected_total",
+			Help:        "因队列满或已关闭被拒绝的事件总数。",
+			ConstLabels: prometheus.Labels{"reason": rejected.reason},
+		}, func() float64 {
+			return float64(rejected.get(stats()))
+		}))
+	}
+
+	reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "event_queue_pending",
+		Help: "当前队列缓冲区中等待处理的事件数。",
+	}, func() float64 {
+		return float64(stats().Pending)
+	}))
+	reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "event_queue_inflight",
+		Help: "当前正在被 worker 处理的事件数。",
+	}, func() float64 {
+		return float64(stats().Inflight)
+	}))
 }

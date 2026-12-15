@@ -248,6 +248,28 @@ log_queue_size: 0
 			wantErr: "log_queue_size",
 		},
 		{
+			name: "事件队列容量为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+event_queue_size: 0
+`,
+			wantErr: "event_queue_size",
+		},
+		{
+			name: "事件队列 worker 数为负数",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+event_queue_workers: -1
+`,
+			wantErr: "event_queue_workers",
+		},
+		{
 			name: "缓存 TTL 为 0",
 			env:  "dev",
 			body: `
@@ -461,6 +483,12 @@ jwt_secret: "`+devJWTSecret+`"
 	if cfg.LogQueueSize != 1024 {
 		t.Fatalf("LogQueueSize = %d，期望 1024", cfg.LogQueueSize)
 	}
+	if cfg.EventQueueSize != 256 {
+		t.Fatalf("EventQueueSize = %d，期望 256", cfg.EventQueueSize)
+	}
+	if cfg.EventQueueWorkers != 4 {
+		t.Fatalf("EventQueueWorkers = %d，期望 4", cfg.EventQueueWorkers)
+	}
 }
 
 // 五个新参数都要能被环境变量覆盖。
@@ -470,6 +498,8 @@ func TestLoadTaskEnvOverride(t *testing.T) {
 	t.Setenv("VIEW_FLUSH_TIMEOUT", "1500ms")
 	t.Setenv("VIEW_FLUSH_BATCH_SIZE", "20")
 	t.Setenv("LOG_QUEUE_SIZE", "8")
+	t.Setenv("EVENT_QUEUE_SIZE", "32")
+	t.Setenv("EVENT_QUEUE_WORKERS", "2")
 
 	dir := t.TempDir()
 	writeConfig(t, dir, "dev", `
@@ -496,6 +526,12 @@ jwt_secret: "`+devJWTSecret+`"
 	}
 	if cfg.LogQueueSize != 8 {
 		t.Fatalf("LogQueueSize = %d，期望 8", cfg.LogQueueSize)
+	}
+	if cfg.EventQueueSize != 32 {
+		t.Fatalf("EventQueueSize = %d，期望 32", cfg.EventQueueSize)
+	}
+	if cfg.EventQueueWorkers != 2 {
+		t.Fatalf("EventQueueWorkers = %d，期望 2", cfg.EventQueueWorkers)
 	}
 }
 

@@ -43,6 +43,9 @@ func TestBuildWiresDependencies(t *testing.T) {
 	if d.metrics == nil {
 		t.Fatal("build() 没有把 metrics 放进 deps：Run 无法启动指标 server")
 	}
+	if d.eventQueue == nil {
+		t.Fatal("build() 没有把 eventQueue 放进 deps：关闭时无法排空事件队列")
+	}
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()

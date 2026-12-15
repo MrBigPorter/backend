@@ -21,6 +21,10 @@ rate_limit_burst: 10
 rate_limit_idle_seconds: 300
 rate_limit_max_entries: 10000
 
+# 异步事件队列（审核审计日志）
+event_queue_size: 256
+event_queue_workers: 4
+
 # 文件上传：R2 凭据与桶名由平台通过环境变量注入；
 # upload_enabled=true 但 R2 字段缺失时由存储装配阶段拒绝启动。
 upload_enabled: true

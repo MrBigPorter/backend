@@ -146,6 +146,9 @@ type Config struct {
 	SwaggerEnabled     bool   `mapstructure:"swagger_enabled"`
 	CORSAllowedOrigins string `mapstructure:"cors_allowed_origins"`
 	TrustedProxies     string `mapstructure:"trusted_proxies"`
+
+	EventQueueSize    int `mapstructure:"event_queue_size"`
+	EventQueueWorkers int `mapstructure:"event_queue_workers"`
 }
 
 func Load() (*Config, error) {
@@ -197,6 +200,8 @@ func Load() (*Config, error) {
 	v.SetDefault("view_flush_timeout", "2s")
 	v.SetDefault("view_flush_batch_size", 500)
 	v.SetDefault("log_queue_size", 1024)
+	v.SetDefault("event_queue_size", 256)
+	v.SetDefault("event_queue_workers", 4)
 
 	// Prometheus 指标：默认开启，监听本机回环；主端口不暴露 /metrics
 	v.SetDefault("metrics_enabled", true)
@@ -350,6 +355,13 @@ func Load() (*Config, error) {
 	}
 	if cfg.LogQueueSize <= 0 {
 		return nil, fmt.Errorf("log_queue_size 必须大于 0，当前 %d", cfg.LogQueueSize)
+	}
+
+	if cfg.EventQueueSize <= 0 {
+		return nil, fmt.Errorf("event_queue_size 必须大于 0，当前 %d", cfg.EventQueueSize)
+	}
+	if cfg.EventQueueWorkers <= 0 {
+		return nil, fmt.Errorf("event_queue_workers 必须大于 0，当前 %d", cfg.EventQueueWorkers)
 	}
 
 	// Redis 缓存：地址为空合法（禁用缓存），但 TTL 和 DB 编号必须有效

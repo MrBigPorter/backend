@@ -17,6 +17,7 @@ import (
 	"blog/pkg/bloom"
 	"blog/pkg/cache"
 	"blog/pkg/counter"
+	"blog/pkg/eventqueue"
 	"blog/pkg/logqueue"
 	"blog/pkg/storage"
 	"blog/repository"
@@ -31,7 +32,8 @@ type deps struct {
 	db                *gorm.DB
 	sqlDB             *sql.DB
 	handler           http.Handler
-	logQueue          *logqueue.Queue // 访问日志异步队列；nil 表示同步写
+	logQueue          *logqueue.Queue   // 访问日志异步队列；nil 表示同步写
+	eventQueue        *eventqueue.Queue // 审核审计等异步事件队列
 	postSvc           *service.PostService
 	cacheStore        cache.Store
 	rateLimiter       *middleware.RateLimiter // 公开 IP 限流；nil 表示限流关闭
@@ -71,17 +73,39 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 		logQueue = logqueue.New(cfg.LogQueueSize)
 	}
 
-	// 指标集合：连接池快照来自底层 sql.DB，丢弃数来自访问日志队列；
-	// 队列未启用（logQueue == nil）时传 nil，metrics.New 内部兜底成 0。
+	// 异步事件队列：生产配置已校验大于 0；手工构造 Config 的测试回退默认值。
+	eventQueueSize := cfg.EventQueueSize
+	if eventQueueSize <= 0 {
+		eventQueueSize = 256
+	}
+	eventQueueWorkers := cfg.EventQueueWorkers
+	if eventQueueWorkers <= 0 {
+		eventQueueWorkers = 4
+	}
+	eventQueue := eventqueue.New(
+		eventQueueSize,
+		eventQueueWorkers,
+		service.NewModerationAuditHandler(log),
+		log,
+	)
+
+	// 指标集合：连接池快照来自底层 sql.DB，丢弃数来自访问日志队列，
+	// 事件队列计数来自队列 Stats 快照。
 	var dropped func() int64
 	if logQueue != nil {
 		dropped = logQueue.Dropped
 	}
-	m := metrics.New(func() sql.DBStats { return sqlDB.Stats() }, dropped)
+	m := metrics.New(func() sql.DBStats { return sqlDB.Stats() }, dropped, eventQueue.Stats)
 
 	// 队列同时交给 router（请求侧入队）和 deps（关闭时排空），
 	// 两边持有的是同一个实例，所以 Close 一定能等到所有已入队闭包执行完。
-	d := &deps{db: dbConn, sqlDB: sqlDB, logQueue: logQueue, metrics: m}
+	d := &deps{
+		db:         dbConn,
+		sqlDB:      sqlDB,
+		logQueue:   logQueue,
+		eventQueue: eventQueue,
+		metrics:    m,
+	}
 
 	// 结构不对就快速失败；先把刚打开的连接池关掉，旧代码是直接 os.Exit 走人。
 	if err := checkSchema(dbConn); err != nil {
@@ -161,7 +185,8 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 	}
 
 	commentRepo := repository.NewCommentRepository(dbConn)
-	commentSvc := service.NewCommentService(commentRepo, postRepo)
+	commentSvc := service.NewCommentService(commentRepo, postRepo).
+		WithEventSubmitter(eventQueue)
 	commentHandler := handlers.NewCommentHandler(commentSvc)
 
 	// 对象存储：upload_enabled=false 或 dev/test 未配置 R2 时注入 Disabled，
@@ -179,6 +204,7 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 		PublicBaseURL:   cfg.R2PublicBaseURL,
 	})
 	if err != nil {
+		d.close(log)
 		return nil, fmt.Errorf("初始化对象存储失败: %w", err)
 	}
 
@@ -273,7 +299,20 @@ func (d *deps) drainLogs(log *slog.Logger) {
 	})
 }
 
-// close 的关闭顺序：先排空访问日志队列，再关限流器、缓存，最后关底层连接池。
+// closeEventQueue 关闭事件队列并最多等待 10 秒排空；超时取消 handler 并记录放弃数。
+func (d *deps) closeEventQueue(log *slog.Logger) {
+	if d == nil || d.eventQueue == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := d.eventQueue.Close(ctx); err != nil {
+		log.Warn("事件队列关闭超时，未处理事件已放弃",
+			"err", err, "abandoned", d.eventQueue.Stats().Abandoned)
+	}
+}
+
+// close 的关闭顺序：先排空访问日志与事件队列，再关限流器、缓存，最后关底层连接池。
 // GORM 句柄共用同一个池，不用单独关。
 // 队列必须在 HTTP server 停止收新请求之后才关，否则会丢最后一批日志。
 func (d *deps) close(log *slog.Logger) {
@@ -281,6 +320,7 @@ func (d *deps) close(log *slog.Logger) {
 		return
 	}
 	d.drainLogs(log)
+	d.closeEventQueue(log)
 	if d.rateLimiter != nil {
 		d.rateLimiter.Close()
 	}

@@ -19,6 +19,7 @@ import (
 type CommentService struct {
 	comments repository.CommentRepository
 	posts    repository.PostRepository
+	events   EventSubmitter
 }
 
 // NewCommentService 注入评论与文章 repository。
@@ -182,5 +183,7 @@ func (s *CommentService) ReviewComment(ctx context.Context, commentID uint, stat
 	if err != nil {
 		return nil, fmt.Errorf("load comment: %w", err)
 	}
+	// 审计事件是非关键异步副作用：仅在审核成功后提交，失败不改变返回结果。
+	s.submitModerationAudit(reviewed)
 	return reviewed, nil
 }

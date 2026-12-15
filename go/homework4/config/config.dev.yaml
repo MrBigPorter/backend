@@ -23,6 +23,11 @@ rate_limit_burst: 10         # 瞬时最多放行 10 个
 rate_limit_idle_seconds: 300 # 5 分钟未出现的 IP 回收
 rate_limit_max_entries: 10000 # 每个限流器最多保留 10000 条记录
 
+# 异步事件队列（审核审计日志）
+event_queue_size: 256    # 队列容量；满了立即拒绝
+# event_queue_workers 默认 4，可在环境变量覆盖
+event_queue_workers: 4
+
 # 文件上传：R2 凭据（account/access key/secret）只从环境变量注入，不写进 yaml；
 # 桶名与公开域名也建议在 .env 里按环境填写。全部留空时 dev/test 降级为 Disabled。
 upload_enabled: true

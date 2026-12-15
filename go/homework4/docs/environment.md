@@ -55,6 +55,8 @@ view_flush_interval: 5s       # 浏览量内存计数批量落库间隔
 view_flush_timeout: 2s        # 单次落库 / 停机 FlushAllViews 的超时
 view_flush_batch_size: 500    # 单批落库的文章数
 log_queue_size: 1024          # 访问日志异步队列容量；满了立即丢弃并计数
+event_queue_size: 256         # 审核审计事件队列容量；满了立即拒绝并计数
+event_queue_workers: 4        # 审核审计事件 worker 数
 redis_addr: "localhost:6380"  # 开发期容器（宿主 6380）；置空禁用缓存，容器联调写 redis:6379
 redis_password: ""            # 本地为空；生产由平台注入
 redis_db: 0
@@ -68,7 +70,7 @@ rate_limit_max_entries: 10000 # 每个限流器 map 最多保留的记录数，�
 
 - 连接池：`db.New` 通过 `db.WithPool` 调用 `SetMaxOpenConns` / `SetMaxIdleConns` / `SetConnMaxLifetime` / `SetConnMaxIdleTime`，不设置时 `database/sql` 默认 `MaxOpenConns=0`（无上限），1000 并发就会打满 PostgreSQL 的 `max_connections`。超出上限的请求排队等待，等待超过请求超时则返回 504，而不是 `connection refused`
 - 启动校验：`db_max_open_conns >= 1`、`0 <= db_max_idle_conns <= db_max_open_conns`、`db_conn_max_lifetime > 0`、`db_conn_max_idle_time > 0`，非法值在连库前退出
-- 请求与后台任务校验：`request_timeout` 必须在 `(0, 10s)` 之间（10s 是迭代 2 定下的保守上限，远小于 35s 的优雅关闭等待）；`view_flush_interval > 0`、`view_flush_timeout > 0`、`view_flush_batch_size > 0`、`log_queue_size > 0`
+- 请求与后台任务校验：`request_timeout` 必须在 `(0, 10s)` 之间（10s 是迭代 2 定下的保守上限，远小于 35s 的优雅关闭等待）；`view_flush_interval > 0`、`view_flush_timeout > 0`、`view_flush_batch_size > 0`、`log_queue_size > 0`、`event_queue_size > 0`、`event_queue_workers > 0`
 - 缓存：`redis_addr` 为空表示禁用，启动时注入 `cache.Noop{}`；非空但 500ms 内 Ping 失败只 warn，服务照常启动。缓存只覆盖公开详情，key、TTL、失效与降级规则见 [architecture.md](architecture.md) §4.1
 - 缓存校验：`cache_ttl_seconds > 0`、`redis_db >= 0`；详情 TTL = `cache_ttl_seconds` + 0–15s 抖动，由 `PostService.detailTTL()` 计算，启动时经 `WithCacheTTL` 注入
 - 限流：只挂公开读接口与 `POST /login`、`POST /register`；同一 IP 共享令牌桶，`rate_limit_rps` 管平均速率、`rate_limit_burst` 管瞬时突发，`OPTIONS` 与 `/healthz` 不消耗令牌。超限返回 429/`42900` 并带 `Retry-After`，见 [errors.md](errors.md) §2.1

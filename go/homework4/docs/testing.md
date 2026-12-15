@@ -653,6 +653,23 @@ TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable
   go test -race ./service ./repository -count=1
 ```
 
+
+### 迭代 7 第 5 项：异步事件队列
+
+`pkg/eventqueue.Queue` 用有界 `chan queuedEvent` + N 个 worker 承载非关键异步事件：`Submit(key, ev)` 非阻塞入队并记录幂等键（TTL 10 分钟、上限 10000 条，满时先清过期再淘汰最早过期项），满返回 `ErrFull`、关闭后返回 `ErrClosed`、TTL 内重复键返回 `ErrDuplicate`；handler 返回错误或 panic 按 100ms/200ms 指数退避最多尝试 3 次，仍失败计 failed 并写不含载荷的 error 日志；`Close(ctx)` 先关 channel 并排空，ctx 超时时取消 `runCtx`、等 worker 退出、把在途与未取走事件计入 `Abandoned`。`CommentService.ReviewComment` 仅在审核成功（approved/rejected）后提交 `comment_moderation_audit` 事件，载荷只含 `comment_id`/`post_id`/`status`；`internal/app` 用 `event_queue_size`/`event_queue_workers` 创建队列并注入 service，关闭时在 HTTP 停止后、limiter/cache/DB 前最多等待 10 秒，`internal/metrics` 暴露 `event_queue_*` 指标。
+
+- 队列单元、并发与生命周期（无需数据库）：`TestQueueProcessesAcceptedEvents`、`TestQueueRetriesWithBackoff`、`TestQueueFailsAfterMaxAttempts`（失败日志不含载荷）、`TestQueueRecoversHandlerPanic`、`TestQueueRejectsWhenFull`、`TestQueueRejectsAfterClose`、`TestQueueDuplicateKeySkipped`、`TestQueueDedupMapBounded`（10001 个键验证淘汰）、`TestQueueConcurrentSubmit`（1000 goroutine、容量 32、满时重试无丢失）、`TestQueueConcurrentDuplicateKey`（100 goroutine 同键只处理一次）、`TestQueueCloseDrains`、`TestQueueCloseTimeoutCancels`（取消在途与积压计入 abandoned）、`TestQueueCloseIdempotent`、`TestQueueNoGoroutineLeak`（goleak）。
+- 审核接入与安全（需 `TEST_DATABASE_URL`，日志用例无需数据库）：`TestReviewEnqueuesModerationAuditEvent`（approved/rejected 幂等键与载荷）、`TestReviewSkippedWhenInvalidOrDuplicate`（400/409/404 不提交）、`TestReviewSucceedsWhenEventQueueRejects`（队列失败不影响审核）、`TestModerationAuditLogNoSensitiveContent`（审计日志字段齐全且不含正文/邮箱/密码/token，非法载荷不回显）。
+- 指标与装配：`internal/metrics` 的 `TestMetricsEventQueueStats` 验证 `event_queue_enqueued_total`/`processed`/`retries`/`failed`/`duplicates`/`abandoned`、`event_queue_rejected_total{reason="full|closed"}`、`event_queue_pending`、`event_queue_inflight` 按抓取快照输出；`internal/app` 的 `TestBuildWiresDependencies`/`TestDepsClose*` 验证队列装配与关闭无 goroutine 泄漏。
+
+```bash
+go test -race ./pkg/eventqueue ./internal/metrics -count=1 -v
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race ./service -run 'TestReview|TestModerationAudit' -count=1 -v
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race ./internal/app -count=1 -v
+```
+
 ## 四、命名规范
 
 `TestRegisterDuplicateUsername`、`TestUpdatePostNonAuthor403`：行为 + 场景 + 期望，Go 习惯不加下划线，和现有测试保持一致。

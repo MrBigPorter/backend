@@ -198,3 +198,41 @@ Grafana ◄── Loki ◄── Vector consumer（Loki 2xx 后才提交 offset�
 ```
 
 代码与文档锚点：`deploy/log-pipeline/`（compose、Vector 四份 acks 配置、Loki、Grafana、生成器）、`scripts/log-pipeline/`、`scripts/check-log-pipeline-config.sh`、`scripts/test-log-pipeline-config.sh`、`Makefile` 的 `log-pipeline-*` 入口；说明见 [deploy/log-pipeline/README.md](../deploy/log-pipeline/README.md)，真实演练与排障见 [drills/2026-12-15-log-pipeline.md](drills/2026-12-15-log-pipeline.md)，踩坑记录见 [bugs.md](bugs.md)。
+
+## 8 进程内有界异步事件队列（`add-async-event-queue`）
+
+- **解决什么**：审核评论成功后要写审计日志，但这不是主流程；不能让日志、通知等非关键副作用拖慢或拖垮审核请求。用进程内有界队列做背压、幂等、重试和优雅退出。它**不替代** outbox/Kafka 的可靠投递，进程强杀或关停超时放弃的审计事件允许丢失，这是明确边界。
+- **怎么做**：
+  - **有界队列 + worker pool** `pkg/eventqueue`：`chan queuedEvent` 缓冲默认 `event_queue_size=256`，固定 `event_queue_workers=4`；提交用非阻塞 `select { case ch <- ev: ...; default: return ErrFull }`，满了立即拒绝并记录 `rejected_total{reason="full"}`，绝不阻塞调用方。
+  - **幂等去重**：提交时在锁内查 `dedup map[string]time.Time`，同一 key 在 10 分钟 TTL 内重复提交返回 `ErrDuplicate` 并增加 `duplicates_total`；去重表最多 10000 条，满时清理过期项，仍满则淘汰最早过期项，避免内存无限增长。
+  - **重试与故障隔离**：handler 返回错误时指数退避 100ms → 200ms → 400ms（上限 1s），最多 3 次；第 3 次仍失败计入 `failed_total` 并打错误日志。`callHandler` 用 `recover()` 把 panic 转成 error，worker 不会被打死。
+  - **优雅关闭**：`Close(ctx)` 用 `sync.Once` 停止接收并关闭 channel（重复/并发调用安全）；worker 处理完已接受事件后 `wg.Wait()` 返回 nil。ctx 超时则取消 handler 的 ctx、等待 worker 退出，把剩余事件计入 `abandoned_total` 并返回 ctx 错误。
+  - **可观测**：`Stats()` 返回累计计数和实时 `Pending`/`Inflight`；`internal/metrics` 暴露 `event_queue_enqueued_total`、`processed_total`、`retries_total`、`failed_total`、`duplicates_total`、`rejected_total{reason}`、`abandoned_total`、`pending`、`inflight`。日志和指标标签只放 kind/key/非敏感 ID，不放 payload。
+  - **业务接入**：管理员审核成功（`approved`/`rejected`，条件更新命中 1 行）后，`CommentService` 用幂等键 `comment_moderation:<comment_id>:<status>` 非阻塞提交 `comment_moderation_audit` 事件，payload 只有 `comment_id`、`post_id`、`status`；提交失败只影响审计队列指标，不改变审核 HTTP 响应、数据库事务和既有 outbox 通知。handler 只写一条结构化审计日志。
+  - **停机顺序**：`internal/app` 在 HTTP 停止接收新请求后、关闭限流器/缓存/数据库之前，用 10 秒超时关闭事件队列，确保排空期间 handler 还能用依赖。
+- **数据流**：
+
+```text
+管理员审核评论 ──► CommentService.ReviewComment
+                         │ 审核成功（DB 条件更新 + outbox 通知）
+                         ▼
+              Submit(key, Event) ──非阻塞──► 有界 channel
+                         │ 满/关闭/重复：拒绝计数 + 告警日志，不影响审核响应
+                         ▼
+                 worker pool（默认 4 个）
+                         │ handler 错误：指数退避最多 3 次；panic → recover
+                         ▼
+               ModerationAuditHandler ──► 结构化审计日志（脱敏）
+```
+
+- **被问到怎么讲（面试复习清单）**：
+  1. **为什么用 channel 队列而不是直接开 goroutine**：直接 `go handle()` 无上限，流量突增会堆积 goroutine、打满内存；有界队列 + 固定 worker 把并发和积压封顶，满了立刻拒绝，形成背压。
+  2. **队列满了怎么办**：本场景审计不是主链路，选择非阻塞立即返回 `ErrFull` + 指标/日志告警，保证请求不卡；如果是支付等关键任务不能丢，应走 outbox/Kafka 或同步失败重试，不能用“满了就丢”的模型。
+  3. **`select` 为什么能判断满**：`case q.ch <- ev` 只有在 buffer 有空位且立即能发送时才就绪；`default` 做非阻塞兜底，所以满时会走 default，而不是报错或阻塞。
+  4. **为什么提交要加锁，发送 channel 本身不是并发安全吗**：channel 发送并发安全，但 `closed` 标志、`dedup` map 和“检查关闭后发送”需要原子；锁保证不会向已关闭 channel 发送导致 panic，也保护去重表。
+  5. **幂等键怎么设计，去重表会不会泄漏**：键要由业务唯一事实组成（评论 ID + 状态），TTL 10 分钟防短时间重复投递；map 设 10000 条上限并淘汰最早过期项，保证内存有界。
+  6. **重试策略与毒消息**：指数退避避免失败时打爆下游；最多 3 次防止无限重试占住 worker；第 3 次失败记录后丢弃并计入 failed。handler panic 被 recover，否则一个 panic 会让 worker goroutine 直接退出。
+  7. **`Close(ctx)` 如何做到不丢不卡**：先停止接收并关闭 channel，worker 把已入队事件处理完；正常排空返回 nil。ctx 到期则取消 handler ctx、等 worker 退出，未处理事件计 abandoned 并返回错误；`sync.Once` 保证重复关闭安全，`goleak` 验证无残留 goroutine。
+  8. **为什么不用 Kafka 也做这个**：进程内队列零外部依赖、低延迟，适合非关键审计/旁路任务；代价是进程崩溃会丢、不能跨实例消费。可靠通知继续用 outbox → Kafka，两者互补而不是二选一。
+  9. **怎么观测和处理异常**：看 `pending`/`inflight` 判断积压，看 `rejected_total{reason}` 区分满/关闭，看 `duplicates_total`、`retries_total`、`failed_total`、`abandoned_total` 判断重复、下游错误、重试耗尽和关停丢弃；告警日志只带 kind/key/ID，不带评论正文、邮箱、token 或密码。
+- **代码与规格锚点**：`pkg/eventqueue/eventqueue.go`、`pkg/eventqueue/eventqueue_test.go`、`service/comment_moderation_event.go`、`service/comment.go`、`internal/metrics/metrics.go`、`internal/app/build.go`；规格 [openspec/specs/async-event-queue/spec.md](../openspec/specs/async-event-queue/spec.md)，归档 change [2026-12-15-add-async-event-queue](../openspec/changes/archive/2026-12-15-add-async-event-queue/)，测试说明见 [testing.md](testing.md)。

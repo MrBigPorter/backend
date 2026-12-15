@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"blog/pkg/eventqueue"
 )
 
 // scrapeMetrics 抓取一次 /metrics 文本，供各测试断言输出。
@@ -152,5 +154,54 @@ func TestMetricsDroppedCounterFunc(t *testing.T) {
 	dropped = 10
 	if text := scrapeMetrics(t, m); !strings.Contains(text, "access_log_dropped_total 10") {
 		t.Fatalf("丢弃数再次变化后应读到 10，实际:\n%s", text)
+	}
+}
+
+// TestMetricsEventQueueStats 验证事件队列计数与深度指标按抓取时的快照输出。
+func TestMetricsEventQueueStats(t *testing.T) {
+	stats := eventqueue.Stats{
+		Enqueued:       10,
+		Processed:      9,
+		Retries:        2,
+		Failed:         1,
+		Duplicates:     3,
+		RejectedFull:   4,
+		RejectedClosed: 5,
+		Abandoned:      2,
+		Pending:        6,
+		Inflight:       1,
+	}
+	m := New(nil, nil, func() eventqueue.Stats { return stats })
+
+	text := scrapeMetrics(t, m)
+	for _, want := range []string{
+		"event_queue_enqueued_total 10",
+		"event_queue_processed_total 9",
+		"event_queue_retries_total 2",
+		"event_queue_failed_total 1",
+		"event_queue_duplicates_total 3",
+		"event_queue_abandoned_total 2",
+		`event_queue_rejected_total{reason="full"} 4`,
+		`event_queue_rejected_total{reason="closed"} 5`,
+		"event_queue_pending 6",
+		"event_queue_inflight 1",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("事件队列指标缺少 %q\n实际输出:\n%s", want, text)
+		}
+	}
+
+	stats.Processed = 12
+	stats.Pending = 0
+	stats.Inflight = 0
+	text = scrapeMetrics(t, m)
+	for _, want := range []string{
+		"event_queue_processed_total 12",
+		"event_queue_pending 0",
+		"event_queue_inflight 0",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("更新快照后缺少 %q\n实际输出:\n%s", want, text)
+		}
 	}
 }
