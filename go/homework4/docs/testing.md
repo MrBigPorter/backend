@@ -691,6 +691,29 @@ TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable
 
 已知边界：点赞计数是单实例内存近似值，`like_count` 响应包含尚未落库的 pending；进程被强杀会丢失一个 `like_flush_interval` 内的未落库计数，重复点赞不会补加；不提供取消点赞、点赞列表，也不在现有文章 DTO 增加 `like_count` 字段。
 
+### 迭代 7 最终压测报告与并发测试归档
+
+**已完成**：最终真实压测数据、与基线对比、pprof 摘要、并发/生命周期用例归档及已知边界见 [benchmarks/2026-12-15-iteration7-final.md](benchmarks/2026-12-15-iteration7-final.md)。最终报告对应提交 `77a626a`，使用与基线相同的夹具和口径，原始日志在 `tmp/bench/`（不提交、不进 CI）。
+
+- 最终基准与 pprof（需独立测试库 `TEST_DATABASE_URL`）：
+
+  ```bash
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' make bench
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' make bench-profile PROFILE=cpu
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' make bench-profile PROFILE=heap
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' make bench-profile PROFILE=block
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' make bench-profile PROFILE=mutex
+  ```
+
+- 全量并发与生命周期归档（需独立测试库；按包串行避免重负载下既有 300ms 详情超时用例抖动）：
+
+  ```bash
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+    go test -race -p 1 ./... -count=1
+  ```
+
+  本次结果：`PASS`，32 个包级 `ok`，无 `FAIL`、无 `WARNING: DATA RACE`；覆盖 `pkg/counter`、`pkg/eventqueue`、`pkg/logqueue`、`middleware`、`service`、`repository`、`handlers`、`internal/app` 的并发/幂等/关闭/goleak 用例。最终报告记录：GetPost 串行/并行较基线约 2.5–2.7 倍，CreateComment 基本持平；默认包级并发 `go test -race ./...` 时既有 `TestCachePenetrationManyDistinctIDs` 曾触达 300ms 详情超时，单跑与 `-p 1` 全量通过。
+
 ## 四、命名规范
 
 `TestRegisterDuplicateUsername`、`TestUpdatePostNonAuthor403`：行为 + 场景 + 期望，Go 习惯不加下划线，和现有测试保持一致。

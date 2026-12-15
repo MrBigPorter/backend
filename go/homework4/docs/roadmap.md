@@ -154,6 +154,8 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 
 **第 6 项已实现并归档（2026-12-15）**：change `add-post-likes`（新 capability `post-likes`）新增迁移 `000011_post_likes`：`posts.like_count`（非负 CHECK）与 `post_likes` 复合主键 `(user_id, post_id)`、级联外键和 `idx_post_likes_post_id`；新增受保护接口 `POST /api/v1/posts/:id/like`，只允许登录用户对已发布未软删文章点赞，唯一键幂等且仅首次插入计数，响应仅含 `post_id/liked/like_count`；`LikeService` 复用 `pkg/counter.Counter` 16 分片计数，按 `like_flush_interval` 批量 `UPDATE`，失败整批回加，停机排空；配置新增 `like_flush_interval/timeout/batch_size`。测试说明见 `docs/testing.md` 迭代 7 第 6 项；变更已归档到 `openspec/changes/archive/2026-12-15-add-post-likes/`，主规格已同步为 `openspec/specs/post-likes/spec.md`。已知边界：不取消点赞、不做点赞列表、不改现有文章 DTO；单实例内存计数强杀会丢失未 flush 增量。
 
+**最终压测报告与并发测试归档已完成（2026-12-15）**：最终报告见 [benchmarks/2026-12-15-iteration7-final.md](benchmarks/2026-12-15-iteration7-final.md)，对应提交 `77a626a`；使用同一夹具复测 GetPost/CreateComment 串并行并对比基线，采集 CPU/heap/block/mutex pprof，归档 `go test -race -p 1 ./... -count=1` 全量并发与生命周期结果。结论：GetPost 串/并行中位数约为基线 2.5–2.7 倍，CreateComment 基本持平，连接池无等待，全量 `-race` 通过；按需压测脚本与报告不进入 `make verify`、`make test` 或 CI。
+
 **实施顺序**：0 压测基线 → 1/3/4 加固 → 2 聚合 → 5 队列 → 6 可选 → 日志链路 Kafka 缓冲演练 → 最终压测报告与并发测试归档（可作为迭代 7 的验收材料，不进 CI 的压测单独存放）。
 
 **非目标**：分布式锁、多实例任务协调、跨实例计数一致性——这些留到迭代 7 之后的「企业级后续」再评估。本项目已在 3.5（转码）、4.5（邮件）、日志缓冲三处使用 Kafka；此外不引入其他 MQ。
