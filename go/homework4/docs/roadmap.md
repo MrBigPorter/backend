@@ -135,7 +135,7 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 | 0 | 压测与观测基线 | 没有基线无法证明改动有效；先暴露连接池/goroutine 泄漏 | `testing.B`、`-race`、goleak、pprof（CPU/mem/block/mutex）、连接池参数 | p50/p99、QPS、连接池占用有记录；goleak 无泄漏；压测脚本入库 |
 | 1 | 热帖阅读计数（已实现并归档） | 每请求 UPDATE 会锁行、写放大 | `atomic.Uint64`、按文章分片、`time.Ticker` 批量落库、关闭时 flush、`WaitGroup` | 1 万 goroutine 并发 +1 最终精确；落库次数远小于请求数；停机不丢计数 |
 | 2 | 详情页并发聚合（已实现并归档） | 文章/作者/评论数/标签/浏览量串行查询，延迟叠加 | `errgroup.WithContext`、`context.WithTimeout`、可选依赖降级 | 4 个 100ms 依赖总耗时接近 100ms；单依赖卡住时 300ms 内返回；ctx 取消可传导 |
-| 3 | 缓存击穿与一致性 | 热点 key 过期瞬间打穿 DB；更新后旧缓存 | `singleflight.Group`、`sync.RWMutex` + LRU、TTL 抖动、更新/删除双失效 | 1000 并发请求过期 key 只回源 1 次；更新后下次读是新值；Redis 故障降级 DB 仍 200 |
+| 3 | 缓存击穿与一致性（已实现并归档） | 热点 key 过期瞬间打穿 DB；更新后旧缓存 | `singleflight.Group`、缓存版本号保护回填、TTL 抖动、更新/删除双失效 | 1000 并发请求过期 key 只回源 1 次；更新/发布后旧快照/负缓存不回填；Redis 故障降级 DB 仍 200 |
 | 4 | 接口限流加固（已实现并归档） | 限流器 map 的并发安全与生命周期易错 | `x/time/rate`、`sync.Map` 或 RWMutex + 清理 ticker、`429 + Retry-After` | 突发 N 次放行、第 N+1 次 429；并发打点无 race；空闲 limiter 被回收，map 不无限增长 |
 | 5 | 异步事件与审核队列 | 审核/通知不该阻塞请求；要背压、重试、幂等、优雅退出 | 有界 `chan`、`select`、worker pool、`WaitGroup`、退避重试、事件幂等键、关闭 drain | 入队成功的事件不丢；队列满有明确策略且可观测；重复事件只处理一次；停机 10s 内排空 |
 | 6 | 点赞/计数分片（可选） | 热帖计数分片的进阶案例 | 唯一索引幂等 + 分片 atomic + 批量落库 | 重复点赞不重复计数；并发点赞无丢失；分片 flush 正确 |
@@ -147,6 +147,8 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 **第 1 项已实现并归档（2026-12-15）**：change `shard-view-counter`（修改 `posts` 规格）将 `pkg/counter.Counter` 改为每篇文章固定 16 分片 `atomic.Int64`，`Inc` 读锁查表并随机分片累加，`Pending`/`TakeBatch` 汇总 16 片；保留 5 秒 ticker 批量落库、失败回加与停机 `FlushAllViews`。新增 `TestCounterConcurrent10000`、`TestPostServiceFlushViewsBatchesManyRequests` 等测试；变更已归档到 `openspec/changes/archive/2026-12-15-shard-view-counter/`，主规格已同步为 `openspec/specs/posts/spec.md`。
 
 **第 2 项已实现并归档（2026-12-15）**：change `parallelize-post-detail`（修改 `posts` 规格）在缓存未命中路径用 `errgroup.WithContext` 并发查询文章+作者（`FindPublishedWithAuthor` 一条 JOIN）与标签（`FindPostTags`），整体 300ms 超时；通用聚合函数支持必选失败取消其他任务、可选失败降级与 context 取消传导；缓存命中路径和响应契约不变。测试见 `docs/testing.md` 迭代 7 第 2 项；变更已归档到 `openspec/changes/archive/2026-12-15-parallelize-post-detail/`，主规格已同步为 `openspec/specs/posts/spec.md`。
+
+**第 3 项已实现并归档（2026-12-15）**：change `harden-post-cache-consistency`（修改 `posts` 规格）在 `PostService` 增加单个 `cacheEpoch uint64`：写操作成功先递增版本再双删缓存，读 miss 查库前记录版本、回填后版本变化则删除刚写入的 detail/miss key，阻止更新/发布与回填竞态留下旧值；新增确定性竞态测试 `TestDetailBackfillSkippedAfterUpdate`、`TestNegativeCacheBackfillSkippedAfterPublish`、1000 并发单飞回源测试 `TestCacheBreakdown1000ConcurrentOneSource`、并发版本测试 `TestCacheEpochConcurrentInvalidateAndFill`，并把并发读更新测试从 `time.Sleep` 改为信号触发。测试说明见 `docs/testing.md` 迭代 7 第 3 项；变更已归档到 `openspec/changes/archive/2026-12-15-harden-post-cache-consistency/`，主规格已同步为 `openspec/specs/posts/spec.md`。
 
 **实施顺序**：0 压测基线 → 1/3/4 加固 → 2 聚合 → 5 队列 → 6 可选 → 日志链路 Kafka 缓冲演练 → 最终压测报告与并发测试归档（可作为迭代 7 的验收材料，不进 CI 的压测单独存放）。
 

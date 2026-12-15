@@ -636,6 +636,23 @@ TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable
   go test -race ./service ./repository -count=1
 ```
 
+### 迭代 7 第 3 项：缓存击穿与一致性
+
+公开详情写入缓存后增加全局版本号 `cacheEpoch`：`invalidatePostCache` 先递增版本再双删 detail/miss，读未命中在 `singleflight` 闭包查库前记录版本，回填成功后版本变化就删除刚写的 key。缓存版本号为单个 `uint64`，不新增 map、goroutine 或持久化状态；缓存命中路径、TTL、负缓存时长和 Redis 降级语义不变。
+
+- 确定性竞态（需 `TEST_DATABASE_URL`）：`TestDetailBackfillSkippedAfterUpdate` 用阻塞 repository 让读拿到旧标题后暂停，更新成功后再放行，断言 detail 缓存不残留旧快照；`TestNegativeCacheBackfillSkippedAfterPublish` 验证草稿读回填遇发布不残留负缓存。
+- 单飞回源（无需数据库）：`TestCacheBreakdown1000ConcurrentOneSource` 用计数缓存信号确认 1000 个请求都在回填前到达，断言 `FindPublishedWithAuthor` 与 `FindPostTags` 各调用 1 次、响应完整。
+- 并发与生命周期（无需数据库）：`TestCacheEpochConcurrentInvalidateAndFill` 在 `-race` 下并发回填与失效；`TestCacheConcurrentReadsAndUpdate` 改为首次查询信号触发更新，不再依赖 `time.Sleep`。
+- 既有回归：`TestCachePenetrationConcurrentSameID`（同 ID 并发 miss 合并）、`TestInvalidationDeletesBothKeys`、`TestDetailCacheExpires`、`TestNegativeCacheExpires`、`TestCacheDownDegradesToDatabase`、`TestCacheWarnHasNoContent`。
+
+```bash
+go test -race ./service -run 'TestCacheEpochConcurrentInvalidateAndFill|TestCacheBreakdown1000ConcurrentOneSource' -count=1 -v
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race ./service -run 'TestDetailBackfillSkippedAfterUpdate|TestNegativeCacheBackfillSkippedAfterPublish|TestCacheConcurrentReadsAndUpdate|TestCachePenetrationConcurrentSameID' -count=1 -v
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race ./service ./repository -count=1
+```
+
 ## 四、命名规范
 
 `TestRegisterDuplicateUsername`、`TestUpdatePostNonAuthor403`：行为 + 场景 + 期望，Go 习惯不加下划线，和现有测试保持一致。

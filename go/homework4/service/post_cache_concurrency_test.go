@@ -6,25 +6,47 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"blog/pkg/counter"
+	"blog/repository"
 )
+
+// signalReadRepo 在首次缓存命中路径查询 FindPublishedMeta 后发信号，
+// 让更新在读者仍在运行时开始，替代 time.Sleep 猜时机。
+type signalReadRepo struct {
+	repository.PostRepository
+	firstRead chan struct{}
+	once      sync.Once
+}
+
+func (r *signalReadRepo) FindPublishedMeta(ctx context.Context, id uint) (*repository.PostCacheMeta, error) {
+	meta, err := r.PostRepository.FindPublishedMeta(ctx, id)
+	if err == nil {
+		r.once.Do(func() { close(r.firstRead) })
+	}
+	return meta, err
+}
 
 // 缓存并发：50 个 goroutine 同时读同一篇，期间更新一次标题。
 // 要求：无错误、无 data race、view_count 不倒退、最终读到新标题。
 func TestCacheConcurrentReadsAndUpdate(t *testing.T) {
 	env := newTestPostService(t)
-	env.PostService = env.WithCache(newFakeCache()).WithCounter(counter.New())
-
+	fc := newFakeCache()
 	user := mustCreateUser(t, env, "porter")
 	post := mustCreatePost(t, env, user.ID, "旧标题", "正文")
 	ctx := context.Background()
 
-	// 预热：先写一份快照，让后续请求走缓存命中路径
-	if _, err := env.Get(ctx, post.ID); err != nil {
+	// 预热：用原 repository 写一份快照，让后续请求走缓存命中路径
+	warm := NewPostService(repository.NewPostRepository(env.db)).WithCache(fc)
+	if _, err := warm.Get(ctx, post.ID); err != nil {
 		t.Fatalf("预热 Get 失败: %v", err)
 	}
+
+	repo := &signalReadRepo{
+		PostRepository: repository.NewPostRepository(env.db),
+		firstRead:      make(chan struct{}),
+	}
+	svc := NewPostService(repo).WithCache(fc).WithCounter(counter.New())
 
 	const readers = 50
 	const readsPerReader = 20
@@ -39,7 +61,7 @@ func TestCacheConcurrentReadsAndUpdate(t *testing.T) {
 			defer wg.Done()
 			last := int64(-1)
 			for j := 0; j < readsPerReader; j++ {
-				got, err := env.Get(ctx, post.ID)
+				got, err := svc.Get(ctx, post.ID)
 				if err != nil {
 					errCh <- err
 					return
@@ -57,9 +79,9 @@ func TestCacheConcurrentReadsAndUpdate(t *testing.T) {
 		}()
 	}
 
-	// 让一部分读者先跑起来，再改标题触发缓存失效
-	time.Sleep(50 * time.Millisecond)
-	if _, err := env.Update(ctx, false, user.ID, post.ID, strPtr("新标题"), nil); err != nil {
+	// 等到至少一个读者完成缓存命中查询，再改标题触发缓存失效
+	<-repo.firstRead
+	if _, err := svc.Update(ctx, false, user.ID, post.ID, strPtr("新标题"), nil); err != nil {
 		t.Fatalf("并发更新失败: %v", err)
 	}
 
@@ -72,7 +94,7 @@ func TestCacheConcurrentReadsAndUpdate(t *testing.T) {
 		t.Fatalf("view_count 倒退了 %d 次", n)
 	}
 
-	final, err := env.Get(ctx, post.ID)
+	final, err := svc.Get(ctx, post.ID)
 	if err != nil {
 		t.Fatalf("收尾 Get 失败: %v", err)
 	}

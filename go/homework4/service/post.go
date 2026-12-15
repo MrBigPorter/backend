@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 
 	"golang.org/x/sync/singleflight"
 
@@ -49,6 +50,9 @@ type PostService struct {
 	filter   PostFilter         // 可选依赖：nil 时跳过存在性过滤
 	log      *slog.Logger       // 可选依赖：为 nil 时不记录缓存故障
 	sf       singleflight.Group // 同 ID 并发请求合并为一次查库
+
+	cacheMu    sync.Mutex // 保护 cacheEpoch
+	cacheEpoch uint64     // 写操作成功后递增；读回填据它判断期间有没有被改
 }
 
 type postSnapshot struct {
@@ -69,6 +73,23 @@ func NewPostService(posts repository.PostRepository) *PostService {
 		posts:    posts,
 		cache:    cache.Noop{}, // 默认空实现，Get 里不用判空
 		cacheTTL: detailTTLBase,
+	}
+}
+
+// snapshotCacheEpoch 返回当前缓存版本号。
+func (s *PostService) snapshotCacheEpoch() uint64 {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	return s.cacheEpoch
+}
+
+// deleteIfEpochChanged：回填后如果发现期间有写操作，就删掉刚写的 key。
+func (s *PostService) deleteIfEpochChanged(ctx context.Context, postID uint, key string, epoch uint64) {
+	if s.snapshotCacheEpoch() == epoch {
+		return
+	}
+	if err := s.cache.Del(ctx, key); err != nil {
+		s.warnCache(ctx, "del", postID, err)
 	}
 }
 
@@ -251,6 +272,8 @@ func (s *PostService) Get(ctx context.Context, postID uint) (*models.Post, error
 	// ── 第二段：查库（同 ID 并发合并为一次）──
 	// 同一个 postID 的并发请求只有一个进闭包查库，其余等待共享结果。
 	result, err, _ := s.sf.Do(cache.PostDetailKey(postID), func() (any, error) {
+		// 查库前记下版本；回填后若版本变了，说明期间有写操作，要删掉刚写的 key。
+		epoch := s.snapshotCacheEpoch()
 		var (
 			post *models.Post
 			tags []models.Tag
@@ -278,6 +301,8 @@ func (s *PostService) Get(ctx context.Context, postID uint) (*models.Post, error
 			// 写负缓存挡住后续请求；写失败不影响本次响应
 			if err := s.cache.Set(ctx, cache.PostMissKey(postID), []byte{1}, missTTL); err != nil {
 				s.warnCache(ctx, "set", postID, err)
+			} else {
+				s.deleteIfEpochChanged(ctx, postID, cache.PostMissKey(postID), epoch)
 			}
 			return nil, ErrPostNotFound
 		}
@@ -289,6 +314,8 @@ func (s *PostService) Get(ctx context.Context, postID uint) (*models.Post, error
 		if data, err := json.Marshal(newPostSnapshot(post)); err == nil {
 			if err := s.cache.Set(ctx, cache.PostDetailKey(postID), data, s.detailTTL()); err != nil {
 				s.warnCache(ctx, "set", postID, err)
+			} else {
+				s.deleteIfEpochChanged(ctx, postID, cache.PostDetailKey(postID), epoch)
 			}
 		}
 		return post, nil
@@ -562,6 +589,10 @@ func (s *PostService) addToFilter(id uint) {
 // 写操作成功后才调用；删除失败只影响下一次读的实时性，
 // 不影响本次写结果，所以错误只记日志。
 func (s *PostService) invalidatePostCache(ctx context.Context, postID uint) {
+	s.cacheMu.Lock()
+	s.cacheEpoch++
+	s.cacheMu.Unlock()
+
 	if err := s.cache.Del(ctx, cache.PostDetailKey(postID)); err != nil {
 		s.warnCache(ctx, "del", postID, err)
 	}

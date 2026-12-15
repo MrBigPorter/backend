@@ -3,9 +3,15 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"blog/models"
+	"blog/pkg/cache"
+	"blog/repository"
 
 	"gorm.io/gorm"
 )
@@ -67,9 +73,7 @@ func TestCachePenetrationManyDistinctIDs(t *testing.T) {
 	}
 }
 
-// 同一个不存在的 ID 并发打进来：期望合并成一次查库。
-// 当前没有 singleflight，会并发查 N 次——这个用例现在是红的，
-// 等 Get 里接入 singleflight 后应变绿。
+// 同一个不存在的 ID 并发打进来：singleflight 合并成一次查库。
 func TestCachePenetrationConcurrentSameID(t *testing.T) {
 	env := newTestPostService(t)
 	env.PostService = env.WithCache(newFakeCache())
@@ -151,5 +155,112 @@ func TestCachePenetrationManyDistinctIDsWithFilter(t *testing.T) {
 	}
 	if gets != 0 || sets != 0 || dels != 0 {
 		t.Fatalf("缓存访问 gets=%d sets=%d dels=%d，期望全为 0", gets, sets, dels)
+	}
+}
+
+// breakdownRepo 只实现公开详情缓存未命中会用到的查询；
+// 文章+作者查询阻塞到测试放行，确保 1000 个请求都在同一次查库期间到达。
+type breakdownRepo struct {
+	repository.PostRepository
+	authorCalls atomic.Int32
+	tagCalls    atomic.Int32
+	release     chan struct{}
+}
+
+func (r *breakdownRepo) FindPublishedWithAuthor(_ context.Context, id uint) (*models.Post, error) {
+	r.authorCalls.Add(1)
+	<-r.release
+	return &models.Post{
+		ID: id, Title: "热点文章", Content: "正文", UserID: 7,
+		Status: models.PostStatusPublished,
+		User:   models.UserPublic{ID: 7, Username: "alice", Nickname: "Alice", AvatarURL: "/a.png"},
+	}, nil
+}
+
+func (r *breakdownRepo) FindPostTags(context.Context, uint) ([]models.Tag, error) {
+	r.tagCalls.Add(1)
+	return []models.Tag{{Name: "go"}}, nil
+}
+
+// breakdownCache 在 detail/miss 两个 key 都各 miss 满 1000 次时发信号，
+// 用来确认所有请求都已走到 singleflight 之前，不依赖固定延迟猜数量。
+type breakdownCache struct {
+	*fakeCache
+	targetID       uint
+	detailMisses   atomic.Int64
+	negativeMisses atomic.Int64
+	detailAll      chan struct{}
+	negativeAll    chan struct{}
+}
+
+func (c *breakdownCache) Get(ctx context.Context, key string) ([]byte, error) {
+	data, err := c.fakeCache.Get(ctx, key)
+	if errors.Is(err, cache.ErrMiss) {
+		switch key {
+		case cache.PostDetailKey(c.targetID):
+			if c.detailMisses.Add(1) == 1000 {
+				close(c.detailAll)
+			}
+		case cache.PostMissKey(c.targetID):
+			if c.negativeMisses.Add(1) == 1000 {
+				close(c.negativeAll)
+			}
+		}
+	}
+	return data, err
+}
+
+// 1000 个并发请求同时遇到已发布文章缓存未命中：文章+作者与标签各只查库 1 次。
+func TestCacheBreakdown1000ConcurrentOneSource(t *testing.T) {
+	const requests = 1000
+	const postID uint = 777
+
+	repo := &breakdownRepo{release: make(chan struct{})}
+	fc := &breakdownCache{
+		fakeCache:   newFakeCache(),
+		targetID:    postID,
+		detailAll:   make(chan struct{}),
+		negativeAll: make(chan struct{}),
+	}
+	svc := NewPostService(repo).WithCache(fc)
+	ctx := context.Background()
+
+	start := make(chan struct{})
+	errCh := make(chan error, requests)
+	var wg sync.WaitGroup
+	for i := 0; i < requests; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			post, err := svc.Get(ctx, postID)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if post.Title != "热点文章" || post.User.Username != "alice" ||
+				len(post.Tags) != 1 || post.Tags[0].Name != "go" {
+				errCh <- fmt.Errorf("详情不正确: %+v", post)
+			}
+		}()
+	}
+	close(start)
+
+	<-fc.detailAll
+	<-fc.negativeAll
+	// 两个缓存 Get 都完成后再给调度器一点时间，让最后到达的请求进入 singleflight 等待。
+	time.Sleep(50 * time.Millisecond)
+	close(repo.release)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("并发详情失败: %v", err)
+	}
+	if got := repo.authorCalls.Load(); got != 1 {
+		t.Fatalf("文章+作者查询 %d 次，期望 1 次", got)
+	}
+	if got := repo.tagCalls.Load(); got != 1 {
+		t.Fatalf("标签查询 %d 次，期望 1 次", got)
 	}
 }
