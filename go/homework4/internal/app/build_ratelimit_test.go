@@ -20,6 +20,7 @@ func rateLimitTestConfig(dsn string, enabled bool) *config.Config {
 		RateLimitRPS:         0.001, // 令牌几乎不恢复，便于稳定复现 429
 		RateLimitBurst:       1,
 		RateLimitIdleSeconds: 60,
+		RateLimitMaxEntries:  10000,
 	}
 }
 

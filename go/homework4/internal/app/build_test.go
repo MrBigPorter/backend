@@ -69,6 +69,7 @@ func TestDepsCloseTwiceNoPanic(t *testing.T) {
 		RateLimitRPS:         1,
 		RateLimitBurst:       1,
 		RateLimitIdleSeconds: 60,
+		RateLimitMaxEntries:  10000,
 	}
 
 	d, err := build(cfg, log, slog.LevelInfo)
@@ -99,6 +100,7 @@ func TestDepsCloseStopsBackgroundGoroutines(t *testing.T) {
 		RateLimitRPS:         1,
 		RateLimitBurst:       1,
 		RateLimitIdleSeconds: 60,
+		RateLimitMaxEntries:  10000,
 	}
 
 	baseline := runtime.NumGoroutine()
@@ -141,6 +143,7 @@ func TestDepsCloseNoGoroutineLeak(t *testing.T) {
 		RateLimitRPS:         1,
 		RateLimitBurst:       1,
 		RateLimitIdleSeconds: 60,
+		RateLimitMaxEntries:  10000,
 	}
 
 	baseline := runtime.NumGoroutine()

@@ -160,7 +160,7 @@ docker compose logs -f db
 
 ### 1.8 限流与 ClientIP（反向代理 / NAT）
 
-公开读与登录/注册按 `ClientIP()` 限流，默认令牌桶是 `rps=5`、`burst=10`（[environment.md](environment.md) 有四个配置项）。排障时先确认「服务看到的客户端 IP」是不是你以为的那个。
+公开读与登录/注册按 `ClientIP()` 限流，默认令牌桶是 `rps=5`、`burst=10`（[environment.md](environment.md) 有五个配置项，包含最大记录数）。排障时先确认「服务看到的客户端 IP」是不是你以为的那个。
 
 - **本机直连**：`trusted_proxies` 为空时等价于 `SetTrustedProxies(nil)`，`ClientIP()` 取 TCP 对端地址，`curl` 到 `localhost` 通常得到 `127.0.0.1` 或 `::1`，正常。
 - **经过 Caddy / Nginx / 负载均衡**：TCP 对端是反代地址。未配置 `trusted_proxies` 时所有请求会共用反代那一个令牌桶，真实用户互相挤占。把反代地址加入可信列表即可，无需改代码：
@@ -169,7 +169,7 @@ docker compose logs -f db
   - 只填真实反代网段，不要写 `0.0.0.0/0`；否则客户端可以伪造 `X-Forwarded-For` 绕过限流。非法 IP/CIDR 会在启动校验阶段直接失败
 - **NAT 误伤**：公司/校园/运营商 NAT 后的用户共享同一个公网 IP，会共用一个桶。若确认大量正常用户被 429，优先提高 `rate_limit_burst` / `rate_limit_rps`，或把限流前移到入口（WAF/网关）按更细维度计数；不要为了绕过误伤直接关掉全部限流。
 - **429 判定**：响应带 `Retry-After` 秒数；客户端应按该值等待后重试。日志里同一 `client_ip` 短时间大量 429，先查是否反代未配置可信网段或 NAT 集中。
-- **内存回收**：`rate_limit_idle_seconds` 内未出现的 IP 会被后台 ticker 删除，默认 300s；IP 数量不会无限增长。
+- **内存回收**：`rate_limit_idle_seconds` 内未出现的 IP 会被后台 ticker 删除，默认 300s；每个限流器另有 `rate_limit_max_entries` 硬上限（默认 10000，公开与上传各一份），插入新 key 且已满时淘汰最久未出现的记录，因此 map 不会无限增长。被淘汰的 key 再次请求会按新桶计数；若大量轮换 key 挤掉正常记录，可调大上限或在上游按真实来源限流。
 
 ### 1.9 上传暂存清理（R2 `incoming/`）
 

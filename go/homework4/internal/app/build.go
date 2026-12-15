@@ -115,6 +115,7 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 			cfg.RateLimitRPS,
 			cfg.RateLimitBurst,
 			time.Duration(cfg.RateLimitIdleSeconds)*time.Second,
+			cfg.RateLimitMaxEntries,
 		)
 	}
 	// 上传按用户限流使用独立实例，与公开 IP 限流的桶互不影响。
@@ -123,6 +124,7 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 			cfg.UploadRateRPS,
 			cfg.UploadRateBurst,
 			time.Duration(cfg.RateLimitIdleSeconds)*time.Second,
+			cfg.RateLimitMaxEntries,
 		)
 	}
 

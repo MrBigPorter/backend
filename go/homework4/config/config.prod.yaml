@@ -19,6 +19,7 @@ rate_limit_enabled: true
 rate_limit_rps: 5
 rate_limit_burst: 10
 rate_limit_idle_seconds: 300
+rate_limit_max_entries: 10000
 
 # 文件上传：R2 凭据与桶名由平台通过环境变量注入；
 # upload_enabled=true 但 R2 字段缺失时由存储装配阶段拒绝启动。

@@ -24,24 +24,31 @@ type rateEntry struct {
 //
 // RateLimiter 按 IP 维护令牌桶，并定期回收空闲条目。
 type RateLimiter struct {
-	mu       sync.Mutex
-	limiters map[string]*rateEntry
-	rps      rate.Limit
-	burst    int
-	idle     time.Duration
-	done     chan struct{}
-	once     sync.Once
+	mu         sync.Mutex
+	limiters   map[string]*rateEntry
+	rps        rate.Limit
+	burst      int
+	idle       time.Duration
+	maxEntries int
+	done       chan struct{}
+	once       sync.Once
+	wg         sync.WaitGroup
 }
 
-// NewRateLimiter 创建限流器；idle 为条目多久没访问就回收。
-func NewRateLimiter(rps float64, burst int, idle time.Duration) *RateLimiter {
-	m := &RateLimiter{
-		limiters: make(map[string]*rateEntry),
-		rps:      rate.Limit(rps),
-		burst:    burst,
-		idle:     idle,
-		done:     make(chan struct{}),
+// NewRateLimiter 创建限流器；idle 为条目多久没访问就回收，maxEntries 为 map 最大条数。
+func NewRateLimiter(rps float64, burst int, idle time.Duration, maxEntries int) *RateLimiter {
+	if maxEntries < 1 {
+		maxEntries = 1 // 兜底，保证记录数一定有上限
 	}
+	m := &RateLimiter{
+		limiters:   make(map[string]*rateEntry),
+		rps:        rate.Limit(rps),
+		burst:      burst,
+		idle:       idle,
+		maxEntries: maxEntries,
+		done:       make(chan struct{}),
+	}
+	m.wg.Add(1)        // 必须在启动 goroutine 前加，否则可能先 Done 导致负数
 	go m.cleanupLoop() // 启动后台回收
 	return m
 }
@@ -49,13 +56,17 @@ func NewRateLimiter(rps float64, burst int, idle time.Duration) *RateLimiter {
 // allow 返回是否放行；不放行时返回建议等待的时间。
 func (m *RateLimiter) allow(ip string) (bool, time.Duration) {
 	// map 要加锁；rate.Limiter 自己线程安全，拿令牌放在锁外。
+	now := time.Now()
 	m.mu.Lock()
 	e, ok := m.limiters[ip]
 	if !ok {
+		if len(m.limiters) >= m.maxEntries {
+			m.evictOldestLocked() // 满了先删最久没出现的 key
+		}
 		e = &rateEntry{lim: rate.NewLimiter(m.rps, m.burst)}
 		m.limiters[ip] = e
 	}
-	e.lastSeen = time.Now() // 只给后台回收用
+	e.lastSeen = now // 只给后台回收和淘汰用
 	m.mu.Unlock()
 
 	r := e.lim.Reserve()
@@ -105,8 +116,28 @@ func (m *RateLimiter) limit(keyOf func(*gin.Context) string) gin.HandlerFunc {
 	}
 }
 
+// evictOldestLocked 删除 lastSeen 最早的条目；调用方必须持有 m.mu。
+func (m *RateLimiter) evictOldestLocked() {
+	var oldestKey string
+	var oldest time.Time
+	first := true
+	for key, e := range m.limiters {
+		if first || e.lastSeen.Before(oldest) {
+			oldestKey = key
+			oldest = e.lastSeen
+			first = false
+		}
+	}
+	if !first {
+		delete(m.limiters, oldestKey)
+	}
+}
+
 // cleanupLoop 周期性删除太久没访问的 IP，避免 map 无限增长。
 func (m *RateLimiter) cleanupLoop() {
+	// 先注册 Done，defer 后进先出，保证 stop ticker 后最后执行 Done。
+	defer m.wg.Done()
+
 	// 扫描频率取 idle 的一半，太短会空转，最长 1 秒兜底。
 	interval := m.idle / 2 // 多久检查一次：idle 的一半
 	if interval < time.Second {
@@ -139,9 +170,10 @@ func (m *RateLimiter) cleanup() {
 	}
 }
 
-// Close 停止后台回收；重复调用安全。
+// Close 停止后台回收并等待它退出；重复/并发调用安全。
 func (m *RateLimiter) Close() {
 	m.once.Do(func() {
 		close(m.done)
 	})
+	m.wg.Wait()
 }

@@ -303,6 +303,28 @@ rate_limit_idle_seconds: 0
 			wantErr: "rate_limit_idle_seconds",
 		},
 		{
+			name: "限流最大条目为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+rate_limit_max_entries: 0
+`,
+			wantErr: "rate_limit_max_entries",
+		},
+		{
+			name: "限流最大条目为负数",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+rate_limit_max_entries: -1
+`,
+			wantErr: "rate_limit_max_entries",
+		},
+		{
 			name: "合法 prod",
 			env:  "prod",
 			body: `
@@ -536,7 +558,7 @@ jwt_secret: "`+devJWTSecret+`"
 	}
 }
 
-// 四个限流参数缺省时落到默认值：开启、每秒 5 个、突发 10、空闲 5 分钟。
+// 五个限流参数缺省时落到默认值：开启、每秒 5 个、突发 10、空闲 5 分钟、最多 10000 条。
 func TestLoadRateLimitDefaults(t *testing.T) {
 	dir := t.TempDir()
 	writeConfig(t, dir, "dev", `
@@ -560,6 +582,9 @@ jwt_secret: "`+devJWTSecret+`"
 	}
 	if cfg.RateLimitIdleSeconds != 300 {
 		t.Fatalf("RateLimitIdleSeconds = %d，期望 300", cfg.RateLimitIdleSeconds)
+	}
+	if cfg.RateLimitMaxEntries != 10000 {
+		t.Fatalf("RateLimitMaxEntries = %d，期望 10000", cfg.RateLimitMaxEntries)
 	}
 }
 
@@ -782,12 +807,13 @@ r2_public_base_url: "http://cdn.example.com"
 	}
 }
 
-// 四个限流参数都要能被环境变量覆盖，包括布尔开关。
+// 五个限流参数都要能被环境变量覆盖，包括布尔开关。
 func TestLoadRateLimitEnvOverride(t *testing.T) {
 	t.Setenv("RATE_LIMIT_ENABLED", "false")
 	t.Setenv("RATE_LIMIT_RPS", "2.5")
 	t.Setenv("RATE_LIMIT_BURST", "20")
 	t.Setenv("RATE_LIMIT_IDLE_SECONDS", "60")
+	t.Setenv("RATE_LIMIT_MAX_ENTRIES", "500")
 
 	dir := t.TempDir()
 	writeConfig(t, dir, "dev", `
@@ -811,6 +837,9 @@ jwt_secret: "`+devJWTSecret+`"
 	}
 	if cfg.RateLimitIdleSeconds != 60 {
 		t.Fatalf("RateLimitIdleSeconds = %d，期望 60", cfg.RateLimitIdleSeconds)
+	}
+	if cfg.RateLimitMaxEntries != 500 {
+		t.Fatalf("RateLimitMaxEntries = %d，期望 500", cfg.RateLimitMaxEntries)
 	}
 }
 

@@ -195,7 +195,7 @@
 执行前提同迭代 2，另有三个约定：
 
 - **Redis 可选**：缓存单测用 fake store 或 `cache.Noop`，不连真实 Redis；`TestCacheDownDegradesToDatabase` 连死端口验证降级。跑 `go test` 不需要启动 Redis，真实容器行为只在手工联调时验证。
-- **限流隔离**：限流器是进程内 map，同一 IP 会共享令牌桶。测试用 `req.RemoteAddr` 指定不同 IP（`TestRateLimiterDifferentIPsIndependent`、`TestRouterRateLimitOnlyPublic`），需要复现 429 的用例故意用同一 IP（`TestBuildRateLimitEnabled`）。不要用默认 IP 连打多个用例。
+- **限流隔离**：限流器是进程内 map，同一 IP 会共享令牌桶。测试用 `req.RemoteAddr` 指定不同 IP（`TestRateLimiterDifferentIPsIndependent`、`TestRouterRateLimitOnlyPublic`），需要复现 429 的用例故意用同一 IP（`TestBuildRateLimitEnabled`）。不要用默认 IP 连打多个用例。每个限流器最多保留 `rate_limit_max_entries` 条记录，满了淘汰最久未出现的 key，被淘汰 key 重新计数。
 - **大表数据**：10 万文章/20 万评论用脚本单独准备，不放进 `go test`；脚本只许指向独立测试库。
 
 **正例**
@@ -207,7 +207,7 @@
 - 评论分页：`TestListCommentsPaged`、`TestListCommentsHandlerPaged`；只含 approved 未删，顺序 `created_at ASC, id ASC`
 - 缓存：`TestPostCacheMissThenHit`（首次回库、二次命中）、`TestCacheStaleAfterUpdate`、`TestCacheHitDeletedPostReturnsNotFound`
 - 布隆：`TestBloomNoFalseNegative`、`TestPublishAddsToFilter`、`TestCreatePublishedAddsToFilter`、`TestGetFilterRejectsMissingID`
-- 限流：`TestRateLimiterBurstPlusOne`、`TestBuildRateLimitDisabled`；burst 内放行，第 burst+1 个 429
+- 限流：`TestRateLimiterBurstPlusOne`、`TestBuildRateLimitDisabled`、`TestRateLimiterEvictsOldest`；burst 内放行，第 burst+1 个 429；上限内保留最近访问 key 并淘汰最旧 key
 
 **反例**
 
@@ -215,14 +215,14 @@
 - 搜索空串/超长/非法 UTF-8：空 `q` 等价于不搜索；非法 UTF-8、NUL、超过 200 rune 返回 400；不出现 500
 - 缓存坏数据：`TestCacheCorruptJSONFallsBackToDatabase`；坏 JSON 按 miss 回库并重写
 - 布隆误判：`TestGetFilterStalePositiveFallsThrough`；过滤器说“可能存在”但库里没有，最终 404
-- 限流：`TestRateLimiterBurstPlusOne` 断言 429/`42900` 与 `Retry-After >= 1`；`TestRouterRateLimitOnlyPublic` 断言受保护写、OPTIONS、healthz 不被限
+- 限流：`TestRateLimiterBurstPlusOne` 断言 429/`42900` 与 `Retry-After >= 1`；`TestRouterRateLimitOnlyPublic` 断言受保护写、OPTIONS、healthz 不被限；`TestRateLimiterEvictedKeyStartsFresh` 验证被淘汰 key 按新桶重新放行；`TestLoadValidation` 拒绝 `rate_limit_max_entries <= 0`
 
 **并发**
 
 - 同 ID 首访：`TestCachePenetrationConcurrentSameID`，50 并发 → DB 1 次（singleflight）
 - 缓存读写：`TestCacheConcurrentReadsAndUpdate`，50×20 读 + 1 更新，`-race`
 - 布隆：`TestBloomConcurrent`
-- 限流 map：`TestRateLimiterConcurrentAllow`，多 IP 并发打点无 race
+- 限流 map：`TestRateLimiterConcurrentAllow`、`TestRateLimiterMaxEntriesConcurrent`，多 IP 并发打点与并发清理/淘汰无 race，记录数不超过上限
 - 分页与写入交叉：见 9.1（集成验收）
 
 **异常/故障**
@@ -236,7 +236,7 @@
 
 - 详情/负缓存过期：`TestDetailCacheExpires`、`TestNegativeCacheExpires`
 - 停机：`TestDepsCloseClosesCache`、`TestDepsCloseTwiceNoPanic`；limiter/cache 只关一次，重复 close 不 panic
-- 限流 ticker：`TestRateLimiterCleanupRemovesIdle`；空闲 IP 被回收，`Close()` 幂等
+- 限流 ticker：`TestRateLimiterCleanupRemovesIdle`；空闲 IP 被回收；`TestRateLimiterCloseWaitsNoLeak` 验证重复/并发 `Close()` 安全且清理 goroutine 退出后 goleak 无残留
 
 **数据量**
 
@@ -255,7 +255,7 @@
 
 - 搜索注入：`q=' OR 1=1 --`、`%`、`_`、`\` 不改变查询语义、不 500
 - 随机 ID 穿透：`TestGetFilterRejectsMissingID` 在布隆层直接 404，不读缓存、不查库
-- 限流只按 `ClientIP()` 计数；伪造 `X-Forwarded-For` 不影响（`TestRouterClientIPIgnoresForwardedHeaders`）
+- 限流只按 `ClientIP()` 计数；伪造 `X-Forwarded-For` 不影响（`TestRouterClientIPIgnoresForwardedHeaders`）；`TestRateLimiterMaxEntriesConcurrent` 验证大量唯一 key 下记录数有硬上限，配置错误仅输出数值、不打印 key/IP
 
 ### 迭代 3.5 — 文件上传、HLS 与转码 Kafka
 
@@ -571,7 +571,7 @@ head -c 1024 /tmp/sample-h264.mp4 > /tmp/truncated.mp4
 | 1 阅读计数 | 1 万 goroutine 并发 `Inc`；flush 前后读 DB；关闭时 flush | 计数精确；落库次数远小于请求数；停机不丢 |
 | 2 详情聚合 | 4 个可控延迟依赖（如 `time.After` 100ms）；一个依赖阻塞；ctx 取消 | 总耗时接近单依赖耗时；阻塞时按超时返回；取消传导、无 race |
 | 3 缓存击穿 | 1000 goroutine 同时读过期 key（用屏障同时放行）；更新后读；Redis 断开 | 回源次数为 1；更新后读到新值；Redis 故障降级 DB 仍 200 |
-| 4 限流 | 突发 N 次 + 第 N+1 次；多 key 并发打点；清理 ticker 后 map 大小 | N 次放行、第 N+1 次 429 + Retry-After；无 race；空闲 limiter 被回收 |
+| 4 限流 | 突发 N 次 + 第 N+1 次；多 key 并发打点与清理；满上限淘汰最旧 key；`Close` 后 goleak | N 次放行、第 N+1 次 429 + Retry-After；无 race；空闲 limiter 被回收；记录数不超过 `rate_limit_max_entries`；无残留 goroutine |
 | 5 事件队列 | 入队 N 条并 drain；队列满；重复幂等键；关闭 10s 内排空 | 成功入队不丢；满时策略明确且可观测；重复只处理一次；drain 完成 |
 | 6 点赞分片（可选） | 同一用户并发重复点赞；并发点赞后 flush | 唯一约束幂等；计数不丢；分片 flush 正确 |
 

@@ -353,7 +353,7 @@ func TestRouterRateLimitOnlyPublic(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(old) })
 
 	gin.SetMode(gin.TestMode)
-	rl := middleware.NewRateLimiter(0.001, 1, time.Minute)
+	rl := middleware.NewRateLimiter(0.001, 1, time.Minute, 10000)
 	t.Cleanup(rl.Close)
 
 	engine := router.New(router.Handlers{

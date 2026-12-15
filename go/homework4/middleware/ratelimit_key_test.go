@@ -50,7 +50,7 @@ func doAsUser(engine *gin.Engine, method, path, ip, user string) *httptest.Respo
 
 // 同一 IP 下，用户 A 被限不影响用户 B。
 func TestRateLimiterMiddlewareWithKeyUsersIndependent(t *testing.T) {
-	rl := middleware.NewRateLimiter(0.001, 1, time.Minute)
+	rl := middleware.NewRateLimiter(0.001, 1, time.Minute, 10000)
 	defer rl.Close()
 	engine := newKeyRateLimitEngine(rl)
 
@@ -68,7 +68,7 @@ func TestRateLimiterMiddlewareWithKeyUsersIndependent(t *testing.T) {
 
 // 同一个 key 从不同 IP 来，共用同一个桶。
 func TestRateLimiterMiddlewareWithKeySharedAcrossIPs(t *testing.T) {
-	rl := middleware.NewRateLimiter(0.001, 1, time.Minute)
+	rl := middleware.NewRateLimiter(0.001, 1, time.Minute, 10000)
 	defer rl.Close()
 	engine := newKeyRateLimitEngine(rl)
 
@@ -84,9 +84,9 @@ func TestRateLimiterMiddlewareWithKeySharedAcrossIPs(t *testing.T) {
 func TestRateLimiterMiddlewareWithKeyDoesNotAffectIPLimiter(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	ipLimiter := middleware.NewRateLimiter(0.001, 1, time.Minute)
+	ipLimiter := middleware.NewRateLimiter(0.001, 1, time.Minute, 10000)
 	defer ipLimiter.Close()
-	uploadLimiter := middleware.NewRateLimiter(0.001, 1, time.Minute)
+	uploadLimiter := middleware.NewRateLimiter(0.001, 1, time.Minute, 10000)
 	defer uploadLimiter.Close()
 
 	engine := gin.New()
@@ -116,7 +116,7 @@ func TestRateLimiterMiddlewareWithKeyDoesNotAffectIPLimiter(t *testing.T) {
 
 // 前缀相同的 key 仍然是不同桶：user:1 与 user:10 互不影响。
 func TestRateLimiterMiddlewareWithKeyExactMatch(t *testing.T) {
-	rl := middleware.NewRateLimiter(0.001, 1, time.Minute)
+	rl := middleware.NewRateLimiter(0.001, 1, time.Minute, 10000)
 	defer rl.Close()
 	engine := newKeyRateLimitEngine(rl)
 

@@ -36,7 +36,7 @@ func doFromIP(engine *gin.Engine, ip string) *httptest.ResponseRecorder {
 // 桶容量 burst 个请求放行，第 burst+1 个返回 429，
 // 带 Retry-After 且不小于 1 秒。
 func TestRateLimiterBurstPlusOne(t *testing.T) {
-	rl := middleware.NewRateLimiter(0.001, 2, time.Minute)
+	rl := middleware.NewRateLimiter(0.001, 2, time.Minute, 10000)
 	defer rl.Close()
 	engine := newRateLimitEngine(rl)
 
@@ -73,7 +73,7 @@ func TestRateLimiterBurstPlusOne(t *testing.T) {
 
 // 不同 IP 各用各的桶：A 被限不影响 B。
 func TestRateLimiterDifferentIPsIndependent(t *testing.T) {
-	rl := middleware.NewRateLimiter(0.001, 1, time.Minute)
+	rl := middleware.NewRateLimiter(0.001, 1, time.Minute, 10000)
 	defer rl.Close()
 	engine := newRateLimitEngine(rl)
 
@@ -90,7 +90,7 @@ func TestRateLimiterDifferentIPsIndependent(t *testing.T) {
 
 // 重复 Close 不 panic。
 func TestRateLimiterCloseTwice(t *testing.T) {
-	rl := middleware.NewRateLimiter(1, 1, time.Minute)
+	rl := middleware.NewRateLimiter(1, 1, time.Minute, 10000)
 	rl.Close()
 	rl.Close()
 }
@@ -100,7 +100,7 @@ func TestRateLimiterBurstPlusManyConcurrent(t *testing.T) {
 	const burst = 5
 	const total = burst + 50
 
-	rl := middleware.NewRateLimiter(0.001, burst, time.Minute)
+	rl := middleware.NewRateLimiter(0.001, burst, time.Minute, 10000)
 	defer rl.Close()
 	engine := newRateLimitEngine(rl)
 
@@ -144,7 +144,7 @@ func TestRateLimiterBurstPlusManyConcurrent(t *testing.T) {
 
 // 被限流后按 Retry-After 等待，下一轮请求恢复。
 func TestRateLimiterRecoversAfterRetryAfter(t *testing.T) {
-	rl := middleware.NewRateLimiter(1, 1, time.Minute)
+	rl := middleware.NewRateLimiter(1, 1, time.Minute, 10000)
 	defer rl.Close()
 	engine := newRateLimitEngine(rl)
 

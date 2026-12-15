@@ -54,6 +54,7 @@ type Config struct {
 	RateLimitRPS         float64 `mapstructure:"rate_limit_rps"`
 	RateLimitBurst       int     `mapstructure:"rate_limit_burst"`
 	RateLimitIdleSeconds int     `mapstructure:"rate_limit_idle_seconds"`
+	RateLimitMaxEntries  int     `mapstructure:"rate_limit_max_entries"`
 
 	// 文件上传开关；false 时 storage 注入 Disabled，上传接口返回 503
 	UploadEnabled bool `mapstructure:"upload_enabled"`
@@ -212,6 +213,7 @@ func Load() (*Config, error) {
 	v.SetDefault("rate_limit_rps", 5.0)
 	v.SetDefault("rate_limit_burst", 10)
 	v.SetDefault("rate_limit_idle_seconds", 300)
+	v.SetDefault("rate_limit_max_entries", 10000)
 
 	// 文件上传：R2 凭据/桶名默认留空，由 .env 注入；全部为空时 dev/test 降级 Disabled
 	v.SetDefault("upload_enabled", true)
@@ -367,6 +369,9 @@ func Load() (*Config, error) {
 	}
 	if cfg.RateLimitIdleSeconds <= 0 {
 		return nil, fmt.Errorf("rate_limit_idle_seconds 必须大于 0，当前 %d", cfg.RateLimitIdleSeconds)
+	}
+	if cfg.RateLimitMaxEntries <= 0 {
+		return nil, fmt.Errorf("rate_limit_max_entries 必须大于 0，当前 %d", cfg.RateLimitMaxEntries)
 	}
 
 	// 文件上传：数值与跨字段校验集中在 validateUpload（validate.go），一次报全。

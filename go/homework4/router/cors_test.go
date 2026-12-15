@@ -15,7 +15,7 @@ const allowedOrigin = "https://app.example.com"
 // TestRouterCORSPreflightBypassesAuthAndRateLimit 验证预检在真实路由上：
 // 公开路径不消耗限流桶，受保护路径不触发鉴权，都直接 204。
 func TestRouterCORSPreflightBypassesAuthAndRateLimit(t *testing.T) {
-	rl := middleware.NewRateLimiter(0.001, 1, time.Minute)
+	rl := middleware.NewRateLimiter(0.001, 1, time.Minute, 10000)
 	t.Cleanup(rl.Close)
 
 	engine := newTestEngineWithOpts(t,
