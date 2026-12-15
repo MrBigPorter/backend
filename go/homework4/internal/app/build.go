@@ -35,6 +35,7 @@ type deps struct {
 	logQueue          *logqueue.Queue   // 访问日志异步队列；nil 表示同步写
 	eventQueue        *eventqueue.Queue // 审核审计等异步事件队列
 	postSvc           *service.PostService
+	likeSvc           *service.LikeService
 	cacheStore        cache.Store
 	rateLimiter       *middleware.RateLimiter // 公开 IP 限流；nil 表示限流关闭
 	uploadRateLimiter *middleware.RateLimiter // 上传按用户限流；nil 表示未启用
@@ -168,6 +169,12 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 	d.postSvc = postSvc
 	postHandler := handlers.NewPostHandler(postSvc)
 
+	// 点赞：独立的内存分片计数 + 定时批量落库。
+	likeRepo := repository.NewLikeRepository(dbConn)
+	likeSvc := service.NewLikeService(likeRepo)
+	d.likeSvc = likeSvc
+	likeHandler := handlers.NewLikeHandler(likeSvc)
+
 	// 标签只读接口：数据由文章事务写入，这里只负责列表统计。
 	tagRepo := repository.NewTagRepository(dbConn)
 	tagSvc := service.NewTagService(tagRepo)
@@ -272,6 +279,7 @@ func build(cfg *config.Config, log *slog.Logger, level slog.Level) (*deps, error
 			Health:  healthHandler,
 			User:    userHandler,
 			Tag:     tagHandler,
+			Like:    likeHandler,
 		},
 		dbConn,
 		cfg.JWTSecret,

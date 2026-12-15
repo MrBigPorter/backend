@@ -152,6 +152,7 @@ func newTestEngineWithRouterOptions(t *testing.T, store cache.Store, filesEnable
 	commentSvc := service.NewCommentService(repository.NewCommentRepository(conn), repository.NewPostRepository(conn))
 	// 文件删除接口也挂进测试引擎：头像绑定后删文件必须返回 409（4.4）。
 	fileSvc := service.NewFileService(repository.NewFileRepository(conn), storage.Disabled{}, service.FileServiceOptions{})
+	likeSvc := service.NewLikeService(repository.NewLikeRepository(conn))
 	// handler 测试不验证超时中间件；并行跑全量时 bcrypt 偶尔会超过默认 3s，
 	// 把「内部错误」用例误伤成 504。这里放宽预算，超时行为由 middleware/router 用例覆盖。
 	opts = append([]router.Option{
@@ -167,12 +168,14 @@ func newTestEngineWithRouterOptions(t *testing.T, store cache.Store, filesEnable
 			Upload:  handlers.NewUploadHandler(fileSvc),
 			Health:  handlers.NewHealthHandler(sqlDB),
 			Tag:     handlers.NewTagHandler(tagSvc),
+			Like:    handlers.NewLikeHandler(likeSvc),
 		},
 		conn,
 		"test-secret",
 		opts...,
 	)
 	handlerTestDB = conn
+	handlerLikeSvc = likeSvc
 	return engine, conn
 }
 

@@ -942,18 +942,128 @@ func assertTagsDropped(t *testing.T, conn *gorm.DB) {
 	})
 }
 
+// assertPostLikesSchema 断言 000011 的 posts.like_count 与 post_likes 结构：
+// 非负 CHECK、复合主键 (user_id, post_id)、两个级联外键、按 post_id 的索引。
+func assertPostLikesSchema(t *testing.T, conn *gorm.DB) {
+	t.Helper()
+
+	assertTables(t, conn, map[string]bool{"post_likes": true})
+
+	likeCount := getColumn(t, conn, "posts", "like_count")
+	if likeCount.DataType != "bigint" {
+		t.Fatalf("posts.like_count 类型 = %q，期望 bigint", likeCount.DataType)
+	}
+	if likeCount.IsNullable != "NO" {
+		t.Fatal("posts.like_count 可空，期望 NOT NULL")
+	}
+	if !strings.Contains(likeCount.ColumnDefault, "0") {
+		t.Fatalf("posts.like_count 默认值 = %q，期望 0", likeCount.ColumnDefault)
+	}
+
+	var checkDef string
+	err := conn.Raw(`
+		SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conname = 'posts_like_count_check' AND conrelid = ?::regclass`,
+		testSchema+".posts").Scan(&checkDef).Error
+	if err != nil {
+		t.Fatalf("查询 posts_like_count_check 失败: %v", err)
+	}
+	if !strings.Contains(checkDef, "like_count >= 0") {
+		t.Fatalf("posts_like_count_check 定义 = %q，期望包含 like_count >= 0", checkDef)
+	}
+
+	for _, col := range []string{"user_id", "post_id"} {
+		info := getColumn(t, conn, "post_likes", col)
+		if info.DataType != "bigint" {
+			t.Fatalf("post_likes.%s 类型 = %q，期望 bigint", col, info.DataType)
+		}
+		if info.IsNullable != "NO" {
+			t.Fatalf("post_likes.%s 可空，期望 NOT NULL", col)
+		}
+	}
+	createdAt := getColumn(t, conn, "post_likes", "created_at")
+	if createdAt.DataType != "timestamp with time zone" || createdAt.IsNullable != "NO" {
+		t.Fatalf("post_likes.created_at = %+v，期望 NOT NULL timestamptz", createdAt)
+	}
+	if !strings.Contains(createdAt.ColumnDefault, "now()") {
+		t.Fatalf("post_likes.created_at 默认值 = %q，期望 now()", createdAt.ColumnDefault)
+	}
+
+	var pkCols []string
+	err = conn.Raw(`
+		SELECT a.attname
+		FROM pg_constraint c
+		CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+		JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+		WHERE c.conrelid = ?::regclass AND c.contype = 'p'
+		ORDER BY k.ord`, testSchema+".post_likes").Scan(&pkCols).Error
+	if err != nil {
+		t.Fatalf("查询 post_likes 主键失败: %v", err)
+	}
+	if len(pkCols) != 2 || pkCols[0] != "user_id" || pkCols[1] != "post_id" {
+		t.Fatalf("post_likes 主键列 = %v，期望 [user_id post_id]", pkCols)
+	}
+
+	for _, fk := range []struct {
+		name     string
+		refTable string
+	}{
+		{"post_likes_user_id_fkey", "users"},
+		{"post_likes_post_id_fkey", "posts"},
+	} {
+		var got struct {
+			DeleteRule string
+			RefTable   string
+		}
+		err := conn.Raw(`
+			SELECT confdeltype::text AS delete_rule, confrelid::regclass::text AS ref_table
+			FROM pg_constraint
+			WHERE conname = ? AND conrelid = ?::regclass`,
+			fk.name, testSchema+".post_likes").Scan(&got).Error
+		if err != nil {
+			t.Fatalf("查询外键 %s 失败: %v", fk.name, err)
+		}
+		if got.DeleteRule != "c" {
+			t.Fatalf("外键 %s 动作 = %q，期望 c（CASCADE）", fk.name, got.DeleteRule)
+		}
+		if !strings.HasSuffix(got.RefTable, fk.refTable) {
+			t.Fatalf("外键 %s 引用表 = %q，期望 %s", fk.name, got.RefTable, fk.refTable)
+		}
+	}
+
+	if !indexExists(t, conn, "post_likes", "idx_post_likes_post_id") {
+		t.Fatal("缺少索引 idx_post_likes_post_id")
+	}
+	if !indexIsValid(t, conn, "idx_post_likes_post_id") {
+		t.Fatal("索引 idx_post_likes_post_id 的 indisvalid=false")
+	}
+	if def := indexDefinition(t, conn, "idx_post_likes_post_id"); !strings.Contains(def, "post_id") {
+		t.Fatalf("索引 idx_post_likes_post_id 定义缺少 post_id，实际: %s", def)
+	}
+}
+
+// assertPostLikesDropped 断言 000011 down 后 post_likes 表与 posts.like_count 消失。
+func assertPostLikesDropped(t *testing.T, conn *gorm.DB) {
+	t.Helper()
+
+	assertTables(t, conn, map[string]bool{"post_likes": false})
+	if columnExists(t, conn, "posts", "like_count") {
+		t.Fatal("down 后 posts.like_count 仍然存在")
+	}
+}
+
 // TestMigrationUpDownUp 走一次完整生命周期：
-// up 建全表/索引/生命周期列/查询索引/文件表/用户资料/通知投递/邮箱验证/标签 → down 6 回滚 000010–000005 → up 恢复；
-// down 7 回滚到 000004 之前 → down 1 回滚 000003 → up 恢复。
+// up 建全表/索引/生命周期列/查询索引/文件表/用户资料/通知投递/邮箱验证/标签/点赞 → down 7 回滚 000011–000005 → up 恢复；
+// down 8 回滚到 000004 之前 → down 1 回滚 000003 → up 恢复。
 func TestMigrationUpDownUp(t *testing.T) {
 	dsn := setupMigrationSchema(t)
 	conn := openScopedDB(t, dsn)
 
-	// 1. up：十个版本都执行，版本应为 10。
+	// 1. up：十一个版本都执行，版本应为 11。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 10)
+	assertVersion(t, dsn, 11)
 	assertTables(t, conn, map[string]bool{
 		"users":                     true,
 		"posts":                     true,
@@ -965,6 +1075,7 @@ func TestMigrationUpDownUp(t *testing.T) {
 		"email_verification_tokens": true,
 		"tags":                      true,
 		"post_tags":                 true,
+		"post_likes":                true,
 	})
 	assertCommentsSchema(t, conn)
 	assertPostsLifecycleSchema(t, conn)
@@ -974,13 +1085,14 @@ func TestMigrationUpDownUp(t *testing.T) {
 	assertNotificationDeliverySchema(t, conn)
 	assertEmailVerificationSchema(t, conn)
 	assertTagsSchema(t, conn)
+	assertPostLikesSchema(t, conn)
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
 		t.Fatal("up 后缺少索引 idx_posts_created_at_id")
 	}
 
-	// 2. down 6：回滚 000010–000005，标签表/token 表/投递表/资料列/文件表/查询索引删除，扩展保留。
-	if err := migrations.Down(dsn, 6); err != nil {
-		t.Fatalf("回滚 000010–000005 失败: %v", err)
+	// 2. down 7：回滚 000011–000005，点赞表/标签/token 表/投递表/资料列/文件表/查询索引删除，扩展保留。
+	if err := migrations.Down(dsn, 7); err != nil {
+		t.Fatalf("回滚 000011–000005 失败: %v", err)
 	}
 	assertVersion(t, dsn, 4)
 	assertTables(t, conn, map[string]bool{
@@ -993,6 +1105,7 @@ func TestMigrationUpDownUp(t *testing.T) {
 		"outbox":                    false,
 	})
 	assertTagsDropped(t, conn)
+	assertPostLikesDropped(t, conn)
 	assertEmailVerificationDropped(t, conn)
 	for _, idx := range []string{
 		"idx_posts_title_trgm",
@@ -1010,21 +1123,22 @@ func TestMigrationUpDownUp(t *testing.T) {
 	// 000004 的结构与索引不受影响。
 	assertPostsLifecycleSchema(t, conn)
 
-	// 3. 再 up：000005–000010 恢复，索引重新有效。
+	// 3. 再 up：000005–000011 恢复，索引重新有效。
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 10)
+	assertVersion(t, dsn, 11)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
 	assertUserProfileSchema(t, conn)
 	assertNotificationDeliverySchema(t, conn)
 	assertEmailVerificationSchema(t, conn)
 	assertTagsSchema(t, conn)
+	assertPostLikesSchema(t, conn)
 
-	// 4. down 7：回滚 000010–000004，版本回到 3。
-	if err := migrations.Down(dsn, 7); err != nil {
-		t.Fatalf("回滚七步失败: %v", err)
+	// 4. down 8：回滚 000011–000004，版本回到 3。
+	if err := migrations.Down(dsn, 8); err != nil {
+		t.Fatalf("回滚八步失败: %v", err)
 	}
 	assertVersion(t, dsn, 3)
 	assertTables(t, conn, map[string]bool{
@@ -1040,8 +1154,9 @@ func TestMigrationUpDownUp(t *testing.T) {
 		"outbox":                    false,
 	})
 	assertTagsDropped(t, conn)
+	assertPostLikesDropped(t, conn)
 	assertEmailVerificationDropped(t, conn)
-	for _, col := range []string{"status", "view_count", "deleted_at"} {
+	for _, col := range []string{"status", "view_count", "deleted_at", "like_count"} {
 		if columnExists(t, conn, "posts", col) {
 			t.Fatalf("down 4 后 posts.%s 仍然存在", col)
 		}
@@ -1079,7 +1194,7 @@ func TestMigrationUpDownUp(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("最后 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 10)
+	assertVersion(t, dsn, 11)
 	if !indexExists(t, conn, "posts", "idx_posts_created_at_id") {
 		t.Fatal("重新 up 后索引 idx_posts_created_at_id 没有恢复")
 	}
@@ -1091,6 +1206,7 @@ func TestMigrationUpDownUp(t *testing.T) {
 	assertNotificationDeliverySchema(t, conn)
 	assertEmailVerificationSchema(t, conn)
 	assertTagsSchema(t, conn)
+	assertPostLikesSchema(t, conn)
 }
 
 // TestMigration000004Backfill 验证存量回填和新行默认值：
@@ -1102,9 +1218,9 @@ func TestMigration000004Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	// 退掉 000010、000009、000008、000007、000006、000005 和 000004，回到「没有 status 列」的版本 3。
-	if err := migrations.Down(dsn, 7); err != nil {
-		t.Fatalf("回滚 000010–000004 失败: %v", err)
+	// 退掉 000011、000010、000009、000008、000007、000006、000005 和 000004，回到「没有 status 列」的版本 3。
+	if err := migrations.Down(dsn, 8); err != nil {
+		t.Fatalf("回滚 000011–000004 失败: %v", err)
 	}
 	assertVersion(t, dsn, 3)
 
@@ -1220,8 +1336,8 @@ func TestMigration000004DownIsLossy(t *testing.T) {
 		t.Fatalf("软删除文章失败: %v", err)
 	}
 
-	if err := migrations.Down(dsn, 7); err != nil {
-		t.Fatalf("回滚 000010–000004 失败: %v", err)
+	if err := migrations.Down(dsn, 8); err != nil {
+		t.Fatalf("回滚 000011–000004 失败: %v", err)
 	}
 
 	var n int64
@@ -1243,7 +1359,7 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 10)
+	assertVersion(t, dsn, 11)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
 	assertUserProfileSchema(t, conn)
@@ -1282,8 +1398,8 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	}
 	before := queryCounts()
 
-	if err := migrations.Down(dsn, 6); err != nil {
-		t.Fatalf("回滚 000010–000005 失败: %v", err)
+	if err := migrations.Down(dsn, 7); err != nil {
+		t.Fatalf("回滚 000011–000005 失败: %v", err)
 	}
 	assertVersion(t, dsn, 4)
 	assertTables(t, conn, map[string]bool{
@@ -1296,6 +1412,7 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 		"outbox":                    false,
 	})
 	assertTagsDropped(t, conn)
+	assertPostLikesDropped(t, conn)
 	assertEmailVerificationDropped(t, conn)
 	assertUserProfileDropped(t, conn)
 
@@ -1325,7 +1442,7 @@ func TestMigration000005DownKeepsData(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 10)
+	assertVersion(t, dsn, 11)
 	assertQueryIndexes(t, conn)
 	assertFileUploadSchema(t, conn)
 	assertUserProfileSchema(t, conn)
@@ -1344,9 +1461,9 @@ func TestMigration000007Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	// 退掉 000010、000009、000008 与 000007，回到「没有资料列」的版本 6。
-	if err := migrations.Down(dsn, 4); err != nil {
-		t.Fatalf("回滚 000010/000009/000008/000007 失败: %v", err)
+	// 退掉 000011、000010、000009、000008 与 000007，回到「没有资料列」的版本 6。
+	if err := migrations.Down(dsn, 5); err != nil {
+		t.Fatalf("回滚 000011/000010/000009/000008/000007 失败: %v", err)
 	}
 	assertVersion(t, dsn, 6)
 	for _, col := range []string{"nickname", "avatar_file_id", "avatar_url", "role", "password_updated_at"} {
@@ -1360,7 +1477,7 @@ func TestMigration000007Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("应用 000007–000010 失败: %v", err)
 	}
-	assertVersion(t, dsn, 10)
+	assertVersion(t, dsn, 11)
 
 	var got struct {
 		Nickname       string
@@ -1464,8 +1581,8 @@ func TestMigration000009Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	if err := migrations.Down(dsn, 2); err != nil {
-		t.Fatalf("回滚 000010 与 000009 失败: %v", err)
+	if err := migrations.Down(dsn, 3); err != nil {
+		t.Fatalf("回滚 000011、000010 与 000009 失败: %v", err)
 	}
 	assertVersion(t, dsn, 8)
 	assertEmailVerificationDropped(t, conn)
@@ -1484,7 +1601,7 @@ func TestMigration000009Backfill(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 10)
+	assertVersion(t, dsn, 11)
 	assertEmailVerificationSchema(t, conn)
 	assertTagsSchema(t, conn)
 
@@ -1559,9 +1676,9 @@ func TestMigration000009Backfill(t *testing.T) {
 	}
 }
 
-// TestTagsMigrationUpDownUp 验证 000010 的升降级：
-// up 后开始记录标签；down 1 只删标签两张表，posts 数据保留（有损的是标签）；
-// 再 up 结构恢复、标签数据为空，可以重新建立关联。
+// TestTagsMigrationUpDownUp 验证 000010（连同更新版本 000011）的升降级：
+// up 后开始记录标签；down 2 回滚 000011 和 000010，只删点赞与标签相关对象，posts 数据保留（有损的是标签与点赞）；
+// 再 up 结构恢复、标签与点赞数据为空，可以重新建立关联。
 func TestTagsMigrationUpDownUp(t *testing.T) {
 	dsn := setupMigrationSchema(t)
 	conn := openScopedDB(t, dsn)
@@ -1569,7 +1686,7 @@ func TestTagsMigrationUpDownUp(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("执行 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 10)
+	assertVersion(t, dsn, 11)
 	assertTagsSchema(t, conn)
 
 	userID := insertUser(t, conn, "tags-lifecycle")
@@ -1589,11 +1706,12 @@ func TestTagsMigrationUpDownUp(t *testing.T) {
 		t.Fatalf("插入关联失败: %v", err)
 	}
 
-	if err := migrations.Down(dsn, 1); err != nil {
-		t.Fatalf("回滚 000010 失败: %v", err)
+	if err := migrations.Down(dsn, 2); err != nil {
+		t.Fatalf("回滚 000011 与 000010 失败: %v", err)
 	}
 	assertVersion(t, dsn, 9)
 	assertTagsDropped(t, conn)
+	assertPostLikesDropped(t, conn)
 
 	var posts int64
 	err = conn.Raw(`SELECT count(*) FROM posts WHERE id = ?`, postID).Scan(&posts).Error
@@ -1607,8 +1725,9 @@ func TestTagsMigrationUpDownUp(t *testing.T) {
 	if err := migrations.Up(dsn); err != nil {
 		t.Fatalf("重新 up 失败: %v", err)
 	}
-	assertVersion(t, dsn, 10)
+	assertVersion(t, dsn, 11)
 	assertTagsSchema(t, conn)
+	assertPostLikesSchema(t, conn)
 
 	var tags int64
 	if err := conn.Raw(`SELECT count(*) FROM tags`).Scan(&tags).Error; err != nil {
@@ -1753,5 +1872,179 @@ func TestPostTagsCascadeOnPostDelete(t *testing.T) {
 	}
 	if keptPosts != 1 {
 		t.Fatalf("删除标签后文章数量 = %d，期望 1（文章不随标签删除）", keptPosts)
+	}
+}
+
+// TestPostLikesMigrationUpDownUp 验证 000011 的升降级与有损语义：
+// down 1 只删 post_likes 与 posts.like_count，posts 其余数据保留；
+// 再 up 结构恢复、点赞记录为空、存量文章的 like_count 回到默认 0。
+func TestPostLikesMigrationUpDownUp(t *testing.T) {
+	dsn := setupMigrationSchema(t)
+	conn := openScopedDB(t, dsn)
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行 up 失败: %v", err)
+	}
+	assertVersion(t, dsn, 11)
+	assertPostLikesSchema(t, conn)
+
+	userID := insertUser(t, conn, "likes-lifecycle")
+	var postID uint
+	err := conn.Raw(`
+		INSERT INTO posts (title, content, user_id, status)
+		VALUES ('被点赞的文章', 'x', ?, 'published') RETURNING id`, userID).Scan(&postID).Error
+	if err != nil {
+		t.Fatalf("插入文章失败: %v", err)
+	}
+	if err := conn.Exec(`UPDATE posts SET like_count = 7 WHERE id = ?`, postID).Error; err != nil {
+		t.Fatalf("设置点赞数失败: %v", err)
+	}
+	if err := conn.Exec(`INSERT INTO post_likes (user_id, post_id) VALUES (?, ?)`, userID, postID).Error; err != nil {
+		t.Fatalf("插入点赞失败: %v", err)
+	}
+
+	if err := migrations.Down(dsn, 1); err != nil {
+		t.Fatalf("回滚 000011 失败: %v", err)
+	}
+	assertVersion(t, dsn, 10)
+	assertPostLikesDropped(t, conn)
+
+	var posts int64
+	if err := conn.Raw(`SELECT count(*) FROM posts WHERE id = ?`, postID).Scan(&posts).Error; err != nil {
+		t.Fatalf("查询文章失败: %v", err)
+	}
+	if posts != 1 {
+		t.Fatalf("down 000011 后文章数量 = %d，期望 1（点赞回滚不影响 posts）", posts)
+	}
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("重新 up 失败: %v", err)
+	}
+	assertVersion(t, dsn, 11)
+	assertPostLikesSchema(t, conn)
+
+	var likes int64
+	if err := conn.Raw(`SELECT count(*) FROM post_likes`).Scan(&likes).Error; err != nil {
+		t.Fatalf("查询点赞数量失败: %v", err)
+	}
+	if likes != 0 {
+		t.Fatalf("down 是有损回滚，重新 up 后 post_likes 应为空，实际 %d 行", likes)
+	}
+	var likeCount int64
+	if err := conn.Raw(`SELECT like_count FROM posts WHERE id = ?`, postID).Scan(&likeCount).Error; err != nil {
+		t.Fatalf("查询 like_count 失败: %v", err)
+	}
+	if likeCount != 0 {
+		t.Fatalf("重新 up 后 posts.like_count = %d，期望默认 0", likeCount)
+	}
+}
+
+// TestPostLikesPrimaryKeyAndCascade 复合主键 (user_id, post_id) 拒绝重复点赞；
+// 同一用户可点赞不同文章；物理删除用户或文章时对应点赞行被级联删除。
+func TestPostLikesPrimaryKeyAndCascade(t *testing.T) {
+	dsn := setupMigrationSchema(t)
+	conn := openScopedDB(t, dsn)
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行 up 失败: %v", err)
+	}
+
+	aliceID := insertUser(t, conn, "likes-alice")
+	bobID := insertUser(t, conn, "likes-bob")
+	insertPost := func(title string) uint {
+		var id uint
+		err := conn.Raw(`
+			INSERT INTO posts (title, content, user_id)
+			VALUES (?, 'x', ?) RETURNING id`, title, aliceID).Scan(&id).Error
+		if err != nil {
+			t.Fatalf("插入文章失败: %v", err)
+		}
+		return id
+	}
+	firstPostID := insertPost("第一篇")
+	secondPostID := insertPost("第二篇")
+
+	if err := conn.Exec(`INSERT INTO post_likes (user_id, post_id) VALUES (?, ?)`, aliceID, firstPostID).Error; err != nil {
+		t.Fatalf("首次点赞失败: %v", err)
+	}
+	err := conn.Exec(`INSERT INTO post_likes (user_id, post_id) VALUES (?, ?)`, aliceID, firstPostID).Error
+	if err == nil {
+		t.Fatal("重复点赞同一 (user_id, post_id) 成功，期望被复合主键拒绝")
+	}
+	if !strings.Contains(err.Error(), "post_likes_pkey") {
+		t.Fatalf("错误 = %v，期望提到 post_likes_pkey", err)
+	}
+	// 同一用户点赞另一篇、另一用户点赞同一篇都合法。
+	if err := conn.Exec(`INSERT INTO post_likes (user_id, post_id) VALUES (?, ?)`, aliceID, secondPostID).Error; err != nil {
+		t.Fatalf("同一用户点赞第二篇失败: %v", err)
+	}
+	if err := conn.Exec(`INSERT INTO post_likes (user_id, post_id) VALUES (?, ?)`, bobID, firstPostID).Error; err != nil {
+		t.Fatalf("另一用户点赞第一篇失败: %v", err)
+	}
+
+	// 删文章：该文章的点赞行级联删除，另一篇的点赞保留。
+	if err := conn.Exec(`DELETE FROM posts WHERE id = ?`, firstPostID).Error; err != nil {
+		t.Fatalf("删除文章失败: %v", err)
+	}
+	var remaining int64
+	if err := conn.Raw(`SELECT count(*) FROM post_likes WHERE post_id = ?`, firstPostID).Scan(&remaining).Error; err != nil {
+		t.Fatalf("查询文章级联删除失败: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("删除文章后仍有 %d 条点赞，期望全部级联删除", remaining)
+	}
+
+	// 删用户：该用户的剩余点赞级联删除。
+	// 注意 posts.user_id 外键没有 ON DELETE CASCADE，所以用没有文章的用户 carol 验证。
+	carolID := insertUser(t, conn, "likes-carol")
+	if err := conn.Exec(`INSERT INTO post_likes (user_id, post_id) VALUES (?, ?)`, carolID, secondPostID).Error; err != nil {
+		t.Fatalf("carol 点赞失败: %v", err)
+	}
+	if err := conn.Exec(`DELETE FROM users WHERE id = ?`, carolID).Error; err != nil {
+		t.Fatalf("删除用户失败: %v", err)
+	}
+	if err := conn.Raw(`SELECT count(*) FROM post_likes WHERE user_id = ?`, carolID).Scan(&remaining).Error; err != nil {
+		t.Fatalf("查询用户级联删除失败: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("删除用户后仍有 %d 条点赞，期望全部级联删除", remaining)
+	}
+	// 不影响其他用户在第二篇文章上的点赞。
+	if err := conn.Raw(`SELECT count(*) FROM post_likes WHERE post_id = ?`, secondPostID).Scan(&remaining).Error; err != nil {
+		t.Fatalf("查询剩余点赞失败: %v", err)
+	}
+	if remaining != 1 {
+		t.Fatalf("删除 carol 后第二篇点赞数 = %d，期望保留 alice 的 1 条", remaining)
+	}
+}
+
+// TestPostsLikeCountCheck posts.like_count 默认 0，且 CHECK 拒绝负数。
+func TestPostsLikeCountCheck(t *testing.T) {
+	dsn := setupMigrationSchema(t)
+	conn := openScopedDB(t, dsn)
+
+	if err := migrations.Up(dsn); err != nil {
+		t.Fatalf("执行 up 失败: %v", err)
+	}
+
+	userID := insertUser(t, conn, "like-count-check")
+	var postID uint
+	err := conn.Raw(`
+		INSERT INTO posts (title, content, user_id)
+		VALUES ('计数文章', 'x', ?) RETURNING id`, userID).Scan(&postID).Error
+	if err != nil {
+		t.Fatalf("插入文章失败: %v", err)
+	}
+	var likeCount int64
+	if err := conn.Raw(`SELECT like_count FROM posts WHERE id = ?`, postID).Scan(&likeCount).Error; err != nil {
+		t.Fatalf("查询默认 like_count 失败: %v", err)
+	}
+	if likeCount != 0 {
+		t.Fatalf("新文章默认 like_count = %d，期望 0", likeCount)
+	}
+	if err := conn.Exec(`UPDATE posts SET like_count = -1 WHERE id = ?`, postID).Error; err == nil {
+		t.Fatal("like_count = -1 更新成功，期望被 CHECK 拒绝")
+	} else if !strings.Contains(err.Error(), "posts_like_count_check") {
+		t.Fatalf("错误 = %v，期望提到 posts_like_count_check", err)
 	}
 }

@@ -56,6 +56,15 @@ func Run(ctx context.Context) error {
 		runViewFlush(viewStop, d.postSvc, cfg.ViewFlushInterval, cfg.ViewFlushTimeout, cfg.ViewFlushBatchSize, appLog)
 	}()
 
+	// 点赞落库 goroutine：与浏览量相同模式，使用独立配置与计数器。
+	likeStop := make(chan struct{})
+	var likeWG sync.WaitGroup
+	likeWG.Add(1)
+	go func() {
+		defer likeWG.Done()
+		runLikeFlush(likeStop, d.likeSvc, cfg.LikeFlushInterval, cfg.LikeFlushTimeout, cfg.LikeFlushBatchSize, appLog)
+	}()
+
 	var janitorWG sync.WaitGroup
 	if d.janitor != nil {
 		// janitor：每分钟清理一批过期 pending。上传关闭时 d.janitor 为 nil，
@@ -92,6 +101,19 @@ func Run(ctx context.Context) error {
 
 		if _, err := d.postSvc.FlushAllViews(ctx, cfg.ViewFlushBatchSize); err != nil {
 			appLog.Warn("关闭前浏览量落库失败", "err", err)
+		}
+	}()
+
+	// 点赞的关闭顺序与浏览量一致：停 ticker → 等 goroutine 退出 → 排空内存增量。
+	defer func() {
+		close(likeStop)
+		likeWG.Wait()
+
+		ctx, cancel := context.WithTimeout(context.Background(), cfg.LikeFlushTimeout)
+		defer cancel()
+
+		if _, err := d.likeSvc.FlushAllLikes(ctx, cfg.LikeFlushBatchSize); err != nil {
+			appLog.Warn("关闭前点赞数落库失败", "err", err)
 		}
 	}()
 
@@ -180,6 +202,37 @@ func runViewFlush(
 		}
 	}
 
+}
+
+// runLikeFlush 是点赞计数的后台落库循环：
+// 每 interval 从内存取一批写进 posts.like_count，收到 stop 就退出。
+// 关闭时由调用方 close(likeStop) 并 Wait，剩余增量由 Run 的 defer 统一排空。
+func runLikeFlush(
+	stop <-chan struct{},
+	svc *service.LikeService,
+	interval time.Duration,
+	flushTime time.Duration,
+	batchSize int,
+	log *slog.Logger) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), flushTime)
+			n, err := svc.FlushLikes(ctx, batchSize)
+			cancel()
+			if err != nil {
+				log.Warn("点赞数落库失败", "err", err)
+				continue
+			}
+			if n > 0 {
+				log.Debug("点赞数已落库", "articles", n)
+			}
+		case <-stop:
+			return
+		}
+	}
 }
 
 // fileJanitorRunner 是后台循环需要的最小接口：

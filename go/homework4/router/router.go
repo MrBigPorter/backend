@@ -54,6 +54,11 @@ type TagRouter interface {
 	TagRoutes(*gin.RouterGroup)
 }
 
+// LikeRouter 是文章点赞路由契约：POST /posts/:id/like。
+type LikeRouter interface {
+	LikeRoutes(*gin.RouterGroup)
+}
+
 // Handlers 汇总所有 HTTP handler。
 // 新增业务时加字段即可，New 的签名不用改。
 type Handlers struct {
@@ -64,6 +69,7 @@ type Handlers struct {
 	Health  HealthRouter
 	User    UserRouter
 	Tag     TagRouter
+	Like    LikeRouter
 }
 
 // Option 配置 router 的行为。
@@ -258,6 +264,10 @@ func New(h Handlers, db *gorm.DB, jwtSecret string, opts ...Option) *gin.Engine 
 	// 标签只读接口走公开组；未注入时跳过，老测试不用改 Handlers 字面量。
 	if h.Tag != nil {
 		h.Tag.TagRoutes(public)
+	}
+	// 点赞需要登录，走受保护组；未注入时跳过。
+	if h.Like != nil {
+		h.Like.LikeRoutes(protected)
 	}
 
 	return r

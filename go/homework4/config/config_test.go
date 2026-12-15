@@ -237,6 +237,39 @@ view_flush_batch_size: 0
 			wantErr: "view_flush_batch_size",
 		},
 		{
+			name: "点赞 flush 周期为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+like_flush_interval: "0s"
+`,
+			wantErr: "like_flush_interval",
+		},
+		{
+			name: "点赞 flush 超时为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+like_flush_timeout: "0s"
+`,
+			wantErr: "like_flush_timeout",
+		},
+		{
+			name: "点赞 flush 批量为 0",
+			env:  "dev",
+			body: `
+port: 8080
+database_url: "host=localhost port=5433 user=blog dbname=blog sslmode=disable"
+jwt_secret: "` + devJWTSecret + `"
+like_flush_batch_size: 0
+`,
+			wantErr: "like_flush_batch_size",
+		},
+		{
 			name: "日志队列容量为 0",
 			env:  "dev",
 			body: `
@@ -480,6 +513,15 @@ jwt_secret: "`+devJWTSecret+`"
 	if cfg.ViewFlushBatchSize != 500 {
 		t.Fatalf("ViewFlushBatchSize = %d，期望 500", cfg.ViewFlushBatchSize)
 	}
+	if cfg.LikeFlushInterval != 5*time.Second {
+		t.Fatalf("LikeFlushInterval = %s，期望 5s", cfg.LikeFlushInterval)
+	}
+	if cfg.LikeFlushTimeout != 2*time.Second {
+		t.Fatalf("LikeFlushTimeout = %s，期望 2s", cfg.LikeFlushTimeout)
+	}
+	if cfg.LikeFlushBatchSize != 500 {
+		t.Fatalf("LikeFlushBatchSize = %d，期望 500", cfg.LikeFlushBatchSize)
+	}
 	if cfg.LogQueueSize != 1024 {
 		t.Fatalf("LogQueueSize = %d，期望 1024", cfg.LogQueueSize)
 	}
@@ -497,6 +539,9 @@ func TestLoadTaskEnvOverride(t *testing.T) {
 	t.Setenv("VIEW_FLUSH_INTERVAL", "7s")
 	t.Setenv("VIEW_FLUSH_TIMEOUT", "1500ms")
 	t.Setenv("VIEW_FLUSH_BATCH_SIZE", "20")
+	t.Setenv("LIKE_FLUSH_INTERVAL", "6s")
+	t.Setenv("LIKE_FLUSH_TIMEOUT", "1800ms")
+	t.Setenv("LIKE_FLUSH_BATCH_SIZE", "30")
 	t.Setenv("LOG_QUEUE_SIZE", "8")
 	t.Setenv("EVENT_QUEUE_SIZE", "32")
 	t.Setenv("EVENT_QUEUE_WORKERS", "2")
@@ -523,6 +568,15 @@ jwt_secret: "`+devJWTSecret+`"
 	}
 	if cfg.ViewFlushBatchSize != 20 {
 		t.Fatalf("ViewFlushBatchSize = %d，期望 20", cfg.ViewFlushBatchSize)
+	}
+	if cfg.LikeFlushInterval != 6*time.Second {
+		t.Fatalf("LikeFlushInterval = %s，期望 6s", cfg.LikeFlushInterval)
+	}
+	if cfg.LikeFlushTimeout != 1800*time.Millisecond {
+		t.Fatalf("LikeFlushTimeout = %s，期望 1800ms", cfg.LikeFlushTimeout)
+	}
+	if cfg.LikeFlushBatchSize != 30 {
+		t.Fatalf("LikeFlushBatchSize = %d，期望 30", cfg.LikeFlushBatchSize)
 	}
 	if cfg.LogQueueSize != 8 {
 		t.Fatalf("LogQueueSize = %d，期望 8", cfg.LogQueueSize)

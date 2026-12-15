@@ -76,8 +76,34 @@ func TestCheckSchemaMissingUploadTables(t *testing.T) {
 	}
 }
 
+func TestCheckSchemaMissingPostLikesTable(t *testing.T) {
+	dsn := testDSNWithSchema(t, true)
+
+	conn, err := db.New(dsn)
+	if err != nil {
+		t.Fatalf("连接测试 schema 失败: %v", err)
+	}
+	defer func() {
+		if sqlDB, err := conn.DB(); err == nil {
+			sqlDB.Close()
+		}
+	}()
+
+	if err := conn.Exec("DROP TABLE post_likes").Error; err != nil {
+		t.Fatalf("删除 post_likes 表失败: %v", err)
+	}
+
+	err = checkSchema(conn)
+	if !errors.Is(err, errSchemaNotMigrated) {
+		t.Fatalf("checkSchema() = %v, want errSchemaNotMigrated", err)
+	}
+	if !strings.Contains(err.Error(), "post_likes") {
+		t.Fatalf("checkSchema() error = %v, want includes table %q", err, "post_likes")
+	}
+}
+
 func TestCheckSchemaMissingPostColumn(t *testing.T) {
-	for _, col := range []string{"status", "view_count", "deleted_at"} {
+	for _, col := range []string{"status", "view_count", "deleted_at", "like_count"} {
 		t.Run(col, func(t *testing.T) {
 			dsn := testDSNWithSchema(t, true)
 

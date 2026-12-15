@@ -54,6 +54,9 @@ request_timeout: 3s           # 单请求处理时限；超过且未写出响应
 view_flush_interval: 5s       # 浏览量内存计数批量落库间隔
 view_flush_timeout: 2s        # 单次落库 / 停机 FlushAllViews 的超时
 view_flush_batch_size: 500    # 单批落库的文章数
+like_flush_interval: 5s       # 点赞计数内存分片批量落库间隔
+like_flush_timeout: 2s        # 单次点赞落库 / 停机 FlushAllLikes 的超时
+like_flush_batch_size: 500    # 单批落库的文章数
 log_queue_size: 1024          # 访问日志异步队列容量；满了立即丢弃并计数
 event_queue_size: 256         # 审核审计事件队列容量；满了立即拒绝并计数
 event_queue_workers: 4        # 审核审计事件 worker 数
@@ -70,12 +73,12 @@ rate_limit_max_entries: 10000 # 每个限流器 map 最多保留的记录数，�
 
 - 连接池：`db.New` 通过 `db.WithPool` 调用 `SetMaxOpenConns` / `SetMaxIdleConns` / `SetConnMaxLifetime` / `SetConnMaxIdleTime`，不设置时 `database/sql` 默认 `MaxOpenConns=0`（无上限），1000 并发就会打满 PostgreSQL 的 `max_connections`。超出上限的请求排队等待，等待超过请求超时则返回 504，而不是 `connection refused`
 - 启动校验：`db_max_open_conns >= 1`、`0 <= db_max_idle_conns <= db_max_open_conns`、`db_conn_max_lifetime > 0`、`db_conn_max_idle_time > 0`，非法值在连库前退出
-- 请求与后台任务校验：`request_timeout` 必须在 `(0, 10s)` 之间（10s 是迭代 2 定下的保守上限，远小于 35s 的优雅关闭等待）；`view_flush_interval > 0`、`view_flush_timeout > 0`、`view_flush_batch_size > 0`、`log_queue_size > 0`、`event_queue_size > 0`、`event_queue_workers > 0`
+- 请求与后台任务校验：`request_timeout` 必须在 `(0, 10s)` 之间（10s 是迭代 2 定下的保守上限，远小于 35s 的优雅关闭等待）；`view_flush_interval > 0`、`view_flush_timeout > 0`、`view_flush_batch_size > 0`、`like_flush_interval > 0`、`like_flush_timeout > 0`、`like_flush_batch_size > 0`、`log_queue_size > 0`、`event_queue_size > 0`、`event_queue_workers > 0`
 - 缓存：`redis_addr` 为空表示禁用，启动时注入 `cache.Noop{}`；非空但 500ms 内 Ping 失败只 warn，服务照常启动。缓存只覆盖公开详情，key、TTL、失效与降级规则见 [architecture.md](architecture.md) §4.1
 - 缓存校验：`cache_ttl_seconds > 0`、`redis_db >= 0`；详情 TTL = `cache_ttl_seconds` + 0–15s 抖动，由 `PostService.detailTTL()` 计算，启动时经 `WithCacheTTL` 注入
 - 限流：只挂公开读接口与 `POST /login`、`POST /register`；同一 IP 共享令牌桶，`rate_limit_rps` 管平均速率、`rate_limit_burst` 管瞬时突发，`OPTIONS` 与 `/healthz` 不消耗令牌。超限返回 429/`42900` 并带 `Retry-After`，见 [errors.md](errors.md) §2.1
 - 限流校验：即使 `rate_limit_enabled=false`，`rate_limit_rps > 0`、`rate_limit_burst > 0`、`rate_limit_idle_seconds > 0`、`rate_limit_max_entries > 0` 仍会在启动时校验；`rate_limit_idle_seconds/2` 为回收 ticker 间隔，最小 1s。公开 IP 与上传 `user:<id>` 两个限流器各自最多保存 `rate_limit_max_entries` 条记录，插入新 key 且已满时淘汰 `lastSeen` 最早的记录；被淘汰的 key 再次出现时重新计数
-- 行为约定：请求超过 `request_timeout` 且 handler 还没写出响应时返回 504/`50400`；浏览量每 `view_flush_interval` 批量落库一次，停机时在 `view_flush_timeout` 内把剩余增量写完；访问日志队列有界，满了立即丢弃并累计 `access_log_dropped_total`，由后台周期上报
+- 行为约定：请求超过 `request_timeout` 且 handler 还没写出响应时返回 504/`50400`；浏览量每 `view_flush_interval` 批量落库一次，停机时在 `view_flush_timeout` 内把剩余增量写完；点赞计数每 `like_flush_interval` 批量落库一次，停机时在 `like_flush_timeout` 内排空 `FlushAllLikes`，未落库增量会丢失（已知近似边界）；访问日志队列有界，满了立即丢弃并累计 `access_log_dropped_total`，由后台周期上报
 
 ### 3.1 文件上传（Cloudflare R2）
 
@@ -114,7 +117,7 @@ rate_limit_max_entries: 10000 # 每个限流器 map 最多保留的记录数，�
 - HTTP 硬超时：`ReadHeaderTimeout=5s`、`ReadTimeout=10s`、`WriteTimeout=45s`、`IdleTimeout=60s`；SIGTERM 后优雅关闭最多等 35s。`WriteTimeout`/关闭等待与 `UPLOAD_REQUEST_TIMEOUT` 的预算校验见 §3.1 启动校验
 
 - 优先级：环境变量 > 配置文件（Viper `AutomaticEnv` + `SetEnvKeyReplacer(".", "_")`）
-- 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT` 覆盖 yaml，不把密钥写进文件；连接池用 `DB_MAX_OPEN_CONNS`、`DB_MAX_IDLE_CONNS`、`DB_CONN_MAX_LIFETIME`、`DB_CONN_MAX_IDLE_TIME`（如 `30m`）覆盖；请求与后台任务用 `REQUEST_TIMEOUT`、`VIEW_FLUSH_INTERVAL`、`VIEW_FLUSH_TIMEOUT`、`VIEW_FLUSH_BATCH_SIZE`、`LOG_QUEUE_SIZE` 覆盖；缓存用 `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB`、`CACHE_TTL_SECONDS` 覆盖；限流用 `RATE_LIMIT_ENABLED`、`RATE_LIMIT_RPS`、`RATE_LIMIT_BURST`、`RATE_LIMIT_IDLE_SECONDS` 覆盖；指标用 `METRICS_ENABLED`、`METRICS_BIND` 覆盖
+- 生产用 `DATABASE_URL`、`JWT_SECRET`、`PORT`、`LOG_LEVEL`、`LOG_FORMAT` 覆盖 yaml，不把密钥写进文件；连接池用 `DB_MAX_OPEN_CONNS`、`DB_MAX_IDLE_CONNS`、`DB_CONN_MAX_LIFETIME`、`DB_CONN_MAX_IDLE_TIME`（如 `30m`）覆盖；请求与后台任务用 `REQUEST_TIMEOUT`、`VIEW_FLUSH_INTERVAL`、`VIEW_FLUSH_TIMEOUT`、`VIEW_FLUSH_BATCH_SIZE`、`LIKE_FLUSH_INTERVAL`、`LIKE_FLUSH_TIMEOUT`、`LIKE_FLUSH_BATCH_SIZE`、`LOG_QUEUE_SIZE` 覆盖；缓存用 `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB`、`CACHE_TTL_SECONDS` 覆盖；限流用 `RATE_LIMIT_ENABLED`、`RATE_LIMIT_RPS`、`RATE_LIMIT_BURST`、`RATE_LIMIT_IDLE_SECONDS` 覆盖；指标用 `METRICS_ENABLED`、`METRICS_BIND` 覆盖
 - 日志只写 stdout，不落文件、不进数据库；`LOG_LEVEL` 支持 `debug/info/warn/error`，`LOG_FORMAT` 支持 `text/json`，非法值启动失败
 - prod 默认 `warn`：2xx 访问日志不出；**启用观测栈告警的环境必须设 `LOG_LEVEL=info`**，否则每 5 分钟的 `heartbeat` 日志被过滤，Loki `ApiLogSilence` 会误报，worker 心跳日志也缺失。排障时临时 `LOG_LEVEL=info`；采集、存储与告警链路见 [observability.md](observability.md)
 - 启动校验：`env` 只能是 `dev/test/prod`；端口 1–65535；`DATABASE_URL` 去空白后非空；`JWT_SECRET` 非空，且 prod 拒绝开发默认值。任一不满足都在连库、监听前退出

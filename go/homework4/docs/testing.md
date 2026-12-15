@@ -670,6 +670,27 @@ TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable
   go test -race ./internal/app -count=1 -v
 ```
 
+### 迭代 7 第 6 项：点赞与计数分片
+
+新增迁移 `000011_post_likes`：`posts.like_count bigint NOT NULL DEFAULT 0 CHECK (like_count >= 0)`，`post_likes(user_id, post_id, created_at)` 以 `(user_id, post_id)` 复合主键保证同一用户重复点赞幂等，两个外键 `ON DELETE CASCADE`，并建 `idx_post_likes_post_id`。`LikeService` 复用 `pkg/counter.Counter` 的 16 分片原子计数，只对首次插入点赞行的请求 `Inc`；`FlushLikes` 用一条 `UPDATE ... FROM (VALUES ...)` 批量累加，失败整批回加内存；`LikeHandler` 提供受保护接口 `POST /api/v1/posts/:id/like`，只返回 `post_id/liked/like_count`；`internal/app` 按 `like_flush_*` 配置周期落库，停机先停 ticker，再在超时内 `FlushAllLikes`。
+
+- 迁移与 schema（需 `TEST_DATABASE_URL`）：`TestPostLikesMigrationUpDownUp` 验证 up/down/再 up、`like_count` 默认值、嵌套数据清除与 posts 保留；`TestPostLikesPrimaryKeyAndCascade` 验证复合主键拒绝重复及删文章/删用户级联；`TestPostsLikeCountCheck` 验证负数被 CHECK 拒绝；`TestCheckSchemaMissingPostLikesTable`、`TestCheckSchemaMissingPostColumn/like_count` 验证启动 schema 检查。
+- Repository（需 `TEST_DATABASE_URL`）：`TestLikeRepositoryAddIsIdempotent`、`TestLikeRepositoryAddConcurrentSameUser`、`TestLikeRepositoryAddForeignKeyRace`、`TestLikeRepositoryPublishedLikeCountRejectsUnavailable`、`TestLikeRepositoryBatchIncrementLikeCount`、`TestLikeRepositoryBatchIncrementLikeCountCanceled`。
+- Service（需 `TEST_DATABASE_URL`）：`TestLikeRepeatedBySameUserIsIdempotent`、`TestLikeConcurrentSameUserCountsOnce`、`TestLikeConcurrentDistinctUsersNoLoss`（100 个不同用户并发点赞）、`TestLikeConcurrentWithFlushNoLoss`（并发点赞与 flush 交错总量守恒）、`TestLikeRejectsUnavailablePost`、`TestLikeInvalidInput`、`TestLikeResultCountIncludesPending`、`TestFlushLikesFailureRequeuesBatch`、`TestFlushLikesBatchLimit`、`TestFlushAllLikesDrainsEverything`、`TestFlushLikesNoPending`、`TestFlushLikesContextCanceledRequeues`、`TestFlushLikesSkipsDeletedPosts`。
+- Handler（需 `TEST_DATABASE_URL`）：`TestLikePostHandler`（首次/重复/第二人点赞与三字段响应、flush 后 DB 计数）、`TestLikePostHandlerRequiresAuth`、`TestLikePostHandlerRejectsInvalidAndMissing`（非法 ID、草稿、已删、不存在）、`TestLikePostHandlerConcurrentSameUser`。
+- 后台循环与装配：`internal/app` 的 `TestRunLikeFlushTicksAndStops`（无需数据库，验证周期触发与 stop 退出）与 `TestBuildWiresDependencies`。
+
+```bash
+go test -race ./config ./pkg/counter ./internal/app -run 'TestRunLikeFlushTicksAndStops' -count=1 -v
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race ./migrations ./repository ./service ./handlers \
+  -run 'TestPostLikes|TestPostsLikeCount|TestMigration|TestTagsMigration|TestLike|TestFlushLikes|TestFlushAllLikes' -count=1 -v
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race ./internal/app -run 'TestCheckSchema|TestBuildWiresDependencies|TestRunLikeFlushTicksAndStops' -count=1 -v
+```
+
+已知边界：点赞计数是单实例内存近似值，`like_count` 响应包含尚未落库的 pending；进程被强杀会丢失一个 `like_flush_interval` 内的未落库计数，重复点赞不会补加；不提供取消点赞、点赞列表，也不在现有文章 DTO 增加 `like_count` 字段。
+
 ## 四、命名规范
 
 `TestRegisterDuplicateUsername`、`TestUpdatePostNonAuthor403`：行为 + 场景 + 期望，Go 习惯不加下划线，和现有测试保持一致。

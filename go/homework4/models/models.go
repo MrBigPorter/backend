@@ -59,6 +59,7 @@ type Post struct {
 	User      UserPublic     `gorm:"foreignKey:UserID;references:ID"`
 	Status    string         `gorm:"type:text;not null;default:'draft'"` // 零值时由数据库默认成 draft，避免空串撞 CHECK
 	ViewCount int64          `gorm:"not null;default:0"`
+	LikeCount int64          `gorm:"not null;default:0"`
 	Tags      []Tag          `gorm:"many2many:post_tags;"`
 	DeletedAt gorm.DeletedAt `gorm:"index"` //GORM 的 Delete 变成 UPDATE deleted_at，查询自动加 deleted_at IS NULL。
 	CreatedAt time.Time
@@ -88,3 +89,12 @@ type Tag struct {
 	ID   uint   `gorm:"primaryKey"`
 	Name string `gorm:"size:30;not null;uniqueIndex"`
 }
+
+// PostLike 对应 post_likes 表；主键 (user_id, post_id) 保证同一用户对同一文章只点赞一次。
+type PostLike struct {
+	UserID    uint `gorm:"primaryKey"`
+	PostID    uint `gorm:"primaryKey"`
+	CreatedAt time.Time
+}
+
+func (PostLike) TableName() string { return "post_likes" }

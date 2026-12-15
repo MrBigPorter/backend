@@ -37,6 +37,9 @@ type Config struct {
 	ViewFlushInterval  time.Duration `mapstructure:"view_flush_interval"`
 	ViewFlushTimeout   time.Duration `mapstructure:"view_flush_timeout"`
 	ViewFlushBatchSize int           `mapstructure:"view_flush_batch_size"`
+	LikeFlushInterval  time.Duration `mapstructure:"like_flush_interval"`
+	LikeFlushTimeout   time.Duration `mapstructure:"like_flush_timeout"`
+	LikeFlushBatchSize int           `mapstructure:"like_flush_batch_size"`
 	LogQueueSize       int           `mapstructure:"log_queue_size"`
 
 	// Prometheus 指标独立端口；关闭后不监听
@@ -199,6 +202,9 @@ func Load() (*Config, error) {
 	v.SetDefault("view_flush_interval", "5s")
 	v.SetDefault("view_flush_timeout", "2s")
 	v.SetDefault("view_flush_batch_size", 500)
+	v.SetDefault("like_flush_interval", "5s")
+	v.SetDefault("like_flush_timeout", "2s")
+	v.SetDefault("like_flush_batch_size", 500)
 	v.SetDefault("log_queue_size", 1024)
 	v.SetDefault("event_queue_size", 256)
 	v.SetDefault("event_queue_workers", 4)
@@ -352,6 +358,15 @@ func Load() (*Config, error) {
 	}
 	if cfg.ViewFlushBatchSize <= 0 {
 		return nil, fmt.Errorf("view_flush_batch_size 必须大于 0，当前 %d", cfg.ViewFlushBatchSize)
+	}
+	if cfg.LikeFlushInterval <= 0 {
+		return nil, fmt.Errorf("like_flush_interval 必须大于 0，当前 %s", cfg.LikeFlushInterval)
+	}
+	if cfg.LikeFlushTimeout <= 0 {
+		return nil, fmt.Errorf("like_flush_timeout 必须大于 0，当前 %s", cfg.LikeFlushTimeout)
+	}
+	if cfg.LikeFlushBatchSize <= 0 {
+		return nil, fmt.Errorf("like_flush_batch_size 必须大于 0，当前 %d", cfg.LikeFlushBatchSize)
 	}
 	if cfg.LogQueueSize <= 0 {
 		return nil, fmt.Errorf("log_queue_size 必须大于 0，当前 %d", cfg.LogQueueSize)

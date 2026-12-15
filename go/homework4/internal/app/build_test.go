@@ -40,6 +40,9 @@ func TestBuildWiresDependencies(t *testing.T) {
 	if d.postSvc == nil {
 		t.Fatal("build() 没有把 postSvc 放进 deps：Run 的定时落库和停机 FlushAllViews 会 nil pointer panic")
 	}
+	if d.likeSvc == nil {
+		t.Fatal("build() 没有把 likeSvc 放进 deps：Run 的点赞定时落库和停机 FlushAllLikes 会 nil pointer panic")
+	}
 	if d.metrics == nil {
 		t.Fatal("build() 没有把 metrics 放进 deps：Run 无法启动指标 server")
 	}

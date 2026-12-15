@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"blog/models"
+	"blog/service"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -20,6 +21,9 @@ import (
 // handlerTestDB 由 newTestEngine 设置，供 createPostByToken 发布文章。
 // 所有 handler 测试串行执行，没有 t.Parallel，用包级变量可以接受。
 var handlerTestDB *gorm.DB
+
+// handlerLikeSvc 由 newTestEngine 注入，供点赞用例断言 flush 后数据库计数。
+var handlerLikeSvc *service.LikeService
 
 // rawResponse 是统一响应体的“原始”版本：data 先保留成 RawMessage。
 // auth_test.go 里的 apiResponse 把 data 固定成 map[string]any，

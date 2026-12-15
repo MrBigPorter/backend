@@ -91,7 +91,7 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 | 评论分页 | 迭代 3（已完成） | `page/size` + 六字段信封，默认 1/10、上限 100；与文章分页共用 `pkg/pagination` |
 | 敏感词过滤 | 未排期（迭代 4 非目标） | 审核配套；命中可转 `pending` 或直接 `rejected` |
 | 楼中楼回复 | 未排期（候选「互动增强」） | 需迁移加 `parent_id`，先定层级上限与父评论删除策略 |
-| 点赞 | 未排期（候选「互动增强」） | 需新表与计数，注意并发与幂等 |
+| 点赞 | 迭代 7 第 6 项（已完成） | `post_likes` 复合主键幂等 + 分片计数 + 批量落库；仅点赞与计数，不提供取消/列表 |
 | 文章草稿/发布状态 | 迭代 2（已完成） | 迭代 2 起评论只允许已发布且未删除的文章；迭代 1 所有存在的文章都视为可评论 |
 
 迭代 1 的表结构已为审核预留：`comments.status`（默认 `pending`，阶段 1 写入 `approved`）、`deleted_at`、`updated_at`、内容与状态 CHECK。后续审核迭代只加接口、权限和查询，不重建表；切换人工审核只需把创建时的写入值从 `approved` 改为 `pending` 并补审核接口。
@@ -138,7 +138,7 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 | 3 | 缓存击穿与一致性（已实现并归档） | 热点 key 过期瞬间打穿 DB；更新后旧缓存 | `singleflight.Group`、缓存版本号保护回填、TTL 抖动、更新/删除双失效 | 1000 并发请求过期 key 只回源 1 次；更新/发布后旧快照/负缓存不回填；Redis 故障降级 DB 仍 200 |
 | 4 | 接口限流加固（已实现并归档） | 限流器 map 的并发安全与生命周期易错 | `x/time/rate`、`sync.Map` 或 RWMutex + 清理 ticker、`429 + Retry-After` | 突发 N 次放行、第 N+1 次 429；并发打点无 race；空闲 limiter 被回收，map 不无限增长 |
 | 5 | 异步事件与审核队列（已实现并归档） | 审核/通知不该阻塞请求；要背压、重试、幂等、优雅退出 | 有界 `chan`、`select`、worker pool、`WaitGroup`、退避重试、事件幂等键、关闭 drain | 入队成功的事件不丢；队列满有明确策略且可观测；重复事件只处理一次；停机 10s 内排空 |
-| 6 | 点赞/计数分片（可选） | 热帖计数分片的进阶案例 | 唯一索引幂等 + 分片 atomic + 批量落库 | 重复点赞不重复计数；并发点赞无丢失；分片 flush 正确 |
+| 6 | 点赞/计数分片（可选，已实现并归档） | 热帖计数分片的进阶案例 | 唯一索引幂等 + 分片 atomic + 批量落库 | 重复点赞不重复计数；并发点赞无丢失；分片 flush 正确 |
 
 **第 0 项已实现并归档（2026-12-15）**：`add-performance-baseline` 已落地 `BenchmarkGetPost`/`BenchmarkCreateComment` 串行与并行基线、p50/p99/QPS/分配与连接池记录、`-race` 并发正确性、`goleak` 生命周期检查与 pprof 采样脚本；真实基线报告见 [benchmarks/2026-12-15-iteration7-baseline.md](benchmarks/2026-12-15-iteration7-baseline.md)，入口脚本为 [scripts/bench-baseline.sh](../scripts/bench-baseline.sh)、[scripts/bench-profile.sh](../scripts/bench-profile.sh)，按需运行、不接入 `make verify`/CI。变更已归档到 `openspec/changes/archive/2026-12-15-add-performance-baseline/`，主规格同步为 `openspec/specs/performance-baseline/spec.md`。未改动产品业务代码；迭代 7 第 1–6 项仍未完成。
 
@@ -151,6 +151,8 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 **第 3 项已实现并归档（2026-12-15）**：change `harden-post-cache-consistency`（修改 `posts` 规格）在 `PostService` 增加单个 `cacheEpoch uint64`：写操作成功先递增版本再双删缓存，读 miss 查库前记录版本、回填后版本变化则删除刚写入的 detail/miss key，阻止更新/发布与回填竞态留下旧值；新增确定性竞态测试 `TestDetailBackfillSkippedAfterUpdate`、`TestNegativeCacheBackfillSkippedAfterPublish`、1000 并发单飞回源测试 `TestCacheBreakdown1000ConcurrentOneSource`、并发版本测试 `TestCacheEpochConcurrentInvalidateAndFill`，并把并发读更新测试从 `time.Sleep` 改为信号触发。测试说明见 `docs/testing.md` 迭代 7 第 3 项；变更已归档到 `openspec/changes/archive/2026-12-15-harden-post-cache-consistency/`，主规格已同步为 `openspec/specs/posts/spec.md`。
 
 **第 5 项已实现并归档（2026-12-15）**：change `add-async-event-queue`（新 capability `async-event-queue`）新增 `pkg/eventqueue` 有界事件队列，包含 worker pool、幂等键去重（TTL 10m、上限 10000 条）、指数退避最多 3 次重试、panic 恢复、`Stats()`、`Close(ctx)` 超时取消与放弃计数；审核成功（approved/rejected）后非阻塞提交 `comment_moderation_audit` 审计事件，handler 只写结构化审计日志，队列满/关闭/重复不影响审核响应与 outbox 通知。Prometheus 暴露 enqueued/processed/retries/failed/duplicates/abandoned/rejected{reason}/pending/inflight 指标，应用关闭时在 HTTP 停止后、limiter/cache/DB 前最多等 10 秒排空。测试说明见 `docs/testing.md` 迭代 7 第 5 项；变更已归档到 `openspec/changes/archive/2026-12-15-add-async-event-queue/`，主规格已同步为 `openspec/specs/async-event-queue/spec.md`。
+
+**第 6 项已实现并归档（2026-12-15）**：change `add-post-likes`（新 capability `post-likes`）新增迁移 `000011_post_likes`：`posts.like_count`（非负 CHECK）与 `post_likes` 复合主键 `(user_id, post_id)`、级联外键和 `idx_post_likes_post_id`；新增受保护接口 `POST /api/v1/posts/:id/like`，只允许登录用户对已发布未软删文章点赞，唯一键幂等且仅首次插入计数，响应仅含 `post_id/liked/like_count`；`LikeService` 复用 `pkg/counter.Counter` 16 分片计数，按 `like_flush_interval` 批量 `UPDATE`，失败整批回加，停机排空；配置新增 `like_flush_interval/timeout/batch_size`。测试说明见 `docs/testing.md` 迭代 7 第 6 项；变更已归档到 `openspec/changes/archive/2026-12-15-add-post-likes/`，主规格已同步为 `openspec/specs/post-likes/spec.md`。已知边界：不取消点赞、不做点赞列表、不改现有文章 DTO；单实例内存计数强杀会丢失未 flush 增量。
 
 **实施顺序**：0 压测基线 → 1/3/4 加固 → 2 聚合 → 5 队列 → 6 可选 → 日志链路 Kafka 缓冲演练 → 最终压测报告与并发测试归档（可作为迭代 7 的验收材料，不进 CI 的压测单独存放）。
 

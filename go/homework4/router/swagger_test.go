@@ -28,6 +28,7 @@ func realHandlers() router.Handlers {
 		Health:  handlers.NewHealthHandler(nil),
 		User:    handlers.NewUserHandler(nil, nil),
 		Tag:     handlers.NewTagHandler(nil),
+		Like:    handlers.NewLikeHandler(nil),
 	}
 }
 
