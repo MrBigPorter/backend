@@ -140,7 +140,7 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 | 5 | 异步事件与审核队列 | 审核/通知不该阻塞请求；要背压、重试、幂等、优雅退出 | 有界 `chan`、`select`、worker pool、`WaitGroup`、退避重试、事件幂等键、关闭 drain | 入队成功的事件不丢；队列满有明确策略且可观测；重复事件只处理一次；停机 10s 内排空 |
 | 6 | 点赞/计数分片（可选） | 热帖计数分片的进阶案例 | 唯一索引幂等 + 分片 atomic + 批量落库 | 重复点赞不重复计数；并发点赞无丢失；分片 flush 正确 |
 
-**第 0 项已实现（2026-12-15）**：`add-performance-baseline` 已落地 `BenchmarkGetPost`/`BenchmarkCreateComment` 串行与并行基线、p50/p99/QPS/分配与连接池记录、`-race` 并发正确性、`goleak` 生命周期检查与 pprof 采样脚本；真实基线报告见 [benchmarks/2026-12-15-iteration7-baseline.md](benchmarks/2026-12-15-iteration7-baseline.md)，入口脚本为 [scripts/bench-baseline.sh](../scripts/bench-baseline.sh)、[scripts/bench-profile.sh](../scripts/bench-profile.sh)，按需运行、不接入 `make verify`/CI。未改动产品业务代码；迭代 7 第 1–6 项仍未完成。
+**第 0 项已实现并归档（2026-12-15）**：`add-performance-baseline` 已落地 `BenchmarkGetPost`/`BenchmarkCreateComment` 串行与并行基线、p50/p99/QPS/分配与连接池记录、`-race` 并发正确性、`goleak` 生命周期检查与 pprof 采样脚本；真实基线报告见 [benchmarks/2026-12-15-iteration7-baseline.md](benchmarks/2026-12-15-iteration7-baseline.md)，入口脚本为 [scripts/bench-baseline.sh](../scripts/bench-baseline.sh)、[scripts/bench-profile.sh](../scripts/bench-profile.sh)，按需运行、不接入 `make verify`/CI。变更已归档到 `openspec/changes/archive/2026-12-15-add-performance-baseline/`，主规格同步为 `openspec/specs/performance-baseline/spec.md`。未改动产品业务代码；迭代 7 第 1–6 项仍未完成。
 
 **实施顺序**：0 压测基线 → 1/3/4 加固 → 2 聚合 → 5 队列 → 6 可选 → 日志链路 Kafka 缓冲演练 → 最终压测报告与并发测试归档（可作为迭代 7 的验收材料，不进 CI 的压测单独存放）。
 
