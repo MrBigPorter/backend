@@ -620,6 +620,22 @@ TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable
   go test -race ./service -run 'TestPublicGetConcurrent100CountsExactly|TestFlushViews|TestPostServiceFlushViewsBatchesManyRequests' -count=1 -v
 ```
 
+### 迭代 7 第 2 项：详情页并发聚合
+
+公开详情缓存未命中时，`PostService.Get` 的 `singleflight` 闭包用 `runParallelTasks`（`context.WithTimeout` 300ms + `errgroup.WithContext`）并发执行 `FindPublishedWithAuthor`（posts JOIN users 一条 SQL）和 `FindPostTags`，成功后才合并标签并回填缓存；任一步失败不写正常缓存，文章不存在仍写负缓存并返回 404。缓存命中仍只走 `FindPublishedMeta`。`FindPublishedWithAuthor` 的 users 投影由 `TestPreloadUserSelectsPublicColumns` 继续检查（同时识别单独查 users 和 JOIN users）。
+
+- 通用聚合（无需数据库）：`service/detail_parallel_test.go` 的 `TestRunParallelTasksFourDependencies`（4×100ms 并发）、`TestRunParallelTasksTimeoutCancelsAll`（100ms 上游超时取消全部任务）、`TestRunParallelTasksRequiredErrorCancelsOthers`、`TestRunParallelTasksOptionalFailureDegrades`、`TestRunParallelTasksParentCancelPropagates`，均带 goleak。
+- 详情接入（无需数据库）：`TestGetDetailParallelQueries` 用 fake repository 验证两个 100ms 查询并发返回、作者/标签完整、缓存回填；第二次请求命中缓存只调用 `FindPublishedMeta`。
+- repository（需 `TEST_DATABASE_URL` 指向独立测试库）：`TestFindPublishedWithAuthor`（已发布返回作者；草稿/已删/不存在返回 `ErrNotFound`；ctx 取消返回错误）、`TestFindPostTags`（按名称排序；无标签返回非空空切片；ctx 取消返回错误）。
+
+```bash
+go test -race ./service -run 'TestRunParallelTasks|TestGetDetailParallelQueries' -count=1 -v
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race ./repository -run 'TestFindPublishedWithAuthor|TestFindPostTags' -count=1 -v
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race ./service ./repository -count=1
+```
+
 ## 四、命名规范
 
 `TestRegisterDuplicateUsername`、`TestUpdatePostNonAuthor403`：行为 + 场景 + 期望，Go 习惯不加下划线，和现有测试保持一致。

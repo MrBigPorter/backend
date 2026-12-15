@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"time"
 
 	"blog/models"
 
@@ -22,6 +23,20 @@ type PostListOptions struct {
 // 浏览数随时变化，作者资料可能被用户修改，都不能留在快照里。
 type PostCacheMeta struct {
 	ViewCount int64
+	Username  string
+	Nickname  string
+	AvatarURL string
+}
+
+type postWithAuthorRow struct {
+	ID        uint
+	Title     string
+	Content   string
+	UserID    uint
+	Status    string
+	ViewCount int64
+	CreatedAt time.Time
+	UpdatedAt time.Time
 	Username  string
 	Nickname  string
 	AvatarURL string
@@ -61,6 +76,10 @@ type PostRepository interface {
 	// FindForAuth 只查 id、user_id，用于 404 和 403 判断。
 	// 不加载作者，也不读正文，减少不必要的数据。
 	FindForAuth(ctx context.Context, id uint) (*models.Post, error)
+
+	FindPublishedWithAuthor(ctx context.Context, id uint) (*models.Post, error)
+
+	FindPostTags(ctx context.Context, postID uint) ([]models.Tag, error)
 
 	// UpdateFields 只更新 updates 里出现的列，返回影响行数。
 	// WHERE 同时带 id 和 user_id，防止预查之后文章易主。
@@ -509,6 +528,57 @@ func (r *postRepository) updateFieldsWithTags(
 		return nil
 	})
 	return rows, err
+}
+
+// FindPublishedWithAuthor 一条 JOIN 查已发布文章 + 作者公开资料。
+// 草稿、已软删除、不存在都返回 ErrNotFound。
+func (r *postRepository) FindPublishedWithAuthor(ctx context.Context, id uint) (*models.Post, error) {
+	row := postWithAuthorRow{}
+	err := r.db.WithContext(ctx).
+		Table("posts").
+		Select("posts.id, posts.title, posts.content, posts.user_id, posts.status, posts.view_count, posts.created_at, posts.updated_at, users.username, users.nickname, users.avatar_url").
+		Joins("JOIN users ON users.id = posts.user_id").
+		Where("posts.id = ? AND posts.status = ? AND posts.deleted_at IS NULL", id, models.PostStatusPublished).
+		Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return &models.Post{
+		ID:        row.ID,
+		Title:     row.Title,
+		Content:   row.Content,
+		UserID:    row.UserID,
+		Status:    row.Status,
+		ViewCount: row.ViewCount,
+		CreatedAt: row.CreatedAt,
+		UpdatedAt: row.UpdatedAt,
+		User: models.UserPublic{
+			ID:        row.UserID,
+			Username:  row.Username,
+			Nickname:  row.Nickname,
+			AvatarURL: row.AvatarURL,
+		},
+	}, nil
+}
+
+// FindPostTags 查一篇文章的标签，按名字升序；没有标签返回空切片。
+func (r *postRepository) FindPostTags(ctx context.Context, postID uint) ([]models.Tag, error) {
+	tags := make([]models.Tag, 0)
+	err := r.db.WithContext(ctx).
+		Table("tags").
+		Select("tags.*").
+		Joins("JOIN post_tags ON post_tags.tag_id = tags.id").
+		Where("post_tags.post_id = ?", postID).
+		Order("tags.name ASC").
+		Find(&tags).Error
+	if err != nil {
+		return nil, err
+	}
+	return tags, nil
 }
 
 // LIKE / ILIKE 的模式串里，这三个字符有特殊含义；不转义，用户在搜索框输入的字面量就会被当成通配符

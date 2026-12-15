@@ -55,12 +55,16 @@ func openPublicSQLTestDB(t *testing.T) (*gorm.DB, *bytes.Buffer) {
 func assertUserQueryOnlyPublicColumns(t *testing.T, logOutput string) {
 	t.Helper()
 
-	// 一次查询的日志是一行，先找到查 users 表的那一行。
+	// 一次查询的日志是一行，先找到查 users 表的那一行（可能是单独查 users，
+	// 也可能是公开详情的 posts JOIN users）。
 	var userLine string
 	for _, line := range strings.Split(logOutput, "\n") {
 		if strings.Contains(line, `FROM \"users\"`) ||
 			strings.Contains(line, `FROM "users"`) ||
-			strings.Contains(line, "FROM users") {
+			strings.Contains(line, "FROM users") ||
+			strings.Contains(line, `JOIN \"users\"`) ||
+			strings.Contains(line, `JOIN "users"`) ||
+			strings.Contains(line, "JOIN users") {
 			userLine = line
 			break
 		}

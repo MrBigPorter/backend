@@ -251,8 +251,29 @@ func (s *PostService) Get(ctx context.Context, postID uint) (*models.Post, error
 	// ── 第二段：查库（同 ID 并发合并为一次）──
 	// 同一个 postID 的并发请求只有一个进闭包查库，其余等待共享结果。
 	result, err, _ := s.sf.Do(cache.PostDetailKey(postID), func() (any, error) {
-		// 带作者一起查；记录不存在映射成业务错误，handler 转 404
-		post, err := s.posts.FindPublishedByID(ctx, postID)
+		var (
+			post *models.Post
+			tags []models.Tag
+		)
+		// 文章+作者、标签是两个独立查询，并发执行；整体 300ms 超时。
+		err := runParallelTasks(ctx, detailQueryTimeout,
+			parallelTask{run: func(taskCtx context.Context) error {
+				p, err := s.posts.FindPublishedWithAuthor(taskCtx, postID)
+				if err != nil {
+					return err
+				}
+				post = p
+				return nil
+			}},
+			parallelTask{run: func(taskCtx context.Context) error {
+				t, err := s.posts.FindPostTags(taskCtx, postID)
+				if err != nil {
+					return err
+				}
+				tags = t
+				return nil
+			}},
+		)
 		if errors.Is(err, repository.ErrNotFound) {
 			// 写负缓存挡住后续请求；写失败不影响本次响应
 			if err := s.cache.Set(ctx, cache.PostMissKey(postID), []byte{1}, missTTL); err != nil {
@@ -263,6 +284,7 @@ func (s *PostService) Get(ctx context.Context, postID uint) (*models.Post, error
 		if err != nil {
 			return nil, err
 		}
+		post.Tags = tags
 		// ── 第三段：回填缓存，失败不影响响应 ──
 		if data, err := json.Marshal(newPostSnapshot(post)); err == nil {
 			if err := s.cache.Set(ctx, cache.PostDetailKey(postID), data, s.detailTTL()); err != nil {
