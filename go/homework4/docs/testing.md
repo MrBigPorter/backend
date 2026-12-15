@@ -10,7 +10,7 @@
 | 迁移 | golang-migrate + information_schema | up/down/回填/索引 | 每个迁移文件 |
 | 并发 | `go test -race` + 多 goroutine | 文章状态机与 repository 竞态（当前）；counter/logqueue（迭代 2 落地后）；缓存（迭代 3 已落地） | 并发代码 |
 | 外部依赖 | fake + compose 集成 | R2、Kafka、ffmpeg：单元测试一律用 fake；真实服务只在 11/13 的容器联调验证 | 迭代 3.5 起 |
-| 基准 | `go test -bench` + `b.RunParallel` | 当前仅鉴权链路；热点查询基准待补 | 性能相关改动 |
+| 基准 | `go test -bench` + `b.RunParallel` | 鉴权链路；迭代 7 第 0 项 `BenchmarkGetPost`、`BenchmarkCreateComment` 服务层基线（串行/并行、p50/p99/QPS/alloc/pool） | 性能相关改动 |
 | 冒烟 | `go test -tags smoke ./smoke`（需先起服务；遇 429 按 `Retry-After` 自动重试） / Postman | 端到端业务流 | 每轮结束 |
 
 ## 二、测试环境与数据库约定
@@ -576,6 +576,36 @@ head -c 1024 /tmp/sample-h264.mp4 > /tmp/truncated.mp4
 | 6 点赞分片（可选） | 同一用户并发重复点赞；并发点赞后 flush | 唯一约束幂等；计数不丢；分片 flush 正确 |
 
 顺序建议：先补 0 的基线，再做 1/3/4 的加固测试，然后 2、5；每个场景先写失败用例（竞态或泄漏）再改实现。
+
+### 迭代 7 基线（第 0 项：压测与观测基线）
+
+**已实现**：真实基线结果与边界见 [benchmarks/2026-12-15-iteration7-baseline.md](benchmarks/2026-12-15-iteration7-baseline.md)。以下命令均为按需执行，不进入 `make verify`、`make test` 或 CI。
+
+- 基准与辅助：
+  - `service/bench_helper_test.go`：`TestLatencyRecorderQuantiles`（延迟数组、p50/p99 最近秩、并行原子游标）；`reportLatencyMetrics`/`reportPoolStats`（`p50-ms`、`p99-ms`、`qps`、`pool-*`）。
+  - `service/post_bench_test.go`：`BenchmarkGetPost`（`serial`/`parallel`）、`TestGetPostBaselineConcurrent`。
+  - `service/comment_bench_test.go`：`BenchmarkCreateComment`（`serial`/`parallel`）、`TestCreateCommentBaselineConcurrent`。
+- 生命周期：`internal/app/build_test.go` 的 `TestDepsCloseNoGoroutineLeak` 在 `drainLogs` + `close` 后用 `goleak.VerifyNone(t)` 检查无残留 goroutine；保留 `TestDepsCloseStopsBackgroundGoroutines`。
+- 并发正确性（需 `TEST_DATABASE_URL` 指向独立测试库）：
+
+  ```bash
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+    go test -race -run 'TestGetPostBaselineConcurrent|TestCreateCommentBaselineConcurrent' -count=1 -v ./service
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+    go test -race -run TestDepsCloseNoGoroutineLeak -count=1 -v ./internal/app
+  ```
+
+- 基准与 pprof（脚本校验 `TEST_DATABASE_URL` 必须以 `_test` 结尾、拒绝回退 `DATABASE_URL`、输出脱敏 DSN；不调用 Docker/Compose）：
+
+  ```bash
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' make bench
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' make bench-profile PROFILE=cpu
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' make bench-profile PROFILE=heap TARGET=BenchmarkCreateComment
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' make bench-profile PROFILE=block
+  TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' make bench-profile PROFILE=mutex
+  ```
+
+  可用变量：`COUNT`（默认 3）、`BENCHTIME`（默认 1s）、`PROFILE=cpu|heap|block|mutex`（默认 cpu）、`TARGET=BenchmarkGetPost|BenchmarkCreateComment`（默认 BenchmarkGetPost）。基线日志写入 `tmp/bench/baseline-<timestamp>.log`；profile 与测试二进制写入 `tmp/bench/profiles/`，脚本结束后自动打印 `go tool pprof -top` 命令与摘要。Go 1.27 下 `-blockprofile`/`-mutexprofile` 默认将采样率设为 1（`go help testflag`），脚本不额外传采样率参数；详细边界见报告。
 
 ## 四、命名规范
 

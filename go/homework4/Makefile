@@ -1,10 +1,14 @@
-.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit check-matrix check-tests check-report verify mutation kafka-up kafka-topics worker outbox-relay mail-worker mailpit swagger observability-config
+.PHONY: migrate-up migrate-down migrate-version migrate-force db-drill seed-large test test-unit bench bench-profile check-matrix check-tests check-report verify mutation kafka-up kafka-topics worker outbox-relay mail-worker mailpit swagger observability-config
 
 N ?= 1
 V ?= 0
 ALL ?= 0
 TEST_FLAGS ?=
 TEST_LOG ?=
+COUNT ?= 3
+BENCHTIME ?= 1s
+PROFILE ?= cpu
+TARGET ?= BenchmarkGetPost
 
 migrate-up:
 	go run ./cmd/migrate up
@@ -36,6 +40,15 @@ test:
 # 不依赖数据库的单元测试入口
 test-unit:
 	go test -race -count=1 ./config ./pkg/...
+
+# 压测基线：只使用独立测试库 TEST_DATABASE_URL（库名需以 _test 结尾）。
+# 按需执行，不加入 verify/CI；产物写入被忽略的 tmp/bench/。
+bench:
+	TEST_DATABASE_URL="$(TEST_DATABASE_URL)" COUNT="$(COUNT)" BENCHTIME="$(BENCHTIME)" bash scripts/bench-baseline.sh
+
+# 按需 pprof 采样：PROFILE=cpu|heap|block|mutex，TARGET=BenchmarkGetPost|BenchmarkCreateComment。
+bench-profile:
+	TEST_DATABASE_URL="$(TEST_DATABASE_URL)" PROFILE="$(PROFILE)" TARGET="$(TARGET)" BENCHTIME="$(BENCHTIME)" bash scripts/bench-profile.sh
 
 # 测试矩阵门禁：默认只查暂存区，ALL=1 查所有活动变更。
 # 不并入 test，保持 Go 测试语义，避免未写矩阵时阻断 TDD。

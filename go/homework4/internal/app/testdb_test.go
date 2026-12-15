@@ -26,11 +26,6 @@ func testDSNWithSchema(t *testing.T, migrate bool) string {
 	if err != nil {
 		t.Fatalf("连接测试数据库失败: %v", err)
 	}
-	t.Cleanup(func() {
-		if sqlDB, err := admin.DB(); err == nil {
-			sqlDB.Close()
-		}
-	})
 
 	if err := admin.Exec("DROP SCHEMA IF EXISTS " + testSchema + " CASCADE").Error; err != nil {
 		t.Fatalf("清理测试 schema 失败: %v", err)
@@ -38,8 +33,23 @@ func testDSNWithSchema(t *testing.T, migrate bool) string {
 	if err := admin.Exec("CREATE SCHEMA " + testSchema).Error; err != nil {
 		t.Fatalf("创建测试 schema 失败: %v", err)
 	}
+	// 建完 schema 立刻关闭管理连接池，避免后台 connectionOpener goroutine
+	// 干扰 goleak 生命周期检查；清理时再开短连接 drop schema。
+	if sqlDB, err := admin.DB(); err == nil {
+		sqlDB.Close()
+	}
 	t.Cleanup(func() {
-		admin.Exec("DROP SCHEMA IF EXISTS " + testSchema + " CASCADE")
+		cleanup, err := db.New(dsn)
+		if err != nil {
+			t.Errorf("清理测试 schema 时连接测试库失败: %v", err)
+			return
+		}
+		if err := cleanup.Exec("DROP SCHEMA IF EXISTS " + testSchema + " CASCADE").Error; err != nil {
+			t.Errorf("清理测试 schema 失败: %v", err)
+		}
+		if sqlDB, err := cleanup.DB(); err == nil {
+			sqlDB.Close()
+		}
 	})
 
 	u, err := url.Parse(dsn)

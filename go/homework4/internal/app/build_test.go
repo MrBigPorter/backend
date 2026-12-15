@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"blog/config"
+
+	"go.uber.org/goleak"
 )
 
 func TestBuildWiresDependencies(t *testing.T) {
@@ -121,6 +123,39 @@ func TestDepsCloseStopsBackgroundGoroutines(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// TestDepsCloseNoGoroutineLeak 用 goleak 验证关闭后不残留应用后台 goroutine。
+// 覆盖限流器 cleanupLoop、日志队列 worker 与数据库连接池维护 goroutine。
+func TestDepsCloseNoGoroutineLeak(t *testing.T) {
+	dsn := testDSNWithSchema(t, true)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	cfg := &config.Config{
+		Env:                  "prod",
+		DatabaseURL:          dsn,
+		JWTSecret:            "test-secret",
+		RequestTimeout:       3 * time.Second,
+		LogQueueSize:         8,
+		RateLimitEnabled:     true,
+		RateLimitRPS:         1,
+		RateLimitBurst:       1,
+		RateLimitIdleSeconds: 60,
+	}
+
+	baseline := runtime.NumGoroutine()
+	d, err := build(cfg, log, slog.LevelInfo)
+	if err != nil {
+		t.Fatalf("build() error = %v", err)
+	}
+	if got := runtime.NumGoroutine(); got <= baseline {
+		t.Fatalf("build 后 goroutine 数未增加：baseline=%d now=%d，测试失去意义", baseline, got)
+	}
+
+	d.drainLogs(log)
+	d.close(log)
+
+	goleak.VerifyNone(t)
 }
 
 func TestBuildFailsWhenSchemaMissing(t *testing.T) {

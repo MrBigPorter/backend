@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -23,12 +24,14 @@ import (
 // 测试既可以通过嵌入的 *CommentService 调业务方法，也可以用 db 直接造数据。
 type commentTestEnv struct {
 	*CommentService
-	db *gorm.DB
+	db    *gorm.DB
+	sqlDB *sql.DB
 }
 
 // newTestCommentService 连接 blog_test，用正式迁移建表，清空数据。
 // 用 migrations.Up 而不是 AutoMigrate，才能拿到 comments.post_id 的 ON DELETE CASCADE。
-func newTestCommentService(t *testing.T) *commentTestEnv {
+// 接受 testing.TB 以便测试与基准共用。
+func newTestCommentService(t testing.TB) *commentTestEnv {
 	t.Helper()
 
 	dsn := os.Getenv("TEST_DATABASE_URL")
@@ -55,8 +58,25 @@ func newTestCommentService(t *testing.T) *commentTestEnv {
 		t.Fatalf("清理测试数据失败: %v", err)
 	}
 	t.Cleanup(func() {
-		conn.Exec("TRUNCATE TABLE outbox, comments, posts, users RESTART IDENTITY CASCADE")
-		sqlDB.Close()
+		if err := conn.Exec("TRUNCATE TABLE outbox, comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
+			// 部分故障用例会主动关闭 sqlDB 模拟数据库不可用；此时用短连接补做清理。
+			cleanupConn, openErr := db.New(dsn)
+			if openErr != nil {
+				t.Errorf("清理测试数据失败: %v；重连测试库失败: %v", err, openErr)
+			} else {
+				if err := cleanupConn.Exec("TRUNCATE TABLE outbox, comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
+					t.Errorf("重新连接后清理测试数据失败: %v", err)
+				}
+				if cleanupDB, dbErr := cleanupConn.DB(); dbErr != nil {
+					t.Errorf("获取清理连接池失败: %v", dbErr)
+				} else if err := cleanupDB.Close(); err != nil {
+					t.Errorf("关闭清理连接池失败: %v", err)
+				}
+			}
+		}
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("关闭测试库连接池失败: %v", err)
+		}
 	})
 
 	return &commentTestEnv{
@@ -64,12 +84,13 @@ func newTestCommentService(t *testing.T) *commentTestEnv {
 			repository.NewCommentRepository(conn),
 			repository.NewPostRepository(conn),
 		),
-		db: conn,
+		db:    conn,
+		sqlDB: sqlDB,
 	}
 }
 
 // mustCreateCommentUser 直接写库创建用户。
-func mustCreateCommentUser(t *testing.T, conn *gorm.DB, username string) *models.User {
+func mustCreateCommentUser(t testing.TB, conn *gorm.DB, username string) *models.User {
 	t.Helper()
 
 	user := models.User{
@@ -85,14 +106,14 @@ func mustCreateCommentUser(t *testing.T, conn *gorm.DB, username string) *models
 }
 
 // mustCreateCommentPost 直接写库创建文章。
-func mustCreateCommentPost(t *testing.T, conn *gorm.DB, userID uint, title string) *models.Post {
+func mustCreateCommentPost(t testing.TB, conn *gorm.DB, userID uint, title string) *models.Post {
 	t.Helper()
 
 	return mustCreateCommentPostWithStatus(t, conn, userID, title, models.PostStatusPublished)
 }
 
 // mustCreateCommentPostWithStatus 创建指定状态的文章，用于草稿/已发布两侧的用例。
-func mustCreateCommentPostWithStatus(t *testing.T, conn *gorm.DB, userID uint, title, status string) *models.Post {
+func mustCreateCommentPostWithStatus(t testing.TB, conn *gorm.DB, userID uint, title, status string) *models.Post {
 	t.Helper()
 
 	post := models.Post{
@@ -107,7 +128,7 @@ func mustCreateCommentPostWithStatus(t *testing.T, conn *gorm.DB, userID uint, t
 	return &post
 }
 
-func countCommentRows(t *testing.T, conn *gorm.DB) int64 {
+func countCommentRows(t testing.TB, conn *gorm.DB) int64 {
 	t.Helper()
 
 	var n int64
@@ -710,7 +731,7 @@ func TestCreateCommentPostGoneBeforeInsert(t *testing.T) {
 }
 
 // mustCreateComment 走 service 创建评论，失败直接终止测试。
-func mustCreateComment(t *testing.T, env *commentTestEnv, userID, postID uint, content string) *models.Comment {
+func mustCreateComment(t testing.TB, env *commentTestEnv, userID, postID uint, content string) *models.Comment {
 	t.Helper()
 
 	comment, err := env.Create(context.Background(), userID, postID, content)

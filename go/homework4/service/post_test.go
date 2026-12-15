@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"strings"
@@ -21,12 +22,13 @@ import (
 // 测试既可以通过嵌入的 *PostService 调业务方法，也可以用 db 直接造数据、注册 GORM 回调。
 type postTestEnv struct {
 	*PostService
-	db *gorm.DB
+	db    *gorm.DB
+	sqlDB *sql.DB
 }
 
 // newTestPostService 连接 blog_test、迁移、清空数据，返回可用的测试环境。
-// 没有设置 TEST_DATABASE_URL 时跳过测试。
-func newTestPostService(t *testing.T) *postTestEnv {
+// 没有设置 TEST_DATABASE_URL 时跳过测试；接受 testing.TB 以便测试与基准共用。
+func newTestPostService(t testing.TB) *postTestEnv {
 	t.Helper()
 
 	dsn := os.Getenv("TEST_DATABASE_URL")
@@ -53,18 +55,36 @@ func newTestPostService(t *testing.T) *postTestEnv {
 	sqlDB.SetMaxIdleConns(10)
 	// 每个用例一个连接池；只 TRUNCATE 不 Close 会让压测时连接数持续累积。
 	t.Cleanup(func() {
-		conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE")
-		sqlDB.Close()
+		if err := conn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
+			// 部分故障用例会主动关闭 sqlDB 模拟数据库不可用；此时用短连接补做清理。
+			cleanupConn, openErr := db.New(dsn)
+			if openErr != nil {
+				t.Errorf("清理测试数据失败: %v；重连测试库失败: %v", err, openErr)
+			} else {
+				if err := cleanupConn.Exec("TRUNCATE TABLE comments, posts, users RESTART IDENTITY CASCADE").Error; err != nil {
+					t.Errorf("重新连接后清理测试数据失败: %v", err)
+				}
+				if cleanupDB, dbErr := cleanupConn.DB(); dbErr != nil {
+					t.Errorf("获取清理连接池失败: %v", dbErr)
+				} else if err := cleanupDB.Close(); err != nil {
+					t.Errorf("关闭清理连接池失败: %v", err)
+				}
+			}
+		}
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("关闭测试库连接池失败: %v", err)
+		}
 	})
 
 	return &postTestEnv{
 		PostService: NewPostService(repository.NewPostRepository(conn)),
 		db:          conn,
+		sqlDB:       sqlDB,
 	}
 }
 
 // mustCreateUser 直接写库创建用户，省去走注册流程。
-func mustCreateUser(t *testing.T, env *postTestEnv, username string) *models.User {
+func mustCreateUser(t testing.TB, env *postTestEnv, username string) *models.User {
 	t.Helper()
 
 	user := models.User{
@@ -85,7 +105,7 @@ func strPtr(s string) *string {
 
 // mustCreatePost 走 Create 创建文章并置为已发布，失败直接终止测试。
 // 迭代 2 的公开读路径只返回 published；草稿夹具在 3.3 单独加。
-func mustCreatePost(t *testing.T, env *postTestEnv, userID uint, title, content string) *models.Post {
+func mustCreatePost(t testing.TB, env *postTestEnv, userID uint, title, content string) *models.Post {
 	t.Helper()
 
 	post, err := env.Create(context.Background(), userID, title, content, nil)
@@ -101,7 +121,7 @@ func mustCreatePost(t *testing.T, env *postTestEnv, userID uint, title, content 
 }
 
 // mustCreateDraftPost 走 Create 创建草稿（库默认值），失败直接终止测试。
-func mustCreateDraftPost(t *testing.T, env *postTestEnv, userID uint, title, content string) *models.Post {
+func mustCreateDraftPost(t testing.TB, env *postTestEnv, userID uint, title, content string) *models.Post {
 	t.Helper()
 
 	post, err := env.Create(context.Background(), userID, title, content, nil)
