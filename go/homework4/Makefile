@@ -97,3 +97,21 @@ swagger:
 # 观测配置静态校验：根/deploy compose、端口、告警规则、保留期与数据源。不启动容器。
 observability-config:
 	bash scripts/check-observability-config.sh
+
+# 日志缓冲演练栈静态校验：解析 deploy/log-pipeline compose/Vector/Kafka/Loki/Grafana 配置，不启动容器。
+log-pipeline-config:
+	bash scripts/check-log-pipeline-config.sh
+
+# 日志缓冲演练配置负例：只改临时副本，验证静态校验能拦截错误配置。
+log-pipeline-test-config:
+	bash scripts/test-log-pipeline-config.sh
+
+# 日志缓冲演练脚本自测：生成器与离线校验脚本逻辑。
+log-pipeline-test-scripts:
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest deploy/log-pipeline/generator/test_generate_logs.py -v
+	PYTHONDONTWRITEBYTECODE=1 python3 scripts/log-pipeline/test_verify_offline.py -v
+
+# 隔离日志缓冲演练（D0–D5）；STAGE=d0..d5 或留空跑全流程。
+# 只操作 Compose 项目 blog-log-pipeline，不自动清理或删除共享资源。
+log-pipeline-drill:
+	bash scripts/log-pipeline/run_drill.sh $(STAGE)

@@ -106,7 +106,7 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 | 异步与上下文 | 2 | service 接收 `context.Context`，SQL 日志带 `request_id`；异步日志队列与满队列策略 | 慢请求可同时看到 HTTP、SQL 日志；队列满可观测 |
 | 采集、存储与告警 | 6（已完成，`add-log-alerting`） | Docker API → Alloy → Loki（单机 filesystem，保留 7 天）→ Grafana LogQL；Prometheus 抓取 9091 `/metrics`，Prometheus/Loki ruler 告警经 Alertmanager 邮件通知 | 应用无需改代码即可集中查询；5xx 比例、panic、日志断流有告警 |
 | 运行时可观测标准 | 6d（已实现，`add-worker-observability`） | 为 worker/Kafka/邮件链路落地标准：共享 `internal/metrics` server 生命周期与 `internal/workerobs` 指标/心跳/积压采样、结构化日志 `blog_logs=<service>` 通用采集、独立 `kafka_exporter` 消费 lag、worker/Kafka 告警、worker 看板、runbook 与隔离演练；不改顺序/重试语义 | 已实现：api/relay/transcode-worker/mail-worker `/metrics` 可抓，outbox/mail/transcode 积压与 Kafka lag 可见，13 条告警 + 抑制 + 两看板 + 10 个处置小节，配置静态检查/负例与隔离演练记录完成；新 worker 按 architecture 接入清单接入；先于迭代 7 日志缓冲演练落地 |
-| 高吞吐缓冲 | 7（`add-log-pipeline`） | 应用只写 stdout → Vector → Kafka（`key=request_id` 保序）→ collector/Loki；观察积压与恢复 | 见下方「迭代 7 演练」 |
+| 高吞吐缓冲 | 7（`add-log-pipeline`） | 应用只写 stdout → Vector → Kafka（`key=request_id` 保序）→ collector/Loki；观察积压与恢复 | 已实现并完成隔离演练（2026-12-15）：D0–D5 全通过，20,000 条批次/故障恢复/`acks=0/1/all` 对比/查询/保留清理均有真实记录；见 [`deploy/log-pipeline/README.md`](../deploy/log-pipeline/README.md) 与 [`docs/drills/2026-12-15-log-pipeline.md`](drills/2026-12-15-log-pipeline.md) |
 
 企业环境里常见的选择：小规模直接 Docker 日志驱动 + Alloy/Vector 推 Loki；规模大或下游易抖动时在中间加 Kafka 做缓冲和削峰，Loki 只负责存储与查询。NATS/JetStream 是更轻的备选，功能近似但生态与运维经验不如 Kafka 普遍。
 
@@ -114,14 +114,16 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 
 目标是在本机把「高并发下日志不丢、可回放」跑通，不做生产级集群。日志缓冲独立为一个 change：应用不引入 Kafka producer，只写 stdout，由 Vector/Alloy 采集后写入 Kafka。
 
+- **实施与演练状态（2026-12-15）**：已完成实现与 D0–D5 隔离演练，配置/脚本见 `deploy/log-pipeline/README.md`、`scripts/log-pipeline/`，真实输出与排障记录见 `docs/drills/2026-12-15-log-pipeline.md`；OpenSpec 变更 `add-log-pipeline`（`log-buffering` capability）待用户确认后提交与归档。关键取舍：使用 `deploy/log-pipeline/` 独立 Compose 项目/网络/卷/回环端口，不改共享观测栈；用确定性生成器输出 application JSON stdout 与控制样本；Vector 拆为 shipper（Docker 日志→Kafka，`request_id` key）与 consumer（Kafka→Loki，Loki 确认后提交 offset）；单节点 RF=1 下的 `acks=all` 不等同于多副本高可用，演练已如实记录边界。
 - **拓扑**：单节点 KRaft（无 ZooKeeper），应用 → topic `app-logs` → Vector consumer → Loki → Grafana。
-- **资源约束**：本机 M3/16GB、磁盘约 31GB 可用。Docker Desktop 当前 4GB 内存，演练前调到 6GB；Kafka 设 `KAFKA_HEAP_OPTS=-Xmx512m -Xms256m`，整套（Kafka + Vector + Loki + Grafana）约 2.5–3GB。
-- **保留策略**：topic `retention.ms=1h`、`retention.bytes=1GB`；Loki 保留 24–48h；演练结束 `docker compose down -v` 清理卷。
+- **实测结果**：Colima 4 CPU / 8GiB；20,000 条批次积压/恢复、Loki 停机、强杀消费者与 shipper 缓冲均无丢失；`acks=0/1/all` 三轮均 60,000/60,000（中位数约 6.2k–6.3k records/s）；broker 非优雅停机三组均 20,000/20,000；Grafana trace `seq=[1,2,3,4]`，Loki labels 仅 `job`/`service`；短 TTL 23s 过期；清理后共享容器/卷基线无变化。
+- **保留策略**：topic `retention.ms=1h`、`retention.bytes=1GB`、`segment.bytes=128MB`；Loki 保留 24h；演练结束 `docker compose -p blog-log-pipeline ... down -v --remove-orphans` 清理项目卷。
 - **演练项**：
   1. 生产者用 `request_id` 作消息 key，验证同一请求日志落在同一分区、消费端顺序一致。
   2. 关掉 Vector，用压测产生积压，观察 consumer lag；恢复后确认积压追平、无丢失。
   3. 对比 `acks=0/1/all` 下的吞吐与模拟 broker 故障时的丢失情况。
   4. Vector 从 Kafka 读出后写 Loki，用 `{job="blog"} | json | request_id="trace-123"` 还原一次请求链路。
+- **已记录边界**：`docker_logs` 无 checkpoint（shipper 停机窗口不补采）、不处理时间戳回退（Lima/Colima 时钟回退属环境异常，演练时临时停 VM `systemd-timesyncd` 后已恢复）、容器退出重复末行由 shipper `dedupe` 抑制；至少一次语义允许极端窗口重复；单节点 RF=1 不能证明多副本高可用。
 - **不在本轮做**：多副本、跨机房、日志加密与脱敏流水线、长期归档。
 
 ## 迭代 7 — 并发与高负载（迭代 0–6 完成后）

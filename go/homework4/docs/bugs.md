@@ -24,6 +24,50 @@
 - **关联**：测试文件、提交或 OpenSpec 变更。
 ```
 
+## 2026-12-15 Vector `docker_logs` 在容器退出时重复上报最后一行
+
+- **现象**：D1 夹具校验失败：
+
+  ```text
+  verify_kafka[d1-fixture] FAIL: 请求 control-unknown-service seq 顺序/完整性不符: got [1, 1], want [1]
+  ```
+
+  topic 中该控制样本出现两条完全相同的记录，`timestamp` 也精确相同（`2026-12-15T07:16:09.949207Z`）。原始 `docker logs -f` 只输出一行；用带 `log_pipeline=drill` 标签的探测容器向 Vector console sink 验证：打印 1 行，Vector 收到 2 条完全相同的事件，发生在 `Stopped watching for container logs` 附近。
+
+- **影响**：每个演练/业务容器退出、Vector 停止监听时，最后一行日志会被重复生产到 Kafka；靠“条数精确一致”的校验会失败，下游若不做幂等会看到重复日志。与 Kafka 重试、至少一次重放不是同一个重复来源。
+- **原因**：Vector 0.64.0 `docker_logs` source 在容器停止监听时的生命周期行为：退出前已读出最后一行，停止时又重放/重新读取一次尾行；不是 Docker 日志本身重复，也不是 Kafka sink 重复。
+- **解法**（已实现，四份 `deploy/log-pipeline/vector-shipper*.yaml`）：在 `docker_logs` 与 `parse` 之间加入 `dedupe` transform，严格按原始事件全字段匹配（`container_id`、`stream`、`message`、`timestamp`），`cache.num_events: 10000`、`time_settings.max_age_ms: 60000`，再把 `parse.inputs` 改为 `[dedupe]`。不同真实日志时间戳不同，不会误删；只抑制采集源的退出重复，不替代下游幂等。
+
+  ```yaml
+  transforms:
+    dedupe:
+      type: dedupe
+      inputs: [docker_logs]
+      fields:
+        match: [container_id, stream, message, timestamp]
+      cache:
+        num_events: 10000
+      time_settings:
+        max_age_ms: 60000
+    parse:
+      type: remap
+      inputs: [dedupe]
+  ```
+
+- **怎么提前发现**：D1 按 manifest 断言每个 `request_id` 的 `seq` 完整且无重复，重复记录会立即暴露；复跑 D1–D3 均 `duplicates=0`。`vector validate` 验证四份配置，Docker raw logs 与 Vector 探测对比确认根因。
+- **新增检查**：`scripts/check-log-pipeline-config.sh` 静态检查 `dedupe` 类型、输入为 `docker_logs`、匹配字段集合完整、缓存配置为正数；`scripts/test-log-pipeline-config.sh` 新增 `missing_dedupe` 负例（只匹配 `message` 时非零退出）。
+- **关联**：`deploy/log-pipeline/vector-shipper*.yaml`、`deploy/log-pipeline/README.md`、`openspec/changes/add-log-pipeline/design.md`、`docs/drills/2026-12-15-log-pipeline.md`、任务 1.3/2.1。
+
+## 2026-12-15 Lima/Colima guest 时钟回退导致 `docker_logs` 静默丢弃约 0.1s 日志块
+
+- **现象**：D3 吞吐校验间歇性少约 2080 条（约 0.1s 连续日志块），生成器 manifest 与实际 topic 条数不一致；Docker/Docker socket 自身跟随读取正常，`vector validate` 无配置错误。同一次 A/B 复跑时丢失位置与时间对应。
+- **影响**：演练数据出现“看似管道丢日志”，但实际是采集源时间戳异常；在真实 Docker 环境中如果宿主机/VM 时钟被硬跳回退，Vector `docker_logs` 可能静默跳过一段日志，造成不可见的数据缺口。
+- **原因**：Lima hostagent 每 10s 检查 guest 与 host 时钟漂移，超过 100ms 会用 `unix.Settimeofday` 把 guest 时钟硬跳到 host 时间（可能回退）。本机 macOS host 与 NTP 偏差约 +113ms，而 guest 内 `systemd-timesyncd` 跟 NTP 走，导致 hostagent 周期性把 guest 往回跳约 100–125ms；`/Users/porter/.colima/_lima/colima/ha.stderr.log` 有对应 `guest clock adjusted (was ...ms off)`。Docker json-file 时间戳随之非单调，Vector 0.64.0 `docker_logs` 按事件时间戳递增处理，丢弃时间戳早于上一条的记录。
+- **解法**：确认根因并取得用户明确同意后，演练期间临时在 Colima VM 内停止 `systemd-timesyncd`（`colima ssh -- sudo systemctl stop systemd-timesyncd`），演练完成后恢复 `start` 并确认 `active`、`System clock synchronized: yes`；演练脚本不自动改 VM 时钟。文档将“时钟稳定”列为演练前置条件，并明确时间戳回退属于采集源环境异常，不纳入管道“不丢”承诺。
+- **怎么提前发现**：宿主机/guest 时钟漂移检查（ha.stderr.log 是否频繁 `guest clock adjusted`）与 D3 manifest 精确条数比对；出现成块、约 0.1s 的缺失且 Docker 原始日志存在时优先怀疑时钟回退。
+- **新增检查**：无自动化测试（依赖共享 VM 时钟环境）；新增 `deploy/log-pipeline/README.md` 前置条件与 `openspec/changes/add-log-pipeline/design.md` 限制记录，演练报告记录根因与恢复验证。
+- **关联**：`deploy/log-pipeline/README.md`、`openspec/changes/add-log-pipeline/design.md`、`docs/drills/2026-12-15-log-pipeline.md`、任务 4.4/4.6。
+
 ## 2026-12-13 GORM 日志脱敏只对占位符生效，`Raw().Scan` 把邮箱和 bcrypt 明文写进日志
 
 - **现象**：开发环境 info 级别的 GORM 日志里出现完整收件邮箱和密码哈希：

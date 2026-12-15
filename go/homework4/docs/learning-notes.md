@@ -1,4 +1,4 @@
-# 迭代 2–4.5 基础设施学习笔记
+# 迭代 2–7 基础设施学习笔记
 
 每个任务三行：**解决什么 / 怎么做 / 被问到怎么讲**。照着复习，不用重看代码。
 
@@ -169,3 +169,32 @@ Alloy 读容器日志（blog_logs=<service>）──► Loki
   8. **Go 并发与生命周期**：HTTP `Serve` 阻塞所以放 goroutine，`StartServer` 同步 `Listen` 让端口错误能立即返回；退出用 `ctx` + `WaitGroup`，defer 后进先出（先用 shutdown 停循环/关指标 server，再关 DB）；`serveErr` 的 mutex 是给公开 `ServeErr()` 的防御性保护（现有测试都只在 Shutdown 后读）；真正必须锁的是多 goroutine 共享读写（如 `inflightN`）；`go test -race` 可抓 data race。
   9. **排查与恢复套路**：看 `up`/心跳 → 看积压与最老年龄 → 看 Kafka lag → 看 `worker_loop_errors_total`/日志 → 查 DLQ 与重试 → 重启/退避恢复后验证计数回落、lag=0、告警 resolved。
 - **代码锚点**：`internal/metrics/server.go`、`internal/metrics/register.go`、`internal/workerobs/{runtime,metrics,heartbeat,sampler,backlog}.go`、三个 `cmd/*/main.go` 与 `worker.go`、`deploy/observability/`、`scripts/check-observability-config.sh`；文档见 [observability.md](observability.md)、[observability-flow.md](observability-flow.md)、[runbook.md](runbook.md)、演练记录 [drills/2026-12-15-worker-observability.md](drills/2026-12-15-worker-observability.md)。
+
+## 7 日志缓冲演练（`add-log-pipeline`）
+
+- **解决什么**：应用仍只写 stdout，但日志不直接进 Loki，而是在中间加 Kafka 缓冲，验证高并发、下游故障和进程被杀时日志不丢、同请求日志可保序、可回放。
+- **怎么做**：独立 Compose 项目 `blog-log-pipeline`（不碰共享栈）：
+  1. `log-generator` 只打印 JSON/控制样本到 stdout，写 manifest 记录期望 `batch_id`/`request_id`/`seq`；
+  2. `vector-shipper` 用 `docker_logs` 按 `log_pipeline=drill` 采集，`dedupe` 去容器退出重复末行，合法 `request_id` 做 Kafka key，非 JSON 包装 `parse_error` 不丢，Kafka sink 带确认与磁盘 buffer；
+  3. Kafka 单节点 KRaft，topic `app-logs` 3 分区、RF=1、`min.insync.replicas=1`、`retention.ms=1h`、`retention.bytes=1GB`、`segment.bytes=128MB`；
+  4. `vector-consumer` 固定消费组读 Kafka 写 Loki，端到端 ack 保证 **Loki 确认后才提交 offset**；Loki 只加低基数标签 `job`/`service`，关闭 `discover_service_name` 与 `shard_streams`；Grafana 只配一个 Loki 数据源；
+  5. `scripts/log-pipeline/run_drill.sh` 串 D0–D5，校验脚本按 manifest 对比 Kafka/Loki 的缺失、重复、分区与 `seq` 顺序；结束显式 `down -v --remove-orphans` 并核对共享基线。
+- **被问到怎么讲**：
+  1. **为什么加 Kafka**：削峰缓冲、下游故障时先排队、支持回放；小规模直接 Alloy/Vector 写 Loki 也可以。代价是组件多、得处理重复与分区顺序。
+  2. **为什么 `request_id` 做 key**：同 key 同分区，单请求内有序；跨请求/跨分区不保证全局顺序；缺失/非法 key 不设 key 但不丢日志。
+  3. **offset 什么时候提交**：Loki 写入成功之后。Kafka source + Loki sink 开启端到端 acknowledgements，避免“先提交 offset 再写 Loki 失败”造成丢失。
+  4. **至少一次**：保证尽量不丢，但崩溃重放可能重复。D2 强杀实测重复 0 条，不代表永远不重复；查询端要能容忍重复或做幂等。
+  5. **`acks=0/1/all`**：0 不等、1 等 leader、all 等 ISR。本演练单 broker/RF=1，`all` 与 `1` 持久性近似，不能宣称多副本高可用；实测三者吞吐同一量级（中位数约 6.2k–6.3k records/s），broker 非优雅停机三组均 20000/20000。
+  6. **`docker_logs` 的坑**：没有 checkpoint，shipper 停机窗口新日志不补采；不处理时间戳回退；容器退出会重复上报最后一行（原始 Docker 无重复），用 `dedupe` 按原始四字段在 60s/1 万事件窗口去重。
+  7. **怎么验不丢**：manifest 给期望值；导出 Kafka key/partition/value 验证同请求单分区和 `seq` 顺序；Loki 分页拉全量对比缺失/重复，覆盖正常、积压、停 Loki、强杀、broker 停机和短 TTL 过期。
+  8. **Loki 标签为什么不能放 `request_id`**：高基数会生成大量 stream/index；放 JSON 正文用 `{job="blog"} | json | request_id="trace-123"` 查，labels 只能有低基数 `job`/`service`。
+
+数据流：
+
+```text
+应用/生成器 stdout ──► Docker 日志 ──► Vector shipper ──key=request_id──► Kafka app-logs
+                                                                              │
+Grafana ◄── Loki ◄── Vector consumer（Loki 2xx 后才提交 offset）◄────────────┘
+```
+
+代码与文档锚点：`deploy/log-pipeline/`（compose、Vector 四份 acks 配置、Loki、Grafana、生成器）、`scripts/log-pipeline/`、`scripts/check-log-pipeline-config.sh`、`scripts/test-log-pipeline-config.sh`、`Makefile` 的 `log-pipeline-*` 入口；说明见 [deploy/log-pipeline/README.md](../deploy/log-pipeline/README.md)，真实演练与排障见 [drills/2026-12-15-log-pipeline.md](drills/2026-12-15-log-pipeline.md)，踩坑记录见 [bugs.md](bugs.md)。

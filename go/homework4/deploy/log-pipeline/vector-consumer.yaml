@@ -1,0 +1,54 @@
+data_dir: /var/lib/vector
+sources:
+  kafka:
+    type: kafka
+    bootstrap_servers: kafka:9092
+    topics: [app-logs]
+    group_id: blog-log-pipeline
+    auto_offset_reset: earliest
+    commit_interval_ms: 500
+    session_timeout_ms: 10000
+    drain_timeout_ms: 5000
+    key_field: ""
+    topic_key: ""
+    partition_key: ""
+    offset_key: ""
+    headers_key: ""
+    framing:
+      method: bytes
+    decoding:
+      codec: json
+transforms:
+  prep:
+    type: remap
+    inputs: [kafka]
+    source: |
+      del(.source_type)
+      svc = to_string(.service) ?? "unknown"
+      if includes(["api", "worker", "synthetic"], svc) {
+        .service = svc
+      } else {
+        .service = "unknown"
+      }
+sinks:
+  loki:
+    type: loki
+    inputs: [prep]
+    endpoint: http://loki:3100
+    encoding:
+      codec: json
+    remove_label_fields: true
+    labels:
+      job: "blog"
+      service: "{{ service }}"
+    acknowledgements:
+      enabled: true
+    request:
+      retry_attempts: 100
+    batch:
+      max_events: 100
+      timeout_secs: 1
+    buffer:
+      type: memory
+      max_events: 500
+      when_full: block

@@ -1,0 +1,99 @@
+data_dir: /var/lib/vector
+sources:
+  docker_logs:
+    type: docker_logs
+    docker_host: /var/run/docker.sock
+    include_labels:
+      - log_pipeline=drill
+    exclude_containers:
+      - blog-log-pipeline-vector-shipper
+      - blog-log-pipeline-noise
+transforms:
+  dedupe:
+    type: dedupe
+    inputs: [docker_logs]
+    fields:
+      match:
+        - container_id
+        - stream
+        - message
+        - timestamp
+    cache:
+      num_events: 10000
+    time_settings:
+      max_age_ms: 60000
+  parse:
+    type: remap
+    inputs: [dedupe]
+    source: |
+      ts_fallback = now()
+      parsed, err = parse_json(.message)
+      if err == null && is_object(parsed) {
+        . = parsed
+      } else {
+        orig = .message
+        . = {
+          "message": orig,
+          "parse_error": true,
+          "level": "WARN",
+          "service": "synthetic",
+          "time": to_string(ts_fallback)
+        }
+      }
+      if !exists(.service) {
+        comp = to_string(.component) ?? ""
+        if includes(["api", "worker"], comp) {
+          .service = comp
+        } else {
+          .service = "unknown"
+        }
+      } else {
+        svc = to_string(.service) ?? ""
+        if includes(["api", "worker", "synthetic"], svc) {
+          .service = svc
+        } else {
+          .service = "unknown"
+        }
+      }
+      app_ts, ts_err = parse_timestamp(to_string(.time) ?? "", "%+")
+      if ts_err == null && app_ts != null {
+        .timestamp = app_ts
+      } else {
+        .timestamp = ts_fallback
+        .timestamp_fallback = true
+      }
+      id_raw = .request_id
+      is_valid = false
+      if is_string(id_raw) {
+        is_valid = match(string!(id_raw), r'^[A-Za-z0-9._-]{1,64}$')
+      }
+      if is_valid {
+        .request_id = string!(id_raw)
+      } else {
+        if exists(.request_id) {
+          .request_id_raw = .request_id
+          del(.request_id)
+        }
+        .request_id_invalid = true
+      }
+sinks:
+  kafka:
+    type: kafka
+    inputs: [parse]
+    bootstrap_servers: kafka:9092
+    topic: app-logs
+    key_field: .request_id
+    encoding:
+      codec: json
+    acknowledgements:
+      enabled: true
+    librdkafka_options:
+      acks: "1"
+      enable.idempotence: "false"
+    batch:
+      max_events: 100
+      timeout_secs: 0.5
+    buffer:
+      type: disk
+      max_size: 268435488
+      when_full: block
