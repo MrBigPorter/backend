@@ -2,7 +2,7 @@
 
 # 一个 build 阶段产出全部静态二进制；
 # api/relay/worker 各用一个运行阶段，互不携带对方的依赖。
-FROM golang:1.27-alpine AS build
+FROM golang:1.27.5-alpine AS build
 WORKDIR /src
 
 # 先只拷依赖清单，go mod download 的层可以缓存。

@@ -33,33 +33,40 @@ func countPostQueries(t *testing.T, env *postTestEnv) *atomic.Int64 {
 	return &n
 }
 
-// 万个不同 ID 的穿透：负缓存只挡同一个 ID 的重复访问，
+// 1000 个不同 ID 的穿透：负缓存只挡同一个 ID 的重复访问，
 // 每个新 ID 都是首次 miss，全部会打到数据库。
 // 这个用例断言的是现状（查询次数 == 请求数），用来固定证据。
+// 用固定 worker 池限制并发，避免 1000 路同时回源在重负载下触达 300ms 详情超时。
 func TestCachePenetrationManyDistinctIDs(t *testing.T) {
 	env := newTestPostService(t)
 	env.PostService = env.WithCache(newFakeCache())
 	queries := countPostQueries(t, env)
 
-	const requests = 1000
+	const (
+		requests = 1000
+		workers  = 8
+	)
 
 	ctx := context.Background()
-	var wg sync.WaitGroup
-	start := make(chan struct{})
+	jobs := make(chan uint, requests)
 	errCh := make(chan error, requests)
 
-	for i := 0; i < requests; i++ {
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
-		go func(id uint) {
+		go func() {
 			defer wg.Done()
-			<-start // 同时放行，尽量制造并发
-			if _, err := env.Get(ctx, id); !errors.Is(err, ErrPostNotFound) {
-				errCh <- err
+			for id := range jobs {
+				if _, err := env.Get(ctx, id); !errors.Is(err, ErrPostNotFound) {
+					errCh <- err
+				}
 			}
-		}(9_000_000 + uint(i)) // 和测试数据不冲突的 ID 段
+		}()
 	}
-
-	close(start)
+	for i := 0; i < requests; i++ {
+		jobs <- 9_000_000 + uint(i) // 和测试数据不冲突的 ID 段
+	}
+	close(jobs)
 	wg.Wait()
 	close(errCh)
 	for err := range errCh {

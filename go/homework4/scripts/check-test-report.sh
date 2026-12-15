@@ -27,7 +27,7 @@ if [ -z "$REPORT" ] || [ ! -f "$REPORT" ] || [ -z "$LOG" ] || [ ! -f "$LOG" ]; t
 	exit 2
 fi
 
-tmp="$(mktemp -t h4-report-stats)"
+tmp="$(mktemp "${TMPDIR:-/tmp}/h4-report-stats.XXXXXX")"
 trap 'rm -f "$tmp"' EXIT
 "$ROOT/scripts/test-report-stats.sh" "$LOG" >"$tmp"
 

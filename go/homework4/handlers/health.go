@@ -22,7 +22,7 @@ func (h *HealthHandler) HealthRoutes(r *gin.Engine) {
 	r.GET("/healthz", h.Health) // 根路径，不在 /api/v1
 }
 
-// healthResponse 是 GET /healthz 的 data，仅用于文档展示。
+// healthResponse 是 GET /healthz 的 data，也用于 Swagger 文档展示。
 type healthResponse struct {
 	Status string `json:"status" example:"ok"` // 固定为 ok
 }
@@ -47,6 +47,6 @@ func (h *HealthHandler) Health(c *gin.Context) {
 		response.Unavailable(c, "服务器不可用")
 		return
 	}
-	response.Ok(c, gin.H{"status": "ok"})
+	response.Ok(c, healthResponse{Status: "ok"})
 
 }

@@ -175,7 +175,7 @@ func TestSampleMailBacklogBoundaries(t *testing.T) {
 		t.Helper()
 		var locked any
 		if lockedAgo != nil {
-			locked = fmt.Sprintf("%s", time.Now().Add(-*lockedAgo).Format(time.RFC3339Nano))
+			locked = time.Now().Add(-*lockedAgo).Format(time.RFC3339Nano)
 		}
 		_, err := db.Exec(`
 			INSERT INTO notification_deliveries

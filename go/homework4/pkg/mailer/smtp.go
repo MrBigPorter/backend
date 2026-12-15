@@ -98,25 +98,27 @@ func (m *smtpMailer) Send(ctx context.Context, msg Message) error {
 	if m.opts.TLSMode == TLSModeTLS {
 		tlsConn := tls.Client(conn, &tls.Config{ServerName: m.opts.Host})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			conn.Close()
+			_ = conn.Close()
 			return fmt.Errorf("TLS 握手 %s: %w", addr, err)
 		}
 		conn = tlsConn
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	// 超时和取消都要能打断阻塞读写：deadline 管超时，AfterFunc 管停机。
 	if deadline, ok := ctx.Deadline(); ok {
-		conn.SetDeadline(deadline)
+		if err := conn.SetDeadline(deadline); err != nil {
+			return fmt.Errorf("设置 SMTP 超时 %s: %w", addr, err)
+		}
 	}
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 
 	client, err := smtp.NewClient(conn, m.opts.Host)
 	if err != nil {
 		return fmt.Errorf("SMTP 握手: %w", err)
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	if m.opts.TLSMode == TLSModeStartTLS {
 		if ok, _ := client.Extension("STARTTLS"); !ok {

@@ -52,7 +52,6 @@ type fakeRepo struct {
 
 	failErr error
 	fails   []failCall
-	retried bool
 
 	staleResult repository.NotificationStaleResult
 	staleErr    error

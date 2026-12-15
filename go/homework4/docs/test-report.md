@@ -1,35 +1,35 @@
 # 博客后端测试报告（2026-12-14 至 2026-12-15 全量运行）
 
-本报告只记录下面这一次全量自动化运行，所有结果都来自本次执行留下的日志；复现命令见第 7 节。迭代 6a 的手工冒烟与新增用例见第 18 节，迭代 6b 指标用例见第 20 节，迭代 6c 发布升级/回滚演练见第 21 节，迭代 6d worker/消息链路可观测实现与演练见第 22 节及 `docs/drills/2026-12-15-worker-observability.md`。
+本报告只记录下面这一次全量自动化运行，所有结果都来自本次执行留下的日志；复现命令见第 7 节。迭代 6a 的手工冒烟与新增用例见第 18 节，迭代 6b 指标用例见第 20 节，迭代 6c 发布升级/回滚演练见第 21 节，迭代 6d worker/消息链路可观测实现与演练见第 22 节及 `docs/drills/2026-12-15-worker-observability.md`；迭代 7 第 0–5 项（限流器上限与竞态测试、详情并发聚合、缓存击穿与回填一致性、进程内有界异步事件队列、文章点赞分片计数、压测基线）新增验收用例见第 23 节。
 
 ## 1. 运行信息
 
 | 项 | 值 |
 |---|---|
-| 运行时间 | 2026-12-15 01:04 至 01:08（本机日志时间） |
-| 代码基线 | `d3fe513` + 本次工作区改动（迭代 6d `add-worker-observability`：共享指标/worker 观测库、worker 接入、可观测配置/告警/看板/runbook/演练；无新增迁移，迁移仍为 10） |
+| 运行时间 | 2026-12-15 23:36 至 23:40（本机日志时间） |
+| 代码基线 | `043f53d` + 本次工作区改动（迭代 7 验收 + CI 修复：Go 1.27.5、`golang.org/x/net v0.64.0`、lint 修复、测试稳定性修复；迁移版本 11） |
 | 操作系统 | macOS 26.7.2（arm64） |
-| Go | 1.27.4 |
-| 数据库 | PostgreSQL 18.7，宿主端口 5433 |
-| 测试库 | `blog_test`，迁移版本 10；不使用开发库 `blog` |
-| 全量命令 | `TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' go test -race -count=1 -v ./...` |
+| Go | 1.27.5 |
+| 数据库 | PostgreSQL 18.7，隔离临时容器宿主端口 55443（仅本次验证用，不触碰共享库） |
+| 测试库 | `blog_test`，迁移版本 11；不使用开发库 `blog` |
+| 全量命令 | `TEST_DATABASE_URL='postgres://blog:blog@localhost:55443/blog_test?sslmode=disable' DATABASE_URL='postgres://blog:blog@localhost:55443/blog_test?sslmode=disable' make test TEST_FLAGS=-v`（等价于 `go test -race -count=1 -v ./...`） |
 | 冒烟命令 | 手工 curl（开发配置，见 §18.2）；发布升级/回滚演练见 `docs/drills/2026-12-14-release-upgrade-rollback.md`；6d worker 观测演练见 `docs/drills/2026-12-15-worker-observability.md`；自动化 smoke 见 §4.13 |
-| 全量日志 | `/tmp/h4-6d-full.log`（不提交） |
+| 全量日志 | `/tmp/hw4-ci-fix.log`（不提交） |
 | 冒烟日志 | `/tmp/h4-6a-smoke.log` 与 `/tmp/h4-6a-app.log`（历史 6a 手工冒烟，不提交）；6c/6d 演练输出摘要见各自演练记录 |
 
 第 2–4 节只使用全量与冒烟日志作为执行证据。没有日志支撑的手工操作不写成 PASS。第 8 节的补充实测另有日志，逐项列在对应小节。
 
 ## 2. 结果总览
 
-下面的统计块由 `./scripts/test-report-stats.sh /tmp/h4-6d-full.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
+下面的统计块由 `./scripts/test-report-stats.sh /tmp/hw4-ci-fix.log` 生成；`make check-report TEST_LOG=<log>` 会逐字核对，不要手工改数字。
 
 <!-- stats:begin -->
 | 口径 | 数量 |
 |---|---:|
-| 顶层测试 | 790 |
-| 子测试 | 964 |
-| 合计 RUN | 1754 |
-| PASS | 1735 |
+| 顶层测试 | 859 |
+| 子测试 | 998 |
+| 合计 RUN | 1857 |
+| PASS | 1838 |
 | FAIL | 0 |
 | SKIP | 0 |
 
@@ -43,16 +43,17 @@
 | `blog/config` | 30 | ok |
 | `blog/db` | 11 | ok |
 | `blog/docs/swagger` | 0 | no test files |
-| `blog/handlers` | 157 | ok |
-| `blog/internal/app` | 31 | ok |
-| `blog/internal/metrics` | 9 | ok |
+| `blog/handlers` | 161 | ok |
+| `blog/internal/app` | 34 | ok |
+| `blog/internal/metrics` | 10 | ok |
 | `blog/internal/workerobs` | 24 | ok |
-| `blog/middleware` | 46 | ok |
-| `blog/migrations` | 12 | ok |
+| `blog/middleware` | 50 | ok |
+| `blog/migrations` | 15 | ok |
 | `blog/models` | 9 | ok |
 | `blog/pkg/bloom` | 4 | ok |
 | `blog/pkg/cache` | 3 | ok |
-| `blog/pkg/counter` | 8 | ok |
+| `blog/pkg/counter` | 9 | ok |
+| `blog/pkg/eventqueue` | 14 | ok |
 | `blog/pkg/kafka` | 4 | ok |
 | `blog/pkg/kafka/kafkatest` | 4 | ok |
 | `blog/pkg/logger` | 10 | ok |
@@ -64,18 +65,18 @@
 | `blog/pkg/response` | 5 | ok |
 | `blog/pkg/storage` | 7 | ok |
 | `blog/pkg/token` | 5 | ok |
-| `blog/repository` | 113 | ok |
+| `blog/repository` | 121 | ok |
 | `blog/router` | 18 | ok |
-| `blog/service` | 190 | ok |
+| `blog/service` | 221 | ok |
 | `blog/smoke` | 0 | no test files |
 <!-- stats:end -->
 
 说明：
 
-- 本次全量 0 失败：790 个顶层用例 + 964 个子测试，共 1754 次 RUN；日志中 `--- FAIL` 为 0，33 个包均无失败（31 个有测试的包 `ok`，`blog/smoke` 与 `blog/docs/swagger` 按约定无测试文件）。
-- 统计块的 PASS 是 1735，比 RUN 少 19：这 19 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
+- 本次全量 0 失败：859 个顶层用例 + 998 个子测试，共 1857 次 RUN；日志中 `--- FAIL` 为 0，34 个包均无失败（32 个有测试的包 `ok`，`blog/smoke` 与 `blog/docs/swagger` 按约定无测试文件）。
+- 统计块的 PASS 是 1838，比 RUN 少 19：这 19 条是三级嵌套子测试（如 `TestUpdateNicknameService/非法昵称.../空字符串`），`go test` 的 PASS 行缩进 8 个空格，`scripts/test-report-stats.sh` 的 PASS 正则只匹配顶层与一级子测试；这不影响结果判定，以 0 FAIL、0 SKIP 与包级 `ok` 为准。
 - `blog/smoke` 只在 `smoke` 构建标签下编译，不参与全量。
-- 6a 新增的 20 个顶层用例见 §18；6b-1 新增的 19 个指标用例（配置、指标注册、中间件、`/metrics` 生命周期）见 §20；6c 不新增 Go 测试，只做一次性隔离环境的发布升级/回滚演练，见 §21 与演练记录；6d 新增的 36 个顶层用例（共享指标 server、`internal/workerobs`、三个 worker 观测/日志/脱敏）见 §22，全部在全量日志中 PASS。
+- 6a 新增的 20 个顶层用例见 §18；6b-1 新增的 19 个指标用例（配置、指标注册、中间件、`/metrics` 生命周期）见 §20；6c 不新增 Go 测试，只做一次性隔离环境的发布升级/回滚演练，见 §21 与演练记录；6d 新增的 36 个顶层用例（共享指标 server、`internal/workerobs`、三个 worker 观测/日志/脱敏）见 §22；迭代 7 新增的 69 个顶层用例（限流器上限/并发、迁移 000011、点赞分片计数与接口、详情并发聚合、缓存 epoch 与回填一致性、有界事件队列、压测基线、评论审核审计事件）见 §23，全部在全量日志中 PASS。
 - 本轮所有参与 `./...` 的包都有测试文件；`blog/smoke` 只在 `smoke` 构建标签下编译，`blog/docs/swagger` 是 swag 生成物，二者由 `check-package-tests.sh` 豁免；Swagger 生成物由 `router/swagger_test.go` 间接覆盖。
 
 ## 3. 失败项
@@ -89,7 +90,7 @@
 ### 4.1 阅读约定
 
 - 用例 ID 格式 `TC-<域>-<三位序号>`。
-- 默认前置条件：`blog_test` 已迁移到版本 10；纯单元测试不依赖数据库。
+- 默认前置条件：`blog_test` 已迁移到版本 11；纯单元测试不依赖数据库。
 - “输入/步骤”只写额外命令；没有写命令的行表示“包含在全量运行中”，测试函数名就是自动化入口。
 - 每个顶层测试至少在本节出现一次，且只在用例清单中出现一次。
 - 失败用例保留实际值；其余写 PASS。
@@ -425,7 +426,7 @@
 
 | 项目 | 结果 |
 |---|---|
-| 全量 `go test -race ./...` | 790 顶层 + 964 子测试；1754 RUN / 0 FAIL / 0 SKIP |
+| 全量 `go test -race ./...` | 859 顶层 + 998 子测试；1857 RUN / 0 FAIL / 0 SKIP |
 | 冒烟 `TestSmoke` | 1 顶层 + 12 子测试全 PASS |
 | 覆盖率 `go test -cover ./...` | 31 个有测试包均 >0%；`handlers` 88.4%、`service` 85.8%、`repository` 84.6%、`middleware` 93.3%、`blog` 85.7%、`internal/workerobs` 87.9%、`internal/metrics` 98.5%、`cmd/mail-worker` 52.1%、`cmd/outbox-relay` 47.4%、`cmd/transcode-worker` 55.1%、`cmd/migrate` 29.0%、`pkg/kafka` 62.1%、`pkg/requestid` 100.0% |
 | `/healthz` 降级 | PASS：停库后 503 / `50301` / 无泄漏，起回恢复 200 |
@@ -538,24 +539,24 @@ TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable
   > /tmp/h4-full-$(date +%Y%m%d-%H%M%S).log 2>&1
 ```
 
-退出码：`0`（全部通过）。
+退出码：`0`（全部通过）。本次实际使用 `make test TEST_FLAGS=-v` 并写入 `/tmp/hw4-ci-fix.log`；`make test` 展开后同上，测试库为隔离临时 PostgreSQL 18.7 的 `blog_test`（宿主端口 55443）。
 
-本次实测（`/tmp/h4-full.log`，23:12 启动，23:16 写完）：
+本次实测（`/tmp/hw4-ci-fix.log`，23:36 启动，23:40 写完）：
 
-- 677 个顶层用例 + 856 个子测试，共 1533 次 `=== RUN`；0 FAIL、0 SKIP，29 个有测试的包全部 `ok`。
-- 统计脚本的 PASS 为 1516，少掉的 17 条是缩进 8 个空格的三级嵌套子测试，不是失败（见第 2 节说明）。
+- 859 个顶层用例 + 998 个子测试，共 1857 次 `=== RUN`；0 FAIL、0 SKIP，32 个有测试的包全部 `ok`。
+- 统计脚本的 PASS 为 1838，少掉的 19 条是缩进 8 个空格的三级嵌套子测试，不是失败（见第 2 节说明）。
 - `blog/smoke` 不参与全量。
 
 核对：
 
 ```bash
-LOG=/tmp/h4-full-20261211.log
-grep -cE '^=== RUN   Test[^/]+$'   "$LOG"   # 677  顶层用例
-grep -cE '^=== RUN   Test[^/]+/.+$' "$LOG"  # 827  子测试
-grep -cE '^(    )?--- PASS:' "$LOG"        # 1516（另有 17 条 8 空格缩进的嵌套子测试 PASS）
+LOG=/tmp/hw4-ci-fix.log
+grep -cE '^=== RUN   Test[^/]+$'   "$LOG"   # 859  顶层用例
+grep -cE '^=== RUN   Test[^/]+/.+$' "$LOG"  # 998  子测试
+grep -cE '^(    )?--- PASS:' "$LOG"        # 1838（另有 19 条 8 空格缩进的嵌套子测试 PASS）
 grep -cE '^(    )?--- FAIL:' "$LOG"        # 0
 grep -cE '^(    )?--- SKIP:' "$LOG"        # 0
-grep -cE '^ok[[:space:]]' "$LOG"           # 29
+grep -cE '^ok[[:space:]]' "$LOG"           # 32
 grep -cE '^FAIL[[:space:]]+blog/' "$LOG"   # 0
 ```
 
@@ -564,7 +565,7 @@ grep -cE '^FAIL[[:space:]]+blog/' "$LOG"   # 0
 第 2 节的统计块由该日志生成，并可用下面的命令核对（统计块逐字一致、日志中的顶层用例都出现在报告、报告中的测试名都存在）：
 
 ```bash
-make check-report TEST_LOG=/tmp/h4-full-20261211.log
+make check-report TEST_LOG=/tmp/hw4-ci-fix.log
 ```
 
 ### 7.2 失败包单独复跑
@@ -1602,3 +1603,106 @@ Mailpit 实收、SMTP 停机重试、消费端停机补发、10 万行 `EXPLAIN`
 | 并发、超时与生命周期 | 8 并发注册均 201；转码表持锁时采样 `errors_total` 增加、gauge=NaN、时间戳保留、scrape 低延迟且无误报；SIGTERM 优雅退出并重启恢复；API 告警/看板不回归 |
 | 数据量与安全 | 多分区 lag 聚合正确；5500 条未来 outbox 验证 pending/due/oldest 口径与 `EXPLAIN` 走既有索引；指标/日志敏感扫描 0 命中，标签仅白名单；仅用隔离项目/临时假值并清理，共享容器前后一致 |
 | 已知限制 | `kafka_exporter` 对未提交 offset 的分区返回 lag=-1 且不计入 `_sum` 聚合，已记录到 `docs/runbook.md` 的 `KafkaConsumerLagHigh` 处置说明 |
+
+## 23. 迭代 7 验收（2026-12-15 全量运行）
+
+全量日志 `/tmp/hw4-ci-fix.log` 中迭代 7 第 0–5 项新增的 69 个顶层用例全部 PASS。测试库为隔离临时 PostgreSQL 18.7 的 `blog_test`（迁移版本 11），不触碰开发库 `blog`。
+
+### 23.1 限流器上限、并发与生命周期（`middleware`）
+
+| 包 | 自动化用例 | 场景 | 本次实际 |
+|---|---|---|---|
+| `middleware` | `TestRateLimiterEvictsOldest` | map 满时删 `lastSeen` 最早的 key，最近访问过的 key 保留 | PASS |
+| `middleware` | `TestRateLimiterEvictedKeyStartsFresh` | 上限为 1：被淘汰的 key 再次出现时按新桶重新计数 | PASS |
+| `middleware` | `TestRateLimiterMaxEntriesConcurrent` | 并发插入大量唯一 key 与清理同时进行：记录数不超过上限，`-race` 无报告 | PASS |
+| `middleware` | `TestRateLimiterCloseWaitsNoLeak` | `Close` 等待清理 goroutine 退出；重复/并发调用安全且无残留 goroutine | PASS |
+
+### 23.2 进程内有界异步事件队列（`pkg/eventqueue`）
+
+| 包 | 自动化用例 | 场景 | 本次实际 |
+|---|---|---|---|
+| `pkg/eventqueue` | `TestQueueProcessesAcceptedEvents` | `Submit` 的事件会被 worker 交给 handler | PASS |
+| `pkg/eventqueue` | `TestQueueRejectsWhenFull` | 队列满时 `Submit` 立即返回 `ErrFull`，不阻塞 | PASS |
+| `pkg/eventqueue` | `TestQueueCloseDrains` | `Close` 返回时已经入队的事件全部处理完，worker 全部退出 | PASS |
+| `pkg/eventqueue` | `TestQueueCloseIdempotent` | 重复和并发 `Close` 不 panic、不死锁 | PASS |
+| `pkg/eventqueue` | `TestQueueCloseTimeoutCancels` | handler 遵守 ctx 时，`Close` 超时会取消 handler 并等待 worker 退出 | PASS |
+| `pkg/eventqueue` | `TestQueueRejectsAfterClose` | `Close` 之后 `Submit` 返回 `ErrClosed`，不 panic | PASS |
+| `pkg/eventqueue` | `TestQueueDuplicateKeySkipped` | 同一幂等键在 TTL 内只接受一次，第二次返回 `ErrDuplicate` 且不执行 handler | PASS |
+| `pkg/eventqueue` | `TestQueueDedupMapBounded` | 去重表满 10000 条后淘汰最早过期项，不会无限增长 | PASS |
+| `pkg/eventqueue` | `TestQueueRetriesWithBackoff` | 前两次失败、第三次成功，总耗时包含 100ms+200ms 退避 | PASS |
+| `pkg/eventqueue` | `TestQueueFailsAfterMaxAttempts` | 始终失败时最多尝试 3 次，之后不再重试 | PASS |
+| `pkg/eventqueue` | `TestQueueRecoversHandlerPanic` | handler panic 被恢复并计入失败尝试，重试成功且 worker 继续处理后续事件 | PASS |
+| `pkg/eventqueue` | `TestQueueConcurrentSubmit` | 1000 个 goroutine 并发提交唯一键，队列满时重试；最终 1000 条全部被接受并处理，无丢失无 race | PASS |
+| `pkg/eventqueue` | `TestQueueConcurrentDuplicateKey` | 同键并发提交只接受一次，其余都是重复，handler 只执行一次 | PASS |
+| `pkg/eventqueue` | `TestQueueNoGoroutineLeak` | `Close` 返回后不残留 worker 或 runner goroutine | PASS |
+
+### 23.3 文章点赞：计数分片、接口、落库与迁移（`pkg/counter`、`repository`、`service`、`handlers`、`migrations`）
+
+| 包 | 自动化用例 | 场景 | 本次实际 |
+|---|---|---|---|
+| `pkg/counter` | `TestCounterConcurrent10000` | 1 万个 goroutine 同时给同一篇文章 +1：分片计数不丢，`Pending` 精确等于 10000，`TakeBatch` 一次取走后清零 | PASS |
+| `repository` | `TestLikeRepositoryAddIsIdempotent` | 首次点赞插入成功，同用户重复点赞幂等不新增行 | PASS |
+| `repository` | `TestLikeRepositoryAddConcurrentSameUser` | 16 并发同用户点赞只有一次插入成功，其余幂等 | PASS |
+| `repository` | `TestLikeRepositoryAddForeignKeyRace` | 给不存在文章点赞触发外键错误并被识别为 `post_likes_post_id_fkey` | PASS |
+| `repository` | `TestLikeRepositoryPublishedLikeCountRejectsUnavailable` | 点赞数批量更新只影响已发布文章，草稿/已删文章不更新计数 | PASS |
+| `repository` | `TestLikeRepositoryBatchIncrementLikeCount` | 多文章点赞增量按批次一次性累加，计数准确 | PASS |
+| `repository` | `TestLikeRepositoryBatchIncrementLikeCountCanceled` | context 已取消时批量更新返回错误且不写库 | PASS |
+| `service` | `TestLikeRepeatedBySameUserIsIdempotent` | 同一用户重复点赞幂等，计数只增加 1 | PASS |
+| `service` | `TestLikeConcurrentSameUserCountsOnce` | 20 并发同用户点赞只计一次 | PASS |
+| `service` | `TestLikeConcurrentDistinctUsersNoLoss` | 100 个不同用户并发点赞计数无丢失 | PASS |
+| `service` | `TestLikeConcurrentWithFlushNoLoss` | 100 个用户并发点赞与 flush 交错执行，计数无丢失 | PASS |
+| `service` | `TestLikeRejectsUnavailablePost` | 草稿与已删文章点赞被拒绝 | PASS |
+| `service` | `TestLikeInvalidInput` | `userID` 或 `postID` 为 0 等非法输入被拒绝 | PASS |
+| `service` | `TestLikeResultCountIncludesPending` | 点赞返回计数包含尚未落库的待写增量 | PASS |
+| `service` | `TestFlushLikesFailureRequeuesBatch` | flush 写库失败后批次重新入待落库集合，不丢增量 | PASS |
+| `service` | `TestFlushLikesBatchLimit` | 单次 flush 遵守批量上限，分批写库 | PASS |
+| `service` | `TestFlushAllLikesDrainsEverything` | `FlushAllLikes` 分批清空全部待落库增量 | PASS |
+| `service` | `TestFlushLikesNoPending` | 无待落库增量时 flush 返回 0，不调用仓储 | PASS |
+| `service` | `TestFlushLikesContextCanceledRequeues` | flush 上下文取消后增量重新入队 | PASS |
+| `service` | `TestFlushLikesSkipsDeletedPosts` | 已删文章的点赞增量被跳过，不写回计数 | PASS |
+| `handlers` | `TestLikePostHandler` | `POST /api/v1/posts/:id/like` 成功返回 `liked` 与计数，重复点赞幂等 | PASS |
+| `handlers` | `TestLikePostHandlerRequiresAuth` | 未登录点赞返回 401/`40100` 且不写点赞记录 | PASS |
+| `handlers` | `TestLikePostHandlerRejectsInvalidAndMissing` | 非法 ID、不存在、草稿、已删文章按契约返回 4xx 且不写库 | PASS |
+| `handlers` | `TestLikePostHandlerConcurrentSameUser` | 20 并发同用户经 HTTP 点赞只计一次，无 race | PASS |
+| `migrations` | `TestPostLikesMigrationUpDownUp` | 000011 升降级：down 删除点赞表与列并保留文章，再 up 恢复结构且存量计数归 0 | PASS |
+| `migrations` | `TestPostLikesPrimaryKeyAndCascade` | 复合主键拒绝重复点赞；同用户可赞不同文章；删用户/文章级联删除点赞行 | PASS |
+| `migrations` | `TestPostsLikeCountCheck` | `posts.like_count` 默认 0，`CHECK` 约束拒绝负数 | PASS |
+| `internal/app` | `TestRunLikeFlushTicksAndStops` | 点赞后台定时 flush 按 tick 落库，停止信号后安全退出 | PASS |
+| `internal/app` | `TestCheckSchemaMissingPostLikesTable` | 缺少 `post_likes` 表时启动 schema 检查报未迁移 | PASS |
+| `internal/app` | `TestDepsCloseNoGoroutineLeak` | goleak 验证关闭后不残留限流器、日志队列与连接池维护 goroutine | PASS |
+
+### 23.4 详情并发聚合与缓存击穿/回填一致性（`repository`、`service`）
+
+| 包 | 自动化用例 | 场景 | 本次实际 |
+|---|---|---|---|
+| `repository` | `TestFindPublishedWithAuthor` | 已发布详情查询联表返回作者公开资料，未发布/不存在返回未找到 | PASS |
+| `repository` | `TestFindPostTags` | 文章标签按名称升序返回，无标签返回空 | PASS |
+| `service` | `TestRunParallelTasksFourDependencies` | 四个独立任务各 100ms，并发总耗时接近 100ms 而非 400ms | PASS |
+| `service` | `TestRunParallelTasksTimeoutCancelsAll` | 必选任务卡住超过超时：整体约 300ms 返回 deadline，其他任务被取消并退出 | PASS |
+| `service` | `TestRunParallelTasksRequiredErrorCancelsOthers` | 必选任务失败：其他任务收到 context 取消，`Wait` 返回失败任务错误 | PASS |
+| `service` | `TestRunParallelTasksOptionalFailureDegrades` | 可选任务失败被忽略，整体仍然成功 | PASS |
+| `service` | `TestRunParallelTasksParentCancelPropagates` | 上游 context 取消传导到所有子任务 | PASS |
+| `service` | `TestGetDetailParallelQueries` | 缓存未命中时详情与标签并发查询约 100ms 返回；第二次命中缓存只查 `FindPublishedMeta` | PASS |
+| `service` | `TestDetailBackfillSkippedAfterUpdate` | 读请求拿到旧标题后暂停，期间更新成功并删缓存；读恢复后旧快照不留在缓存 | PASS |
+| `service` | `TestNegativeCacheBackfillSkippedAfterPublish` | 读请求拿到「不存在」后暂停，期间发布成功并删缓存；读恢复后不留下负缓存 | PASS |
+| `service` | `TestCacheEpochConcurrentInvalidateAndFill` | 并发回填与失效反复执行无数据竞争；版本变化后的旧回填必须删掉 | PASS |
+| `service` | `TestCacheBreakdown1000ConcurrentOneSource` | 1000 个并发请求同时遇到已发布文章缓存未命中：文章+作者与标签各只查库 1 次 | PASS |
+| `service` | `TestPostServiceFlushViewsBatchesManyRequests` | 同一篇文章攒 1000 次浏览量，一次 flush 只发一条批量写库；再 flush 无增量 | PASS |
+
+### 23.5 评论审核审计事件（`service`）
+
+| 包 | 自动化用例 | 场景 | 本次实际 |
+|---|---|---|---|
+| `service` | `TestReviewEnqueuesModerationAuditEvent` | 审核评论后通过事件队列提交审核审计事件 | PASS |
+| `service` | `TestReviewSkippedWhenInvalidOrDuplicate` | 无效或重复审核不重复提交审计事件 | PASS |
+| `service` | `TestReviewSucceedsWhenEventQueueRejects` | 事件队列拒绝时审核操作仍成功降级 | PASS |
+| `service` | `TestModerationAuditLogNoSensitiveContent` | 审核审计日志不包含评论正文等敏感内容 | PASS |
+
+### 23.6 指标与压测基线（`internal/metrics`、`service`）
+
+| 包 | 自动化用例 | 场景 | 本次实际 |
+|---|---|---|---|
+| `internal/metrics` | `TestMetricsEventQueueStats` | 事件队列计数与深度指标按抓取时的快照输出 | PASS |
+| `service` | `TestLatencyRecorderQuantiles` | 延迟记录器空样本、单样本及分位数计算正确 | PASS |
+| `service` | `TestGetPostBaselineConcurrent` | 屏障同时放行 50 个 goroutine 并发读同一篇文章，全部成功 | PASS |
+| `service` | `TestCreateCommentBaselineConcurrent` | 屏障同时放行 50 个 goroutine 创建评论，全部成功且评论行数精确增加 50 | PASS |

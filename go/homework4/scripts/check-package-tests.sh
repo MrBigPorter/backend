@@ -66,7 +66,7 @@ if [ -z "${TEST_DATABASE_URL:-}" ]; then
 	exit 1
 fi
 
-log="$(mktemp -t h4-check-tests)"
+log="$(mktemp "${TMPDIR:-/tmp}/h4-check-tests.XXXXXX")"
 trap 'rm -f "$log"' EXIT
 
 echo "运行 go test -count=1 -cover ./...（日志: ${log}）"

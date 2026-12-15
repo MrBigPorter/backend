@@ -6,7 +6,7 @@
 
 | 项 | 现状 | 要做 |
 |---|---|---|
-| Go | 1.27.4 已装 | — |
+| Go | 1.27.5 已装 | — |
 | Docker CLI | 29.6.1 已装 | — |
 | Docker daemon（colima） | 运行中（Virtualization.Framework，aarch64） | 重启电脑后先 `colima start` |
 | Docker Compose | v5.3.1 已装 | — |
@@ -233,7 +233,7 @@ rate_limit_max_entries: 10000 # 每个限流器 map 最多保留的记录数，�
 ## 7. 验证清单
 
 ```bash
-go version                                # go1.27.4
+go version                                # go1.27.5
 docker compose version                    # v5.x
 colima status                             # running
 docker compose up -d --wait db            # 拉起并等 healthy

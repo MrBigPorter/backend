@@ -207,11 +207,13 @@ func TestVerificationFindLatestTokenByUser(t *testing.T) {
 	}
 
 	// 故意让旧 token 更晚创建，确认返回的是 created_at 最大的那条。
+	// PostgreSQL timestamptz 只保留微秒，先截断再写入，保证跨平台精确比较。
+	oldCreated := time.Now().Add(-2 * time.Hour).Truncate(time.Microsecond)
 	old := models.EmailVerificationToken{
 		UserID:    user.ID,
 		TokenHash: "hash-latest-old",
 		ExpiresAt: time.Now().Add(time.Hour),
-		CreatedAt: time.Now().Add(-2 * time.Hour),
+		CreatedAt: oldCreated,
 	}
 	if err := conn.Create(&old).Error; err != nil {
 		t.Fatalf("插入旧 token 失败: %v", err)
@@ -222,11 +224,12 @@ func TestVerificationFindLatestTokenByUser(t *testing.T) {
 		Update("used_at", time.Now().Add(-2*time.Hour)).Error; err != nil {
 		t.Fatalf("标记旧 token 已使用失败: %v", err)
 	}
+	newerCreated := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
 	newer := models.EmailVerificationToken{
 		UserID:    user.ID,
 		TokenHash: "hash-latest-new",
 		ExpiresAt: time.Now().Add(time.Hour),
-		CreatedAt: time.Now().Add(-time.Hour),
+		CreatedAt: newerCreated,
 	}
 	if err := conn.Create(&newer).Error; err != nil {
 		t.Fatalf("插入新 token 失败: %v", err)
@@ -245,7 +248,7 @@ func TestVerificationFindLatestTokenByUser(t *testing.T) {
 	if !ok {
 		t.Fatal("应返回最近签发时间")
 	}
-	if !got.Equal(newer.CreatedAt) {
-		t.Fatalf("返回时间 = %v，期望 %v", got, newer.CreatedAt)
+	if !got.Equal(newerCreated) {
+		t.Fatalf("返回时间 = %v，期望 %v", got, newerCreated)
 	}
 }

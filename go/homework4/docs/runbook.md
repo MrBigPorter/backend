@@ -10,7 +10,7 @@
 ### 1.1 前置检查
 
 ```bash
-go version             # go1.27.4
+go version             # go1.27.5
 colima status          # 没起：colima start
 docker compose version # v5.x
 ```
