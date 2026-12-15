@@ -114,7 +114,7 @@ topic `notification.email`（3 分区，key=`user_id`），`mail-worker` 消费�
 
 目标是在本机把「高并发下日志不丢、可回放」跑通，不做生产级集群。日志缓冲独立为一个 change：应用不引入 Kafka producer，只写 stdout，由 Vector/Alloy 采集后写入 Kafka。
 
-- **实施与演练状态（2026-12-15）**：已完成实现与 D0–D5 隔离演练，配置/脚本见 `deploy/log-pipeline/README.md`、`scripts/log-pipeline/`，真实输出与排障记录见 `docs/drills/2026-12-15-log-pipeline.md`；OpenSpec 变更 `add-log-pipeline`（`log-buffering` capability）待用户确认后提交与归档。关键取舍：使用 `deploy/log-pipeline/` 独立 Compose 项目/网络/卷/回环端口，不改共享观测栈；用确定性生成器输出 application JSON stdout 与控制样本；Vector 拆为 shipper（Docker 日志→Kafka，`request_id` key）与 consumer（Kafka→Loki，Loki 确认后提交 offset）；单节点 RF=1 下的 `acks=all` 不等同于多副本高可用，演练已如实记录边界。
+- **实施与演练状态（2026-12-15）**：已完成实现与 D0–D5 隔离演练，配置/脚本见 `deploy/log-pipeline/README.md`、`scripts/log-pipeline/`，真实输出与排障记录见 `docs/drills/2026-12-15-log-pipeline.md`；OpenSpec 变更 `add-log-pipeline`（`log-buffering` capability）已归档（`openspec/changes/archive/2026-12-15-add-log-pipeline/`），主规格已同步到 `openspec/specs/log-buffering/spec.md`，提交 `f89b966`、`9db40d0` 并已推送。关键取舍：使用 `deploy/log-pipeline/` 独立 Compose 项目/网络/卷/回环端口，不改共享观测栈；用确定性生成器输出 application JSON stdout 与控制样本；Vector 拆为 shipper（Docker 日志→Kafka，`request_id` key）与 consumer（Kafka→Loki，Loki 确认后提交 offset）；单节点 RF=1 下的 `acks=all` 不等同于多副本高可用，演练已如实记录边界。
 - **拓扑**：单节点 KRaft（无 ZooKeeper），应用 → topic `app-logs` → Vector consumer → Loki → Grafana。
 - **实测结果**：Colima 4 CPU / 8GiB；20,000 条批次积压/恢复、Loki 停机、强杀消费者与 shipper 缓冲均无丢失；`acks=0/1/all` 三轮均 60,000/60,000（中位数约 6.2k–6.3k records/s）；broker 非优雅停机三组均 20,000/20,000；Grafana trace `seq=[1,2,3,4]`，Loki labels 仅 `job`/`service`；短 TTL 23s 过期；清理后共享容器/卷基线无变化。
 - **保留策略**：topic `retention.ms=1h`、`retention.bytes=1GB`、`segment.bytes=128MB`；Loki 保留 24h；演练结束 `docker compose -p blog-log-pipeline ... down -v --remove-orphans` 清理项目卷。
