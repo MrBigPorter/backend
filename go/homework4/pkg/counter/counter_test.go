@@ -48,6 +48,34 @@ func TestCounterConcurrentInc(t *testing.T) {
 	}
 }
 
+// 1 万个 goroutine 同时给同一篇文章 +1：分片计数不能丢，
+// Pending 必须精确等于 10000，TakeBatch 一次取走 10000 后清零。
+func TestCounterConcurrent10000(t *testing.T) {
+	c := counter.New()
+
+	const n = 10000
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func() {
+			defer wg.Done()
+			c.Inc(1)
+		}()
+	}
+	wg.Wait()
+
+	if got := c.Pending(1); got != n {
+		t.Fatalf("1 万并发后 Pending(1) = %d，期望 %d", got, n)
+	}
+	batch := c.TakeBatch(10)
+	if batch[1] != n {
+		t.Fatalf("TakeBatch[1] = %d，期望 %d", batch[1], n)
+	}
+	if got := c.Pending(1); got != 0 {
+		t.Fatalf("取走后 Pending(1) = %d，期望 0", got)
+	}
+}
+
 // TakeBatch 取走全部并清空对应 pending；取完再取得到空 map。
 func TestCounterTakeBatch(t *testing.T) {
 	c := counter.New()

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"blog/models"
@@ -246,6 +247,60 @@ func TestFlushViewsWritesPendingToDB(t *testing.T) {
 	}
 	if got := postViewCount(t, env, p1.ID); got != 4 {
 		t.Fatalf("p1 第二轮 DB = %d, 期望 4", got)
+	}
+}
+
+// countingPostRepo 记录批量写浏览量的调用次数，其余方法直接交给真实仓库。
+type countingPostRepo struct {
+	repository.PostRepository
+	batchCalls atomic.Int64
+}
+
+func (r *countingPostRepo) BatchIncrementViewCount(ctx context.Context, deltas map[uint]int64) error {
+	r.batchCalls.Add(1)
+	return r.PostRepository.BatchIncrementViewCount(ctx, deltas)
+}
+
+// 同一篇文章攒 1000 次浏览量，一次 flush 只发一条批量写库；
+// 再 flush 没有增量，不重复调用、不重复累加。
+func TestPostServiceFlushViewsBatchesManyRequests(t *testing.T) {
+	env := newTestPostService(t)
+	views := counter.New()
+	repo := &countingPostRepo{PostRepository: repository.NewPostRepository(env.db)}
+	svc := newViewService(env, repo, views)
+	user := mustCreateUser(t, env, "porter")
+	post := mustCreatePost(t, env, user.ID, "批量落库", "内容")
+
+	for i := 0; i < 1000; i++ {
+		views.Inc(post.ID)
+	}
+
+	n, err := svc.FlushViews(context.Background(), 500)
+	if err != nil {
+		t.Fatalf("flush 失败: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("落库文章数 = %d，期望 1", n)
+	}
+	if calls := repo.batchCalls.Load(); calls != 1 {
+		t.Fatalf("批量写库调用 %d 次，期望 1 次", calls)
+	}
+	if got := postViewCount(t, env, post.ID); got != 1000 {
+		t.Fatalf("DB view_count = %d，期望 1000", got)
+	}
+
+	n, err = svc.FlushViews(context.Background(), 500)
+	if err != nil {
+		t.Fatalf("第二次 flush 失败: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("第二次落库文章数 = %d，期望 0", n)
+	}
+	if calls := repo.batchCalls.Load(); calls != 1 {
+		t.Fatalf("无增量时不应调用写库，调用次数 = %d", calls)
+	}
+	if got := postViewCount(t, env, post.ID); got != 1000 {
+		t.Fatalf("第二次 flush 后 DB view_count = %d，期望仍为 1000", got)
 	}
 }
 

@@ -138,7 +138,7 @@
 - 评论回归：公开列表只含 `approved` 未删，`created_at ASC, id ASC`，空 `[]`
 - 浏览量：详情响应 `view_count = DB 值 + 进程内 pending`，flush 后仍等于总增量
 - 迁移：空库 up 建三列、两 CHECK、三索引；存量文章回填 `published`、新行默认 `draft`；up→down→up 一致
-- 基础组件单元：counter 100 goroutine × 1000 次求和；logqueue 投递数 = drain 数；config 默认值与环境变量覆盖
+- 基础组件单元：counter 100 goroutine × 1000 次求和；logqueue 投递数 = drain 数；config 默认值与环境变量覆盖（迭代 7 第 1 项另补 1 万并发与分片测试，见下文）
 
 **反例**
 
@@ -606,6 +606,19 @@ head -c 1024 /tmp/sample-h264.mp4 > /tmp/truncated.mp4
   ```
 
   可用变量：`COUNT`（默认 3）、`BENCHTIME`（默认 1s）、`PROFILE=cpu|heap|block|mutex`（默认 cpu）、`TARGET=BenchmarkGetPost|BenchmarkCreateComment`（默认 BenchmarkGetPost）。基线日志写入 `tmp/bench/baseline-<timestamp>.log`；profile 与测试二进制写入 `tmp/bench/profiles/`，脚本结束后自动打印 `go tool pprof -top` 命令与摘要。Go 1.27 下 `-blockprofile`/`-mutexprofile` 默认将采样率设为 1（`go help testflag`），脚本不额外传采样率参数；详细边界见报告。
+
+### 迭代 7 第 1 项：热帖阅读计数
+
+`pkg/counter.Counter` 每篇文章使用 16 个分片 `atomic.Int64`：`Inc` 已有文章走读锁并随机分片 +1，首次创建才升级写锁；`Pending`/`TakeBatch` 汇总 16 片，`TakeBatch` 在写锁内清零并删 key。ticker 批量落库、失败整批 `Add` 回加与停机 `FlushAllViews` 保持原有行为。
+
+- 单元并发（无需数据库）：`TestCounterConcurrentInc`（100 goroutine × 1000 次）、`TestCounterConcurrent10000`（1 万个 goroutine 对同一文章 +1，`Pending` 与 `TakeBatch` 均为 10000）、`TestCounterConcurrentTakeBatchNoLoss`（`Inc` 与 `TakeBatch` 并发，取走值 + 剩余 pending 守恒）。
+- 批量写库（需 `TEST_DATABASE_URL` 指向独立测试库）：`TestPostServiceFlushViewsBatchesManyRequests` 统计 `BatchIncrementViewCount` 调用次数，1000 次浏览量只写库 1 次，再次 flush 不调用且不重复累加；既有 `TestPublicGetConcurrent100CountsExactly`、`TestFlushViewsFailureRequeuesBatch`、`TestFlushAllViewsDrainsEverything` 回归不变。
+
+```bash
+go test -race ./pkg/counter -count=1 -v
+TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable' \
+  go test -race ./service -run 'TestPublicGetConcurrent100CountsExactly|TestFlushViews|TestPostServiceFlushViewsBatchesManyRequests' -count=1 -v
+```
 
 ## 四、命名规范
 
