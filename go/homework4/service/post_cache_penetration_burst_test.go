@@ -33,14 +33,29 @@ func countPostQueries(t *testing.T, env *postTestEnv) *atomic.Int64 {
 	return &n
 }
 
+// missingPostRepo 模拟所有文章都不存在，只统计被 service 调用回源的次数。
+// 详情查询有固定 300ms 超时；用即时返回的假仓储避免 CI 重负载下真实数据库
+// 偶发慢查询把“不同 ID 回源”的断言变成超时抖动，业务路径仍完整经过 service。
+type missingPostRepo struct {
+	repository.PostRepository
+	queries atomic.Int64
+}
+
+func (r *missingPostRepo) FindPublishedWithAuthor(context.Context, uint) (*models.Post, error) {
+	r.queries.Add(1)
+	return nil, repository.ErrNotFound
+}
+
+func (r *missingPostRepo) FindPostTags(context.Context, uint) ([]models.Tag, error) {
+	return nil, nil
+}
+
 // 1000 个不同 ID 的穿透：负缓存只挡同一个 ID 的重复访问，
-// 每个新 ID 都是首次 miss，全部会打到数据库。
-// 这个用例断言的是现状（查询次数 == 请求数），用来固定证据。
-// 用固定 worker 池限制并发，避免 1000 路同时回源在重负载下触达 300ms 详情超时。
+// 每个新 ID 都是首次 miss，全部会打到仓储回源。
+// 这个用例断言的是现状（回源次数 == 请求数），用来固定证据。
 func TestCachePenetrationManyDistinctIDs(t *testing.T) {
-	env := newTestPostService(t)
-	env.PostService = env.WithCache(newFakeCache())
-	queries := countPostQueries(t, env)
+	repo := &missingPostRepo{}
+	svc := NewPostService(repo).WithCache(newFakeCache())
 
 	const (
 		requests = 1000
@@ -57,7 +72,7 @@ func TestCachePenetrationManyDistinctIDs(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for id := range jobs {
-				if _, err := env.Get(ctx, id); !errors.Is(err, ErrPostNotFound) {
+				if _, err := svc.Get(ctx, id); !errors.Is(err, ErrPostNotFound) {
 					errCh <- err
 				}
 			}
@@ -73,10 +88,10 @@ func TestCachePenetrationManyDistinctIDs(t *testing.T) {
 		t.Fatalf("Get err = %v，期望 ErrPostNotFound", err)
 	}
 
-	got := queries.Load()
-	t.Logf("不同 ID 并发穿透：%d 个请求，数据库 posts 查询 %d 次", requests, got)
+	got := repo.queries.Load()
+	t.Logf("不同 ID 并发穿透：%d 个请求，仓储回源 %d 次", requests, got)
 	if got != requests {
-		t.Fatalf("数据库查询 %d 次，期望 %d 次（负缓存挡不住不同 ID）", got, requests)
+		t.Fatalf("仓储回源 %d 次，期望 %d 次（负缓存挡不住不同 ID）", got, requests)
 	}
 }
 

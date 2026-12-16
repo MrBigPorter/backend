@@ -712,7 +712,7 @@ TEST_DATABASE_URL='postgres://blog:blog@localhost:5433/blog_test?sslmode=disable
     go test -race -p 1 ./... -count=1
   ```
 
-  本次结果：`PASS`，32 个包级 `ok`，无 `FAIL`、无 `WARNING: DATA RACE`；覆盖 `pkg/counter`、`pkg/eventqueue`、`pkg/logqueue`、`middleware`、`service`、`repository`、`handlers`、`internal/app` 的并发/幂等/关闭/goleak 用例。最终报告记录：GetPost 串行/并行较基线约 2.5–2.7 倍，CreateComment 基本持平；默认包级并发 `go test -race ./...` 时既有 `TestCachePenetrationManyDistinctIDs` 曾触达 300ms 详情超时，单跑与 `-p 1` 全量通过。后续 CI 修复将该用例改为固定 8 个 worker 分批处理 1000 个不同 ID（仍断言返回 `ErrPostNotFound` 且数据库查询 1000 次），避免 1000 路同时回源在重负载下踩到 300ms 规范超时。
+  本次结果：`PASS`，32 个包级 `ok`，无 `FAIL`、无 `WARNING: DATA RACE`；覆盖 `pkg/counter`、`pkg/eventqueue`、`pkg/logqueue`、`middleware`、`service`、`repository`、`handlers`、`internal/app` 的并发/幂等/关闭/goleak 用例。最终报告记录：GetPost 串行/并行较基线约 2.5–2.7 倍，CreateComment 基本持平；默认包级并发 `go test -race ./...` 时既有 `TestCachePenetrationManyDistinctIDs` 曾触达 300ms 详情超时，单跑与 `-p 1` 全量通过。后续 CI 修复将该用例改为固定 8 个 worker 池 + 即时返回 `repository.ErrNotFound` 的计数假仓储处理 1000 个不同 ID（仍断言返回 `ErrPostNotFound` 且每个 ID 都回源 1000 次），避免真实数据库在 CI 重负载下偶发慢查询触达 300ms 详情超时。
 
 ## 四、命名规范
 
